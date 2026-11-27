@@ -319,3 +319,4 @@ uint32_t plat_thread_id(void) { return 0; }
 void *plat_thread_open(uint32_t tid) { (void)tid; return NULL; }
 uint64_t plat_thread_open_cpu_ns(void *h) { (void)h; return 0; }
 void plat_thread_close(void *h) { (void)h; }
+bool plat_profile_focus(double dur, const char *path) { (void)dur, (void)path; return false; }

@@ -656,8 +656,34 @@ static void samp_add(uint64_t rip, uint32_t tid) {
 static volatile DWORD g_focus_tid;
 void plat_sample_focus(void) { if (!g_focus_tid) g_focus_tid = GetCurrentThreadId(); }
 #define STK_DEPTH 24
+static size_t stack_sampler_to(double dur, bool all, const char *path);
 static DWORD WINAPI stack_sampler(double dur) {
-    bool all = !strcmp(getenv("LARECOMP_SAMPLE_EXEC"), "all");
+    size_t n = stack_sampler_to(dur, !strcmp(getenv("LARECOMP_SAMPLE_EXEC"), "all"), "build/stacks.txt");
+    fprintf(stderr, "[sample] %llu stacks of thread %lu -> build/stacks.txt\n", (unsigned long long)n, g_focus_tid);
+    return 0;
+}
+// (platform.h plat_profile_focus) the "[pc]" line's render profile: the focus thread's stacks for dur s into path, on
+// a thread of its own; false while one runs
+static volatile LONG g_prof_busy;
+typedef struct { double dur; char path[260]; } ProfJob;
+static DWORD WINAPI prof_main(void *arg) {
+    ProfJob *j = arg;
+    size_t n = stack_sampler_to(j->dur, false, j->path);
+    fprintf(stderr, "[pc] render profile: %llu stacks of the render thread -> %s\n", (unsigned long long)n, j->path);
+    free(j);
+    InterlockedExchange(&g_prof_busy, 0);
+    return 0;
+}
+bool plat_profile_focus(double dur, const char *path) {
+    if (!g_focus_tid || InterlockedCompareExchange(&g_prof_busy, 1, 0)) return false;
+    ProfJob *j = malloc(sizeof *j);
+    if (j) { j->dur = dur; snprintf(j->path, sizeof j->path, "%s", path); }
+    HANDLE t = j ? CreateThread(NULL, 0, prof_main, j, 0, NULL) : NULL;
+    if (!t) { free(j); InterlockedExchange(&g_prof_busy, 0); return false; }
+    CloseHandle(t);
+    return true;
+}
+static size_t stack_sampler_to(double dur, bool all, const char *path) {
     HANDLE hs[256];
     int nh = 0;
     if (all) {
@@ -671,7 +697,7 @@ static DWORD WINAPI stack_sampler(double dur) {
         while (!g_focus_tid) Sleep(10);
         if ((hs[0] = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, g_focus_tid))) nh = 1;
     }
-    if (!nh) return 0;
+    if (!nh) return 0;  // (no thread to sample: nothing written)
     uint64_t wait_lo[3] = {0}, wait_hi[3] = {0};  // (all: the modules a waiting thread sits in)
     static const char *const wait_mods[3] = {"ntdll.dll", "KernelBase.dll", "win32u.dll"};
     for (int i = 0; i < 3; i++) {
@@ -707,7 +733,7 @@ static DWORD WINAPI stack_sampler(double dur) {
         Sleep(1);
     }
     for (int t = 0; t < nh; t++) CloseHandle(hs[t]);
-    FILE *f = fopen("build/stacks.txt", "w");
+    FILE *f = fopen(path, "w");
     if (f) {
         HMODULE mods[512];
         DWORD need = 0;
@@ -725,8 +751,8 @@ static DWORD WINAPI stack_sampler(double dur) {
         }
         fclose(f);
     }
-    fprintf(stderr, "[sample] %llu stacks of thread %lu -> build/stacks.txt\n", (unsigned long long)n, g_focus_tid);
-    return 0;
+    free(stk);
+    return n;
 }
 
 static DWORD WINAPI sampler_main(void *arg) {

@@ -1,3 +1,5 @@
+#include <SDL3/SDL_filesystem.h>  // (the render profile's folder - before <cpuid.h>: SDL.h's intrinsics clash with it)
+#include <SDL3/SDL_stdinc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +18,7 @@
 #include "perfmon.h"
 #include "settings.h"
 #include "rt.h"
+#include <time.h>
 #include "platform.h"
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -764,6 +767,44 @@ void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t re
     uint64_t cf = __atomic_load_n(&g_cam_frame, __ATOMIC_ACQUIRE);
     if (cf != cam_seen) snprintf(cam, sizeof cam, "camera %.0f %.0f %.0f", g_cam[0], g_cam[1], g_cam[2]);
     cam_seen = cf;
+    // the render profile: while the render thread works 12 ms a frame or more (a town; the "[pc]" line's own render
+    // figure), its call stacks for 8 s into logs/perfiles/render-<session start>-t<seconds>.txt, at most 4 a session,
+    // 45 s apart - the same spot early and late in a session shows what got dearer per draw after a tour (2026-11-27:
+    // 2.8 us a draw at a Pokémon Center just loaded, 3.4 after a tour through the map). tools: pokev-trabajo/render.
+    // LARECOMP_PC_PROFILE=0: off. The last 40 profiles are kept.
+    {
+        static int on = -1, taken;
+        static double last = -1e9;
+        static char stamp[32];
+        if (on < 0) {
+            const char *e = getenv("LARECOMP_PC_PROFILE");
+            on = !e || atoi(e) != 0;
+            time_t now0 = time(NULL);
+            struct tm tm0;
+            if (localtime_r(&now0, &tm0)) strftime(stamp, sizeof stamp, "%Y-%m-%d_%H-%M-%S", &tm0);
+        }
+        if (on && t >= 40 && r >= 12.0 && taken < 4 && t - last >= 45) {
+            char path[160];
+            SDL_CreateDirectory("logs/perfiles");
+            snprintf(path, sizeof path, "logs/perfiles/render-%s-t%04.0f.txt", stamp, t);
+            if (plat_profile_focus(8.0, path)) {
+                taken++, last = t;
+                LOG("[pc] render profile for 8 s from t=%.0f (render %.1f ms a frame, camera %s) -> %s\n", t, r, cam + 7, path);
+                int n = 0;
+                char **all = SDL_GlobDirectory("logs/perfiles", "render-*.txt", 0, &n);
+                if (all) {
+                    for (int i = 0; i + 1 < n; i++)  // (oldest first: the names sort by session and time)
+                        for (int k = i + 1; k < n; k++) if (strcmp(all[i], all[k]) > 0) { char *x = all[i]; all[i] = all[k]; all[k] = x; }
+                    for (int i = 0; i + 40 < n; i++) {
+                        char q[300];
+                        snprintf(q, sizeof q, "logs/perfiles/%s", all[i]);
+                        SDL_RemovePath(q);
+                    }
+                    SDL_free(all);
+                }
+            }
+        }
+    }
     LOG("[pc] t=%.0f %.1f fps (median %.1f ms, 1%% low %.1f, worst %.0f ms, %d hitches) | per frame %.1f ms: GPU %.1f, render %.1f,"
         " present thread %.1f -> limit: %s | threads ms/frame: %s | %s | %s\n", t, fps, median, p99 > 0 ? 1000.0 / p99 : 0, worst,
         hitches, frame_ms, g, r, m, lim, thr[0] ? thr : "-", mach, cam);
