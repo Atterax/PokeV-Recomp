@@ -15,6 +15,7 @@
 
 #include "perfmon.h"
 #include "settings.h"
+#include "rt.h"
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
@@ -366,6 +367,7 @@ static struct {
     int want, alive;
     pthread_t thread;
 } g_smp;
+static int g_log_on = -1;  // (the "[pc]" log line: -1 not decided yet; perfmon_log_frame)
 
 static void machine_clear(PerfStats *s) {
     s->cpu_total_pct = s->cpu_game_pct = s->cpu_temp_c = -1;
@@ -466,7 +468,10 @@ static void *sampler_thread(void *arg) {
 
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 500000000L;  // 500ms
+        // 500ms with the full overlay on; 5 s when only the "[pc]" log line reads it (its averages are over the 5 s)
+        long wait_ms = g_mode == 2 ? 500 : 5000;
+        ts.tv_sec += wait_ms / 1000;
+        ts.tv_nsec += (wait_ms % 1000) * 1000000L;
         if (ts.tv_nsec >= 1000000000L) {
             ts.tv_sec += 1;
             ts.tv_nsec -= 1000000000L;
@@ -489,7 +494,7 @@ void perfmon_mode(int mode) {
             if (g_smp.alive) pthread_detach(g_smp.thread);
         }
     } else {
-        g_smp.want = 0;
+        g_smp.want = g_log_on > 0;  // (the "[pc]" log line keeps the sampler)
         pthread_cond_signal(&g_cv);
     }
     if (!mode) {
@@ -517,4 +522,112 @@ void perfmon_snapshot(PerfStats *out) {
     counters_summary(&g_stats, now);
     *out = g_stats;
     pthread_mutex_unlock(&g_lock);
+}
+
+// ---- The "[pc]" log line: every 10 s of play (LARECOMP_PC_LOG=<seconds>; 0: off), what a session's log needs to
+// find where it lost frames: the fps with its 1% low and worst frame, the time per frame the GPU, the render thread and
+// the game's presenting thread spent (which one held the frame back), the machine (CPU / RAM / GPU load, heat, power,
+// clocks, video memory: the overlay's sampler, kept running at a 5 s pace for this) and where the camera was (the
+// lighting pass's camera position, world units; perfmon_set_camera). Read by pokev-trabajo/monitor/resumen.py.
+static float g_cam[3];
+static uint64_t g_cam_frame;
+void perfmon_set_camera(const float *pos, uint64_t frame) {
+    memcpy(g_cam, pos, sizeof g_cam);  // (render thread; read once per 10 s on the game thread: a torn read is harmless)
+    __atomic_store_n(&g_cam_frame, frame, __ATOMIC_RELEASE);
+}
+
+static int cmp_float_desc(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t render_ns, uint64_t game_ns) {
+    static double iv;
+    if (g_log_on < 0) {
+        const char *e = getenv("LARECOMP_PC_LOG");
+        iv = e ? atof(e) : 10.0;
+        g_log_on = iv > 0;
+        if (g_log_on) {
+            pthread_mutex_lock(&g_lock);
+            g_smp.want = 1;
+            if (!g_smp.alive) {
+                machine_clear(&g_stats);
+                g_smp.alive = (pthread_create(&g_smp.thread, NULL, sampler_thread, NULL) == 0);
+                if (g_smp.alive) pthread_detach(g_smp.thread);
+            }
+            pthread_mutex_unlock(&g_lock);
+        }
+    }
+    if (!g_log_on) return;
+    enum { MAXF = 4096 };
+    static float ft[MAXF];
+    static int nf;
+    static uint64_t t0, prev, gpu0, ren0, game0, cam_seen;
+#ifdef _WIN32
+    static uint64_t idle0, kern0, user0, proc0;
+#endif
+    uint64_t now = now_ns();
+    if (!t0) {
+        t0 = prev = now, gpu0 = gpu_ns, ren0 = render_ns, game0 = game_ns;
+        return;
+    }
+    if (nf < MAXF) ft[nf++] = (float)((now - prev) / 1e6);
+    prev = now;
+    double span = (now - t0) / 1e9;
+    if (span < iv || !nf) return;
+
+    double frame_ms = span * 1000.0 / nf;
+    qsort(ft, (size_t)nf, sizeof *ft, cmp_float_desc);
+    float worst = ft[0], p99 = ft[nf / 100];  // (the 1% low: the frame time 1% of frames were slower than)
+    double g = gpu_ns >= gpu0 ? (gpu_ns - gpu0) / 1e6 / nf : -1;
+    double r = render_ns >= ren0 ? (render_ns - ren0) / 1e6 / nf : -1;
+    double m = game_ns >= game0 ? (game_ns - game0) / 1e6 / nf : -1;
+    double fps = nf / span;
+    // what held the frame back: none when the fps is at its target; else the part busy for most of the frame (GPU,
+    // render thread, the game's presenting thread), or, none of them near it, the game's other threads / waits
+    const char *lim = "none (at target)";
+    if (fps < target_fps * 0.97) {
+        double best = g, rb = 0; lim = "GPU";
+        if (r > best) best = r, lim = "render thread";
+        if (m > best) best = m, lim = "game thread";
+        rb = best / frame_ms;
+        if (rb < 0.8) lim = "other game threads / waits";
+    }
+    char cpu[64] = "";
+#ifdef _WIN32
+    FILETIME idle, kern, user, cr, ex, pk, pu;
+    if (GetSystemTimes(&idle, &kern, &user) && GetProcessTimes(GetCurrentProcess(), &cr, &ex, &pk, &pu)) {
+        uint64_t i = ft64(idle), k = ft64(kern), u = ft64(user), p = ft64(pk) + ft64(pu);
+        uint64_t total = (k - kern0) + (u - user0);
+        if (kern0 && total)
+            snprintf(cpu, sizeof cpu, "CPU %.0f%% (game %.0f%%)", 100.0 * (double)(total - (i - idle0)) / (double)total,
+                     100.0 * (double)(p - proc0) / (double)total);
+        idle0 = i, kern0 = k, user0 = u, proc0 = p;
+    }
+#endif
+    pthread_mutex_lock(&g_lock);
+    PerfStats s = g_stats;
+    pthread_mutex_unlock(&g_lock);
+    char mach[256], *w = mach;
+    size_t left = sizeof mach;
+#define PUT(...) do { int n_ = snprintf(w, left, __VA_ARGS__); if (n_ > 0 && (size_t)n_ < left) w += n_, left -= (size_t)n_; } while (0)
+    mach[0] = 0;
+    PUT("%s", cpu[0] ? cpu : "CPU ?");
+    // (no CPU temperature: Windows' thermal zone is the board's ACPI sensor, a constant 17 C on a Ryzen 7 5700X)
+    if (s.ram_used_mb > 0) PUT(" | RAM %.1f/%.0f GB (game %.1f GB)", s.ram_used_mb / 1024, s.ram_total_mb / 1024, s.ram_game_mb / 1024);
+    if (s.gpu_pct >= 0) PUT(" | GPU %.0f%%", s.gpu_pct);
+    else PUT(" | GPU ?");
+    if (s.gpu_temp_c > 0) PUT(" %.0fC", s.gpu_temp_c);
+    if (s.gpu_power_w > 0) PUT(" %.0f W", s.gpu_power_w);
+    if (s.gpu_clock_mhz > 0) PUT(" %.0f MHz", s.gpu_clock_mhz);
+    if (s.vram_used_mb > 0) PUT(", VRAM %.1f/%.1f GB", s.vram_used_mb / 1024, s.vram_total_mb > 0 ? s.vram_total_mb / 1024 : 0);
+#undef PUT
+    char cam[80] = "camera -";  // (no lighting pass since the last line: a menu, a loading screen)
+    uint64_t cf = __atomic_load_n(&g_cam_frame, __ATOMIC_ACQUIRE);
+    if (cf != cam_seen) snprintf(cam, sizeof cam, "camera %.0f %.0f %.0f", g_cam[0], g_cam[1], g_cam[2]);
+    cam_seen = cf;
+    LOG("[pc] t=%.0f %.1f fps (1%% low %.1f, worst %.0f ms) | per frame %.1f ms: GPU %.1f, render %.1f, game thread %.1f"
+            " -> limit: %s | %s | %s\n", t, fps, p99 > 0 ? 1000.0 / p99 : 0, worst, frame_ms, g, r, m, lim, mach, cam);
+    nf = 0;
+    t0 = now, gpu0 = gpu_ns, ren0 = render_ns, game0 = game_ns;
 }

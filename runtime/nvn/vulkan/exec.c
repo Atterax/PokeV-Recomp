@@ -10529,6 +10529,8 @@ static void gtao_before_lighting(Prog *pr) {
     TexBackend *db = de->tex->backend;
     if (!dv || !db) return;
     const float *c = (const float *)(uintptr_t)cam->addr;
+    extern void perfmon_set_camera(const float *pos, uint64_t frame);  // (the "[pc]" log line's camera: where it was)
+    perfmon_set_camera(c + 19 * 4, frame);
     float *pc = gtao.pc;
     memcpy(pc, c + 12 * 4, 16 * sizeof(float));  // m0..m3
     memcpy(pc + 16, c + 19 * 4, 4 * sizeof(float));  // cam
