@@ -18,11 +18,12 @@ static int64_t unix_now(void) {
     if (offset == -1) {
         int64_t off = 0;
         const char *v = getenv("LARECOMP_CLOCK");
-        int h, m;
-        if (v && sscanf(v, "%d:%d", &h, &m) == 2) {
+        int h, m, Y = 0, M = 0, D = 0;  // ("YYYY-MM-DD HH:MM": that day too - the Tera raid crystals change by the day)
+        if (v && (sscanf(v, "%d-%d-%d %d:%d", &Y, &M, &D, &h, &m) == 5 || (Y = 0, sscanf(v, "%d:%d", &h, &m) == 2))) {
             time_t now = time(NULL);
             struct tm tm;
             localtime_r(&now, &tm);
+            if (Y) tm.tm_year = Y - 1900, tm.tm_mon = M - 1, tm.tm_mday = D;
             tm.tm_hour = h, tm.tm_min = m, tm.tm_sec = 0, tm.tm_isdst = -1;
             off = (int64_t)mktime(&tm) - (int64_t)now;
             LOG("[time] LARECOMP_CLOCK: the clock starts at %02d:%02d\n", h, m);
