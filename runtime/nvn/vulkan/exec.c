@@ -6089,9 +6089,32 @@ static void gfast_finish(VkCommandBuffer cb) {
 // Pages the GPU writes itself (a compute dispatch's copy-back, gfast_finish) are never cached: draws over them read the
 // heap in place as before, and so does everything when the OS gives no write tracking. LARECOMP_VK_VCACHE=0: off.
 #define VC_PAGE 4096ull
-#define VC_TAB 8192                   // entries (open addressing)
+// Entries (open addressing). A range is kept until the table or the budget needs its place, so ranges from every
+// place drawn pile up: ~4000 in a town just loaded, and 8192 (the size until 2026-11-27) filled on a walk through the
+// map - then each new range evicted another within its 16 probes, the holes sent the workers' lookups the locked way
+// (vc_quick) and the full scans grew: a draw cost ~0.5 us more in a town after a tour than the same spot just loaded.
+// LARECOMP_VK_VC_TAB=<power of two up to VC_TAB>: a smaller table (tests: a full one at once).
+#define VC_TAB 32768
+static uint32_t vc_mask(void) {
+    static uint32_t m;
+    if (!m) {
+        long v = getenv("LARECOMP_VK_VC_TAB") ? atol(getenv("LARECOMP_VK_VC_TAB")) : VC_TAB;
+        m = v >= 64 && v <= VC_TAB && !(v & (v - 1)) ? (uint32_t)v - 1 : VC_TAB - 1;
+    }
+    return m;
+}
 #define VC_MAX_RANGE (64ull << 20)    // larger bound ranges: read in place
-#define VC_BUDGET (768ull << 20)      // device-local bytes kept; the least recently used go first
+#define VC_BUDGET_DEFAULT (768ull << 20)  // device-local bytes kept; the least recently used go first (LARECOMP_VK_VC_BUDGET_MB)
+static uint64_t vc_budget(void) {
+    static uint64_t b;
+    if (!b) b = getenv("LARECOMP_VK_VC_BUDGET_MB") && atoll(getenv("LARECOMP_VK_VC_BUDGET_MB")) > 0 ?
+                (uint64_t)atoll(getenv("LARECOMP_VK_VC_BUDGET_MB")) << 20 : VC_BUDGET_DEFAULT;
+    return b;
+}
+#define VC_BUDGET (vc_budget())
+// (the "[pc]" log line: vk_vcache_stats) ranges made, dropped, and the shadow workers' lock-free lookups sent to the
+// locked path, since the last line
+static _Atomic uint64_t vc_st_new, vc_st_drop, vc_st_slow, vc_st_scan;
 // sq: odd while the lock's holder changes the entry (vc_quick reads it without the lock); used_seq is claimed for the
 // submission by compare-and-swap (~0: being dropped); vc_npend grows atomically
 typedef struct { uint64_t lo, hi, used_seq; uint32_t gen, epoch, gpu_until; VkBuffer buf; VmaAllocation mem; bool gpu; _Atomic uint32_t sq; } VcEnt;
@@ -6141,6 +6164,7 @@ static inline bool vc_dirty(uint64_t p, uint32_t since) {
 // memory, and pages a compute dispatch or transform feedback wrote once stayed read in place for the rest of the
 // session - the vertices read across PCIe grew to ~10 GB per 2 s after half an hour (GPU time +25%, 60 fps lost)
 #define VC_GPU_HOLD 120u
+#define VC_SLACK (96ull << 20)  // (a full cache drops its oldest down to this under the budget at once)
 static bool vc_gpu_expired;  // (an entry turned cacheable again: vc_flush orders its copy after the GPU's writes)
 static uint64_t vc_bytes;
 #define VC_DEAD 1024
@@ -6168,6 +6192,7 @@ static bool vc_drop(VcEnt *e) {  // (freed once the submissions that may read it
     vc_wbegin(e);
     vc_dead[vc_ndead].b = e->buf; vc_dead[vc_ndead].m = e->mem; vc_dead[vc_ndead++].seq = u + VK_DEAD_MARGIN;
     vc_bytes -= e->hi - e->lo;
+    atomic_fetch_add_explicit(&vc_st_drop, 1, memory_order_relaxed);
     memset(e, 0, offsetof(VcEnt, sq));
     vc_wend(e);
     return true;
@@ -6300,9 +6325,9 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     if (!gmem_covers(lo, hi - lo)) return false;
     uint64_t pend = vk_pending_seq();
     uint64_t h = (lo * 0x9E3779B97F4A7C15ull) ^ (hi * 0xC2B2AE3D27D4EB4Full);
-    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (VC_TAB - 1), free_slot = ~0u, old_slot = ~0u;
+    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & vc_mask(), free_slot = ~0u, old_slot = ~0u;
     VcEnt *e = NULL;
-    for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (VC_TAB - 1)) {
+    for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & vc_mask()) {
         VcEnt *c = &vc_tab[slot];
         if (c->buf && c->lo == lo && c->hi == hi) { e = c; break; }
         if (!c->buf && free_slot == ~0u) free_slot = slot;
@@ -6315,7 +6340,28 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
             if (old_slot == ~0u || !vc_drop(&vc_tab[old_slot])) return false;
             free_slot = old_slot;
         }
-        while (vc_bytes + (hi - lo) > VC_BUDGET) {  // over budget: the least recently used entry goes
+        // over budget: the least recently used entries go. Once the cache is full - after a walk through the map;
+        // never in a game just loaded - a scan of all VC_TAB entries for each one dropped was a cost every new range
+        // paid (a player's tour: 0.17 us a draw more in a town than the same spot just loaded). So one scan, the
+        // entries in age order, and the oldest dropped down to VC_SLACK under the budget: a scan per 96 MB of new
+        // ranges. LARECOMP_VK_VC_BATCH_EVICT=0: one at a time, as before.
+        static int batch = -1;
+        if (batch < 0) batch = !getenv("LARECOMP_VK_VC_BATCH_EVICT") || atoi(getenv("LARECOMP_VK_VC_BATCH_EVICT"));
+        if (batch && vc_bytes + (hi - lo) > VC_BUDGET) {
+            static struct { uint64_t seq; uint32_t i; } age[VC_TAB];
+            int na = 0;
+            atomic_fetch_add_explicit(&vc_st_scan, 1, memory_order_relaxed);
+            for (int i = 0; i < VC_TAB; i++)
+                if (vc_tab[i].buf && vc_tab[i].used_seq < pend) age[na].seq = vc_tab[i].used_seq, age[na++].i = (uint32_t)i;
+            int cmp_age(const void *a, const void *b);
+            qsort(age, (size_t)na, sizeof age[0], cmp_age);
+            uint64_t want = VC_BUDGET > VC_SLACK * 2 ? VC_BUDGET - VC_SLACK : VC_BUDGET / 2;
+            for (int k = 0; k < na && vc_bytes + (hi - lo) > want; k++) {
+                if (&vc_tab[age[k].i] == &vc_tab[free_slot]) continue;
+                vc_drop(&vc_tab[age[k].i]);
+            }
+        }
+        while (vc_bytes + (hi - lo) > VC_BUDGET) {  // (one at a time: the batch freed too little, or it's off)
             int lru = -1;
             for (int i = 0; i < VC_TAB; i++)
                 if (vc_tab[i].buf && vc_tab[i].used_seq < pend && (lru < 0 || vc_tab[i].used_seq < vc_tab[lru].used_seq)) lru = i;
@@ -6333,6 +6379,7 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
         __atomic_store_n(&e->buf, nb, __ATOMIC_RELEASE);  // (last: vc_quick matches a range only with its buffer)
         vc_wend(e);
         vc_bytes += hi - lo;
+        atomic_fetch_add_explicit(&vc_st_new, 1, memory_order_relaxed);
     }
     uint32_t now = (uint32_t)vk_frame_counter() + 1;
     if (e->epoch != vc_epoch || (e->gpu && now >= e->gpu_until)) {  // (pages turned GPU-written since, or their marks expired)
@@ -6365,13 +6412,18 @@ static int vc_quick(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *o
     if (hi > gmem_size) return -1;
     uint64_t pend = vk_pending_seq();
     uint64_t h = (lo * 0x9E3779B97F4A7C15ull) ^ (hi * 0xC2B2AE3D27D4EB4Full);
-    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (VC_TAB - 1);
-    for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (VC_TAB - 1)) {
+    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & vc_mask();
+    for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & vc_mask()) {
         VcEnt *e = &vc_tab[slot];
         uint32_t s1 = atomic_load_explicit(&e->sq, memory_order_acquire);
         if (s1 & 1) return -1;
         VkBuffer b = __atomic_load_n(&e->buf, __ATOMIC_ACQUIRE);
-        if (!b) return -1;  // (not cached: vcache_lookup makes it)
+        // (an empty slot: vcache_lookup probes past them - entries dropped leave holes in the chains, and once the cache
+        // was full nearly every lookup met one and went the locked way, the workers waiting on each other. The range
+        // may sit further on; not found in the 16 probes: the locked way. LARECOMP_VK_VC_QUICK_HOLES=0: as before)
+        static int holes = -1;
+        if (holes < 0) holes = !getenv("LARECOMP_VK_VC_QUICK_HOLES") || atoi(getenv("LARECOMP_VK_VC_QUICK_HOLES"));
+        if (!b) { if (holes) continue; atomic_fetch_add_explicit(&vc_st_slow, 1, memory_order_relaxed); return -1; }
         if (e->lo != lo || e->hi != hi) continue;
         uint32_t now = (uint32_t)vk_frame_counter() + 1;
         if (e->epoch != vc_epoch || (e->gpu && now >= e->gpu_until)) return -1;  // (its GPU marks to look at again)
@@ -6390,7 +6442,23 @@ static int vc_quick(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *o
         *off = addr - gwin_base - lo;
         return 1;
     }
+    atomic_fetch_add_explicit(&vc_st_slow, 1, memory_order_relaxed);
     return -1;
+}
+int cmp_age(const void *a, const void *b) {  // (vcache_lookup's batch eviction: oldest first)
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+// (the "[pc]" log line) the vertex cache since the last call: its size, ranges made / dropped / full scans, and the
+// workers' lookups sent the locked way, per frame
+void vk_vcache_stats(char *out, size_t n, int frames) {
+    int live = 0;
+    for (int i = 0; i < VC_TAB; i++) live += vc_tab[i].buf != VK_NULL_HANDLE;
+    double f = frames > 0 ? frames : 1;
+    snprintf(out, n, "vcache %llu/%llu MB, %d ranges, a frame: %.1f new, %.1f dropped, %.2f scans, %.0f locked lookups",
+             (unsigned long long)(vc_bytes >> 20), (unsigned long long)(VC_BUDGET >> 20), live,
+             atomic_exchange(&vc_st_new, 0) / f, atomic_exchange(&vc_st_drop, 0) / f, atomic_exchange(&vc_st_scan, 0) / f,
+             atomic_exchange(&vc_st_slow, 0) / f);
 }
 
 static int vc_pend_cmp(const void *a, const void *b) {
