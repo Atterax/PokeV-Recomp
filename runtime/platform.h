@@ -57,6 +57,10 @@ typedef struct { uint32_t tid; uint64_t cpu_ns; char name[40]; } PlatThreadCpu;
 int plat_threads_cpu(PlatThreadCpu *out, int max);
 void plat_thread_name(const char *name);  // the calling thread's name (in that list and in debuggers)
 uint32_t plat_thread_id(void);  // the calling thread's id in that list
+// (the "[slow]" line's busy threads, sampled every frame) another thread kept open by id, and its CPU time so far
+void *plat_thread_open(uint32_t tid);
+uint64_t plat_thread_open_cpu_ns(void *h);  // (0 if unknown)
+void plat_thread_close(void *h);
 // The calling thread is one of the frame's critical threads: on Windows, no power throttling (EcoQoS) for it and, on a
 // hybrid CPU, a preference for the performance cores (selected CPU sets; LARECOMP_PCORE=0: off). Elsewhere a no-op.
 enum { PLAT_PERF_GAME, PLAT_PERF_RENDER, PLAT_PERF_VSYNC };

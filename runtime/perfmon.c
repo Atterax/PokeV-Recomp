@@ -543,6 +543,49 @@ static int cmp_float_desc(const void *a, const void *b) {
     return x < y ? 1 : x > y ? -1 : 0;
 }
 
+// ---- The "[slow]" line's busy threads: the CPU time each thread of a set (made at every "[pc]" line) used in the
+// frame, sampled at every present (~40 threads, ~40 us a frame; slowframe.c asks for the text of a slow one)
+enum { FT_MAX = 64 };
+static struct { void *h; uint64_t prev; char label[48]; } g_ft[FT_MAX];
+static int g_ft_n;
+void perfmon_slow_threads(char *out, size_t n) {
+    struct { int i; double ms; } top[4];
+    int nt = 0;
+    for (int i = 0; i < g_ft_n; i++) {
+        uint64_t c = plat_thread_open_cpu_ns(g_ft[i].h);
+        double ms = c >= g_ft[i].prev ? (c - g_ft[i].prev) / 1e6 : 0;
+        g_ft[i].prev = c;
+        if (!out || ms < 1) continue;
+        int at = nt;
+        while (at > 0 && top[at - 1].ms < ms) at--;
+        if (at >= 4) continue;
+        if (nt < 4) nt++;
+        memmove(&top[at + 1], &top[at], (size_t)(nt - 1 - at) * sizeof *top);
+        top[at].i = i, top[at].ms = ms;
+    }
+    if (!out) return;
+    out[0] = 0;
+    size_t len = 0;
+    for (int k = 0; k < nt && len < n; k++) {
+        int w = snprintf(out + len, n - len, "%s%s %.0f", k ? ", " : "", g_ft[top[k].i].label, top[k].ms);
+        if (w > 0) len += (size_t)w;
+    }
+}
+
+// a game thread's waits per frame as " +wait 4.8 (address 3.1, render queue 1.2)": the total and its two longest kinds
+// (kernel.h KW_*); "" for a thread that is not the game's (wait < 0) or hardly waited
+enum { KWN = 7 };
+static const char *const kw_name[KWN] = {"lock", "condvar", "address", "handles", "sleep", "render queue", "pacing"};
+static void wait_text(char *buf, size_t sz, double wait, const double *wk) {
+    buf[0] = 0;
+    if (wait < 0.1) return;
+    int k1 = 0, k2 = -1;
+    for (int k = 1; k < KWN; k++) if (wk[k] > wk[k1]) k1 = k;
+    for (int k = 0; k < KWN; k++) if (k != k1 && (k2 < 0 || wk[k] > wk[k2])) k2 = k;
+    if (k2 >= 0 && wk[k2] >= 0.1) snprintf(buf, sz, " +wait %.1f (%s %.1f, %s %.1f)", wait, kw_name[k1], wk[k1], kw_name[k2], wk[k2]);
+    else snprintf(buf, sz, " +wait %.1f (%s)", wait, kw_name[k1]);
+}
+
 void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t render_ns, uint64_t game_ns) {
     static double iv;
     if (g_log_on < 0) {
@@ -595,7 +638,14 @@ void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t re
     static PlatThreadCpu tprev[MAXT], tcur[MAXT];
     static int ntprev;
     int ntcur = plat_threads_cpu(tcur, MAXT);
-    struct { uint32_t tid; double ms; const char *name; } top[TOP];
+    // a game thread's time blocked per frame since the last line, by kind (kernel_thread_waits; kernel.h KW_*)
+    extern bool kernel_thread_waits(uint32_t tid, uint64_t out[KWN]);
+    static struct { uint32_t tid; uint64_t w[KWN]; } wprev[MAXT], wcur[MAXT];
+    static int nwprev;
+    int nwcur = 0;
+    for (int i = 0; i < ntcur && nwcur < MAXT; i++)
+        if (kernel_thread_waits(tcur[i].tid, wcur[nwcur].w)) wcur[nwcur++].tid = tcur[i].tid;
+    struct { uint32_t tid; double ms; const char *name; double wait, wk[KWN]; } top[TOP];
     int ntop = 0;
     for (int i = 0; i < ntcur; i++) {
         double d = -1;
@@ -607,23 +657,60 @@ void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t re
         if (at >= TOP) continue;
         if (ntop < TOP) ntop++;
         memmove(&top[at + 1], &top[at], (size_t)(ntop - 1 - at) * sizeof *top);
-        top[at].tid = tcur[i].tid, top[at].ms = d, top[at].name = tcur[i].name;
+        top[at].tid = tcur[i].tid, top[at].ms = d, top[at].name = tcur[i].name, top[at].wait = -1;
     }
-    char thr[400] = "", *tw = thr;
+    for (int i = 0; i < ntop; i++)
+        for (int c = 0; c < nwcur; c++) {
+            if (wcur[c].tid != top[i].tid) continue;
+            for (int p = 0; p < nwprev; p++) {
+                if (wprev[p].tid != top[i].tid) continue;
+                top[i].wait = 0;
+                for (int k = 0; k < KWN; k++) {
+                    top[i].wk[k] = wcur[c].w[k] >= wprev[p].w[k] ? (wcur[c].w[k] - wprev[p].w[k]) / 1e6 / nf : 0;
+                    top[i].wait += top[i].wk[k];
+                }
+                break;
+            }
+            break;
+        }
+    memcpy(wprev, wcur, (size_t)nwcur * sizeof *wcur);
+    nwprev = nwcur;
+    char thr[900] = "", *tw = thr;
     size_t tleft = sizeof thr;
     for (int i = 0; i < ntop; i++) {
         char lab[64];
         if (!kernel_thread_label(top[i].tid, lab, sizeof lab))
             snprintf(lab, sizeof lab, "%s", top[i].name[0] ? top[i].name : "other");
-        int k = snprintf(tw, tleft, "%s%s %.1f", i ? ", " : "", lab, top[i].ms);
+        char wt[96];
+        wait_text(wt, sizeof wt, top[i].wait, top[i].wk);
+        int k = snprintf(tw, tleft, "%s%s %.1f%s", i ? ", " : "", lab, top[i].ms, wt);
         if (k > 0 && (size_t)k < tleft) tw += k, tleft -= (size_t)k;
+    }
+    // the threads the "[slow]" line samples every frame (perfmon_slow_threads): the game's, ours that have a name, and
+    // any other that worked since the last line - kept open until the next line
+    for (int i = 0; i < g_ft_n; i++) plat_thread_close(g_ft[i].h);
+    g_ft_n = 0;
+    for (int i = 0; i < ntcur && g_ft_n < FT_MAX; i++) {
+        double d = -1;
+        for (int k = 0; k < ntprev; k++)
+            if (tprev[k].tid == tcur[i].tid) { d = tcur[i].cpu_ns >= tprev[k].cpu_ns ? (tcur[i].cpu_ns - tprev[k].cpu_ns) / 1e6 / nf : 0; break; }
+        char lab[48];
+        bool game = kernel_thread_label(tcur[i].tid, lab, sizeof lab);
+        if (!game && !tcur[i].name[0] && d < 0.2) continue;
+        if (!game) snprintf(lab, sizeof lab, "%s", tcur[i].name[0] ? tcur[i].name : "other");
+        if (!strcmp(lab, "perf sampler")) continue;
+        void *h = plat_thread_open(tcur[i].tid);
+        if (!h) continue;
+        g_ft[g_ft_n].h = h, g_ft[g_ft_n].prev = plat_thread_open_cpu_ns(h);
+        snprintf(g_ft[g_ft_n].label, sizeof g_ft[g_ft_n].label, "%s", lab);
+        g_ft_n++;
     }
     memcpy(tprev, tcur, (size_t)ntcur * sizeof *tcur);
     ntprev = ntcur;
     // what held the frame back, from the median frame (a few hitches don't move it: they are counted apart): none when
     // the fps is at its target; "hitches" when the median frame is on time; else whichever of the GPU and the busiest
     // thread was busy for most of the median frame, or, neither near it, waits (threads handing work to each other)
-    char lim[96] = "none (at target)";
+    char lim[200] = "none (at target)";
     if (fps < target_fps * 0.97) {
         double target_ms = 1000.0 / target_fps;
         if (median <= target_ms * 1.05) snprintf(lim, sizeof lim, "hitches");
@@ -637,7 +724,11 @@ void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t re
                 who = lab;
             }
             if (busy >= median * 0.8) snprintf(lim, sizeof lim, "%s (%.1f of %.1f ms)", who, busy, median);
-            else snprintf(lim, sizeof lim, "waits (busiest: %s %.1f of %.1f ms)", who, busy, median);
+            else {  // (the busiest thread's own waits name what it stood still for, when it is a game thread)
+                char wt[96] = "";
+                if (busy != g) wait_text(wt, sizeof wt, top[0].wait, top[0].wk);
+                snprintf(lim, sizeof lim, "waits (busiest: %s %.1f of %.1f ms%s)", who, busy, median, wt);
+            }
         }
     }
     char cpu[64] = "";

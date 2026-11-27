@@ -79,6 +79,9 @@ void slow_frame_present(uint64_t now, uint64_t gcpu) {
     Snap cur;
     snap(&cur, gcpu);
     uint64_t gap = last ? now - last : 0;
+    extern void perfmon_slow_threads(char *out, size_t n);  // (perfmon.c: each frame's busiest threads, sampled here)
+    char busy[200] = "";
+    perfmon_slow_threads(gap > (uint64_t)limit ? busy : NULL, sizeof busy);
     last = now;
     frames++;
     if (!(frames & 15)) level_check(now, &changed_at, NULL, 0);  // (sampled: a level change starts a load window)
@@ -102,7 +105,7 @@ void slow_frame_present(uint64_t now, uint64_t gcpu) {
         else {
             win_lines++;
             extern uint64_t renderer_present_count(void);
-            char b[640];
+            char b[900];
             int n = snprintf(b, sizeof b, "[slow] frame %llu %llu ms in %s:", (unsigned long long)renderer_present_count(),
                              (unsigned long long)(gap / 1000000), lv);
             const char *sep = " ";
@@ -139,6 +142,8 @@ void slow_frame_present(uint64_t now, uint64_t gcpu) {
             const char *rw = NULL;
             uint64_t rwn = rq_render_longest(&rw);
             if (rw && rwn >= 5000000) PART("%srender thread longest: %s %.0f ms", sep, rw, rwn / 1e6);
+            // which threads worked in this frame, ms of CPU each (the rest of a thread's frame: it waited)
+            if (busy[0]) PART("%sthreads cpu: %s ms", sep, busy);
 #undef PART
             LOG("%s\n", b);
             // (held up by the GPU - this thread waiting on it or on the render thread, which waits on it - with little

@@ -524,11 +524,16 @@ static void init_kwait_spin(void) {
     g_kwait_spin_ns = us > 0 ? us * 1000L : 0L;
 }
 
+_Static_assert(KW_RENDER == 5 && KW_PACE == 6, "rqueue.c / pace.c pass these as numbers");
+void kernel_note_wait(int kind, uint64_t ns) {
+    if (t_cur && kind >= 0 && kind < KW_N) t_cur->wait_ns[kind] += ns;
+}
 static uint32_t block_current(int64_t timeout_ns) {
     KThread *t = t_cur;
     struct timespec ts;
     if (timeout_ns >= 0) deadline(&ts, timeout_ns);
     t->wait_since = plat_now_ns();
+    int wk = t->wait_kind == WAIT_MUTEX ? KW_LOCK : t->wait_kind == WAIT_CONDVAR ? KW_CONDVAR : KW_ADDRESS;  // ("[pc]")
     waitlist_add(t);
     // A short spin before sleeping. The wait is already on the list - a waker clears wait_kind under g_klock exactly as
     // for a sleeper (the condition signal then finds nobody, harmless) - so only the sleep is put off. Waking a thread
@@ -563,6 +568,7 @@ static uint32_t block_current(int64_t timeout_ns) {
         }
     }
     waitlist_remove(t);
+    t->wait_ns[wk] += plat_now_ns() - t->wait_since;  // (spin included: blocked all the same)
     return t->wait_result;
 }
 
@@ -791,6 +797,7 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
         t->snext = g_syncwaiters;
         g_syncwaiters = t;
         bool ok = kwait(timeout < 0 ? -1 : timeout, &ts);
+        t->wait_ns[KW_HANDLES] += plat_now_ns() - t->wait_since;
         for (KThread **p = &g_syncwaiters; *p; p = &(*p)->snext)
             if (*p == t) { *p = t->snext; break; }
         t->in_sync_wait = false;
@@ -926,6 +933,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
             struct timespec ts = {(time_t)(d / 1000000000), (long)(d % 1000000000)};
             nanosleep(&ts, NULL);
             g_blocked_ns += plat_now_ns() - now;
+            kernel_note_wait(KW_SLEEP, plat_now_ns() - now);
         }
         break;
     }
@@ -1403,4 +1411,14 @@ bool kernel_thread_label(uint32_t tid, char *out, size_t n) {
     if (name[0]) snprintf(out, n, "game %s", name);
     else snprintf(out, n, "game %s%llx", is_main ? "main " : "", (unsigned long long)entry);
     return true;
+}
+
+// (the "[pc]" log line) a game thread's time blocked so far, by kind (KW_*), from its host thread id. false: not one.
+bool kernel_thread_waits(uint32_t tid, uint64_t out[KW_N]) {
+    bool found = false;
+    klock();
+    for (KThread *t = g_threads; t && !found; t = t->anext)
+        if (t->started && !t->finished && t->host_tid == tid) memcpy(out, t->wait_ns, sizeof t->wait_ns), found = true;
+    pthread_mutex_unlock(&g_klock);
+    return found;
 }

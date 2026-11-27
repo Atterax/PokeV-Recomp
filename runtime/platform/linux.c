@@ -495,3 +495,6 @@ bool plat_window_screen_hash(void *hwnd, uint32_t *out) { (void)hwnd, (void)out;
 int plat_threads_cpu(PlatThreadCpu *out, int max) { (void)out, (void)max; return 0; }
 void plat_thread_name(const char *name) { (void)name; }
 uint32_t plat_thread_id(void) { return 0; }
+void *plat_thread_open(uint32_t tid) { (void)tid; return NULL; }
+uint64_t plat_thread_open_cpu_ns(void *h) { (void)h; return 0; }
+void plat_thread_close(void *h) { (void)h; }

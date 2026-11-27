@@ -9,6 +9,11 @@
 
 typedef enum { KOBJ_THREAD = 1, KOBJ_EVENT, KOBJ_SESSION, KOBJ_SHMEM, KOBJ_TMEM } KType;
 typedef enum { WAIT_NONE = 0, WAIT_MUTEX, WAIT_CONDVAR, WAIT_ARBITER } WaitKind;
+// (the "[pc]" log line) a game thread's time blocked, by what it waited on: a lock (ArbitrateLock), a condition
+// variable, an address (WaitForAddress: the SDK's events, semaphores, light events), handles (WaitSynchronization),
+// a sleep (SleepThread), our render queue (rqueue.c: room in it, a present), frame pacing (pace.c)
+enum { KW_LOCK, KW_CONDVAR, KW_ADDRESS, KW_HANDLES, KW_SLEEP, KW_RENDER, KW_PACE, KW_N };
+void kernel_note_wait(int kind, uint64_t ns);  // (the calling thread's, if a game thread)
 
 typedef struct KObject {
     KType type;
@@ -49,6 +54,7 @@ struct KThread {
     uint64_t sync_handles;
     int32_t sync_count;
     uint32_t host_tid;  // (the "[pc]" log line: its host thread's id, plat_thread_id; kernel_thread_label)
+    uint64_t wait_ns[KW_N];  // (and its time blocked so far, by kind: kernel_note_wait; written by the thread alone)
 };
 
 typedef struct KSharedMem {

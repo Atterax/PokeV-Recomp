@@ -232,6 +232,19 @@ void plat_thread_name(const char *name) {
     if (set_desc && MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 64)) set_desc(GetCurrentThread(), w);
 }
 uint32_t plat_thread_id(void) { return (uint32_t)GetCurrentThreadId(); }
+static uint64_t thread_cpu_ns_of(HANDLE h) {
+#if defined(__x86_64__) || defined(_M_X64)
+    InitOnceExecuteOnce(&tsc_once, tsc_calibrate, NULL, NULL);
+    ULONG64 cyc;
+    if (tsc_per_ns > 0 && QueryThreadCycleTime(h, &cyc)) return (uint64_t)((double)cyc / tsc_per_ns);
+#endif
+    FILETIME c, e, k, u;
+    if (!GetThreadTimes(h, &c, &e, &k, &u)) return 0;
+    return ((((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime) + (((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime)) * 100;
+}
+void *plat_thread_open(uint32_t tid) { return OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid); }
+uint64_t plat_thread_open_cpu_ns(void *h) { return h ? thread_cpu_ns_of((HANDLE)h) : 0; }
+void plat_thread_close(void *h) { if (h) CloseHandle((HANDLE)h); }
 int plat_threads_cpu(PlatThreadCpu *out, int max) {
     InitOnceExecuteOnce(&desc_once, desc_init, NULL, NULL);
 #if defined(__x86_64__) || defined(_M_X64)
