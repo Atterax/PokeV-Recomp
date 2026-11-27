@@ -51,6 +51,12 @@ int plat_thread_realtime_check(uint64_t period_ns);  // (the calling thread, aft
 int plat_cpu_count(void);  // logical cores this process may run on (its affinity mask); 0 if unknown
 void plat_thread_guest(int prio);  // a guest thread's host scheduling class from its Switch priority (lower = more urgent)
 uint64_t plat_thread_cpu_ns(void);  // the calling thread's CPU time so far (user + system; diagnostics)
+// The "[pc]" log line's busiest threads: every thread of the process with the CPU time it used so far and its name
+// (plat_thread_name; "" if none). Windows only (0 threads elsewhere).
+typedef struct { uint32_t tid; uint64_t cpu_ns; char name[40]; } PlatThreadCpu;
+int plat_threads_cpu(PlatThreadCpu *out, int max);
+void plat_thread_name(const char *name);  // the calling thread's name (in that list and in debuggers)
+uint32_t plat_thread_id(void);  // the calling thread's id in that list
 // The calling thread is one of the frame's critical threads: on Windows, no power throttling (EcoQoS) for it and, on a
 // hybrid CPU, a preference for the performance cores (selected CPU sets; LARECOMP_PCORE=0: off). Elsewhere a no-op.
 enum { PLAT_PERF_GAME, PLAT_PERF_RENDER, PLAT_PERF_VSYNC };

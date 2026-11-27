@@ -16,6 +16,7 @@
 #include "perfmon.h"
 #include "settings.h"
 #include "rt.h"
+#include "platform.h"
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
@@ -376,6 +377,7 @@ static void machine_clear(PerfStats *s) {
 }
 
 static void *sampler_thread(void *arg) {
+    { extern void plat_thread_name(const char *); plat_thread_name("perf sampler"); }  // (the "[pc]" log line's busiest threads)
     (void)arg;
 #ifdef _WIN32
     uint64_t last_idle = 0, last_kern = 0, last_user = 0, last_proc = 0;
@@ -583,15 +585,60 @@ void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t re
     double r = render_ns >= ren0 ? (render_ns - ren0) / 1e6 / nf : -1;
     double m = game_ns >= game0 ? (game_ns - game0) / 1e6 / nf : -1;
     double fps = nf / span;
-    // what held the frame back: none when the fps is at its target; else the part busy for most of the frame (GPU,
-    // render thread, the game's presenting thread), or, none of them near it, the game's other threads / waits
-    const char *lim = "none (at target)";
+    float median = ft[nf / 2];
+    int hitches = 0;  // (frames over 50 ms: the "[slow]" lines' threshold)
+    while (hitches < nf && ft[hitches] > 50.0f) hitches++;
+    // the busiest threads: each thread's CPU time since the last line, per frame (plat_threads_cpu), named by
+    // kernel_thread_label (the game's) or plat_thread_name (ours)
+    enum { MAXT = 512, TOP = 5 };
+    extern bool kernel_thread_label(uint32_t tid, char *out, size_t n);
+    static PlatThreadCpu tprev[MAXT], tcur[MAXT];
+    static int ntprev;
+    int ntcur = plat_threads_cpu(tcur, MAXT);
+    struct { uint32_t tid; double ms; const char *name; } top[TOP];
+    int ntop = 0;
+    for (int i = 0; i < ntcur; i++) {
+        double d = -1;
+        for (int k = 0; k < ntprev; k++)
+            if (tprev[k].tid == tcur[i].tid) { d = tcur[i].cpu_ns >= tprev[k].cpu_ns ? (tcur[i].cpu_ns - tprev[k].cpu_ns) / 1e6 / nf : -1; break; }
+        if (d < 0.2) continue;  // (new since the last line, or idle)
+        int at = ntop;
+        while (at > 0 && top[at - 1].ms < d) at--;
+        if (at >= TOP) continue;
+        if (ntop < TOP) ntop++;
+        memmove(&top[at + 1], &top[at], (size_t)(ntop - 1 - at) * sizeof *top);
+        top[at].tid = tcur[i].tid, top[at].ms = d, top[at].name = tcur[i].name;
+    }
+    char thr[400] = "", *tw = thr;
+    size_t tleft = sizeof thr;
+    for (int i = 0; i < ntop; i++) {
+        char lab[64];
+        if (!kernel_thread_label(top[i].tid, lab, sizeof lab))
+            snprintf(lab, sizeof lab, "%s", top[i].name[0] ? top[i].name : "other");
+        int k = snprintf(tw, tleft, "%s%s %.1f", i ? ", " : "", lab, top[i].ms);
+        if (k > 0 && (size_t)k < tleft) tw += k, tleft -= (size_t)k;
+    }
+    memcpy(tprev, tcur, (size_t)ntcur * sizeof *tcur);
+    ntprev = ntcur;
+    // what held the frame back, from the median frame (a few hitches don't move it: they are counted apart): none when
+    // the fps is at its target; "hitches" when the median frame is on time; else whichever of the GPU and the busiest
+    // thread was busy for most of the median frame, or, neither near it, waits (threads handing work to each other)
+    char lim[96] = "none (at target)";
     if (fps < target_fps * 0.97) {
-        double best = g, rb = 0; lim = "GPU";
-        if (r > best) best = r, lim = "render thread";
-        if (m > best) best = m, lim = "game thread";
-        rb = best / frame_ms;
-        if (rb < 0.8) lim = "other game threads / waits";
+        double target_ms = 1000.0 / target_fps;
+        if (median <= target_ms * 1.05) snprintf(lim, sizeof lim, "hitches");
+        else {
+            double busy = g;
+            const char *who = "GPU";
+            char lab[64];
+            if (ntop && top[0].ms > busy) {
+                busy = top[0].ms;
+                if (!kernel_thread_label(top[0].tid, lab, sizeof lab)) snprintf(lab, sizeof lab, "%s", top[0].name[0] ? top[0].name : "other");
+                who = lab;
+            }
+            if (busy >= median * 0.8) snprintf(lim, sizeof lim, "%s (%.1f of %.1f ms)", who, busy, median);
+            else snprintf(lim, sizeof lim, "waits (busiest: %s %.1f of %.1f ms)", who, busy, median);
+        }
     }
     char cpu[64] = "";
 #ifdef _WIN32
@@ -626,8 +673,9 @@ void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t re
     uint64_t cf = __atomic_load_n(&g_cam_frame, __ATOMIC_ACQUIRE);
     if (cf != cam_seen) snprintf(cam, sizeof cam, "camera %.0f %.0f %.0f", g_cam[0], g_cam[1], g_cam[2]);
     cam_seen = cf;
-    LOG("[pc] t=%.0f %.1f fps (1%% low %.1f, worst %.0f ms) | per frame %.1f ms: GPU %.1f, render %.1f, game thread %.1f"
-            " -> limit: %s | %s | %s\n", t, fps, p99 > 0 ? 1000.0 / p99 : 0, worst, frame_ms, g, r, m, lim, mach, cam);
+    LOG("[pc] t=%.0f %.1f fps (median %.1f ms, 1%% low %.1f, worst %.0f ms, %d hitches) | per frame %.1f ms: GPU %.1f, render %.1f,"
+        " present thread %.1f -> limit: %s | threads ms/frame: %s | %s | %s\n", t, fps, median, p99 > 0 ? 1000.0 / p99 : 0, worst,
+        hitches, frame_ms, g, r, m, lim, thr[0] ? thr : "-", mach, cam);
     nf = 0;
     t0 = now, gpu0 = gpu_ns, ren0 = render_ns, game0 = game_ns;
 }

@@ -490,3 +490,8 @@ int plat_rename(const char *from, const char *to) {
 }
 
 bool plat_window_screen_hash(void *hwnd, uint32_t *out) { (void)hwnd, (void)out; return false; }  // (Windows only)
+
+// (the "[pc]" log line's busiest threads: Windows only)
+int plat_threads_cpu(PlatThreadCpu *out, int max) { (void)out, (void)max; return 0; }
+void plat_thread_name(const char *name) { (void)name; }
+uint32_t plat_thread_id(void) { return 0; }

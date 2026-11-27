@@ -13,6 +13,7 @@
 #include <direct.h>
 #include <ctype.h>
 
+#include <tlhelp32.h>
 #include "../platform.h"
 
 void rt_crash_explain(char *out, size_t n, const char *log_path);  // runtime/crash_explain.c
@@ -210,6 +211,63 @@ uint64_t plat_thread_cpu_ns(void) {
     if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return 0;
     uint64_t kt = ((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime, ut = ((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime;
     return (kt + ut) * 100;  // (100 ns units)
+}
+
+// ---- the process's threads and their CPU time (platform.h plat_threads_cpu: the "[pc]" log line)
+typedef HRESULT(WINAPI *SetThreadDescription_t)(HANDLE, PCWSTR);
+typedef HRESULT(WINAPI *GetThreadDescription_t)(HANDLE, PWSTR *);
+static SetThreadDescription_t set_desc;
+static GetThreadDescription_t get_desc;
+static INIT_ONCE desc_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK desc_init(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o, (void)p, (void)c;
+    HMODULE k = GetModuleHandleA("kernel32.dll");  // (Windows 10 1607 and later)
+    set_desc = k ? (SetThreadDescription_t)(void *)GetProcAddress(k, "SetThreadDescription") : NULL;
+    get_desc = k ? (GetThreadDescription_t)(void *)GetProcAddress(k, "GetThreadDescription") : NULL;
+    return TRUE;
+}
+void plat_thread_name(const char *name) {
+    InitOnceExecuteOnce(&desc_once, desc_init, NULL, NULL);
+    wchar_t w[64];
+    if (set_desc && MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 64)) set_desc(GetCurrentThread(), w);
+}
+uint32_t plat_thread_id(void) { return (uint32_t)GetCurrentThreadId(); }
+int plat_threads_cpu(PlatThreadCpu *out, int max) {
+    InitOnceExecuteOnce(&desc_once, desc_init, NULL, NULL);
+#if defined(__x86_64__) || defined(_M_X64)
+    InitOnceExecuteOnce(&tsc_once, tsc_calibrate, NULL, NULL);
+#else
+    const double tsc_per_ns = 0;  // (GetThreadTimes below)
+#endif
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    DWORD pid = GetCurrentProcessId();
+    THREADENTRY32 te = {.dwSize = sizeof te};
+    int n = 0;
+    for (BOOL ok = Thread32First(snap, &te); ok && n < max; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != pid) continue;
+        HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+        if (!h) continue;
+        PlatThreadCpu *t = &out[n];
+        t->tid = te.th32ThreadID;
+        t->name[0] = 0;
+        ULONG64 cyc;
+        FILETIME c, e, k, u;
+        if (tsc_per_ns > 0 && QueryThreadCycleTime(h, &cyc)) t->cpu_ns = (uint64_t)((double)cyc / tsc_per_ns);
+        else if (GetThreadTimes(h, &c, &e, &k, &u))
+            t->cpu_ns = ((((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime) + (((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime)) * 100;
+        else { CloseHandle(h); continue; }
+        PWSTR d = NULL;
+        if (get_desc && SUCCEEDED(get_desc(h, &d)) && d) {
+            WideCharToMultiByte(CP_UTF8, 0, d, -1, t->name, sizeof t->name, NULL, NULL);
+            t->name[sizeof t->name - 1] = 0;
+            LocalFree(d);
+        }
+        CloseHandle(h);
+        n++;
+    }
+    CloseHandle(snap);
+    return n;
 }
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -567,7 +625,6 @@ void plat_fatal_notice(void) {
 // build/samples.txt: "<thread id> <rip> <count>" lines (map the addresses with tools/za/samples.py and nm).
 // LARECOMP_SAMPLE_CALLER=<lo hex>,<hi hex>: samples inside that range (a leaf function such as memcmp) also count the
 // return address on top of the stack, under thread id | 0x80000000 - who calls it.
-#include <tlhelp32.h>
 #define SAMP_TAB (1u << 20)
 static struct { uint64_t rip; uint32_t tid, n; } *samp;
 static void samp_add(uint64_t rip, uint32_t tid) {

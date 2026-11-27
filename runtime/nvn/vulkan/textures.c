@@ -989,6 +989,7 @@ static void unpack_some(void) {  // (the queue's next items, until none are left
 }
 
 static void *unpack_helper(void *arg) {
+    { extern void plat_thread_name(const char *); plat_thread_name("texture unpack"); }  // (the "[pc]" log line's busiest threads)
     (void)arg;
     uint32_t seen = 0;
     for (;;) {

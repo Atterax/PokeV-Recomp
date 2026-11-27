@@ -418,6 +418,7 @@ static inline unsigned clod_block(const uint8_t *p) {
 #endif
 
 static void *clod_thread(void *unused) {
+    { extern void plat_thread_name(const char *); plat_thread_name("npc detail"); }  // (the "[pc]" log line's busiest threads)
     (void)unused;
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
