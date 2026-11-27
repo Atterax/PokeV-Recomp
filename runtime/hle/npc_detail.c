@@ -432,8 +432,27 @@ static void *clod_thread(void *unused) {
     uint64_t fast_until = 0;
     int logged = -1, last_n = -1, nlog = 0;
     for (;;) {
-        if (clod_hurry) { clod_hurry = false; fast_until = clod_ms() + 20000; }
-        clod_sleep(clod_ms() < fast_until ? 250 : 2000);
+        // The rest before a pass. A pass reads the ~4.6 GB of guest data (~0.55-0.85 s), and back to back - every 250 ms
+        // for 20 s after each field load, which on a walk through the map is nearly all the time - it took the memory
+        // bandwidth and the shared cache from the render thread and the shadow workers: a draw 2.83 -> 3.0-3.2 us in a
+        // town (3.4-4.0 in a player's tour), and the game's own threads with them. Now two passes come 250 ms apart
+        // after a load, as before (a new load cuts a rest short), but between loads within those 20 s a pass rests
+        // three times its own length (at most a quarter of the time reading: 2.9 us a draw). LARECOMP_CLOD_PACE=0:
+        // every 250 ms as before.
+        static int pace = -1;
+        if (pace < 0) pace = !getenv("LARECOMP_CLOD_PACE") || atoi(getenv("LARECOMP_CLOD_PACE")) != 0;
+        static uint64_t pass_ms;
+        static int fresh;  // (passes still to come 250 ms apart: two after each load - what it brings in is found at once)
+        if (clod_hurry) { clod_hurry = false; fast_until = clod_ms() + 20000; fresh = 2; }
+        uint64_t rest = clod_ms() < fast_until ? 250 : 2000;
+        if (pace && rest == 250 && !fresh && pass_ms * 3 > rest) rest = pass_ms * 3;
+        for (uint64_t t0 = clod_ms(), el; (el = clod_ms() - t0) < rest;) {  // (in slices: a load cuts a long rest short)
+            if (pace && clod_hurry && el >= 250) break;
+            clod_sleep(rest - el < 50 ? (unsigned)(rest - el) : 50);
+        }
+        if (clod_hurry) { clod_hurry = false; fast_until = clod_ms() + 20000; fresh = 2; }
+        if (fresh > 0) fresh--;
+        uint64_t pass_t0 = clod_ms();
         int world = rt_sv_world_part("STANDINS"), nr = kernel_data_regions(ra, rs, 1024), nc = 0, ng = 0, ns = 0, no = 0, n = 0;
         int nco = 0;
         static int all = -1;  // (LARECOMP_WORLD_OBJECTS=all: every object of the field farther, as before)
@@ -521,6 +540,7 @@ static void *clod_thread(void *unused) {
                 else for (int j = 0; j < 4; j++) d[j] = far_copy[k].game[j] * m;
             }
         }
+        pass_ms = clod_ms() - pass_t0;  // (the scan's own time: the rest between loads is three times it)
         set_index();  // (the objects' blocks, for the next pass)
         for (int i = 0; i < nc; i++) {
             ClodSeen *s = cand[i].load > 0 ? pair_game(cand[i].at, cand[i].pair, clod_ok) : NULL;
