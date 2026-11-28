@@ -277,6 +277,11 @@ void settings_load(void) {
             g_settings.ui_lang = !strcmp(val, "pt") ? UI_LANG_PT : !strcmp(val, "en") ? UI_LANG_EN : UI_LANG_AUTO;
             continue;
         }
+        if (!strcmp(key, "active_game")) {
+            g_settings.active_game = !strcmp(val, "violet") ? ACTIVE_GAME_VIOLET
+                                   : !strcmp(val, "scarlet") ? ACTIVE_GAME_SCARLET : ACTIVE_GAME_AUTO;
+            continue;
+        }
         if (fields != 2) continue;
         if (!strcmp(key, "aspect")) g_settings.aspect = !strcmp(val, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
         else if (!strcmp(key, "fullscreen")) g_settings.fullscreen = atoi(val) != 0;
@@ -522,6 +527,8 @@ void settings_save(void) {
     if (g_settings.rando_options[0]) fprintf(f, "rando_options = %s\n", g_settings.rando_options);
     static const char *const ui_lang[] = {"auto", "en", "pt"};
     fprintf(f, "launcher_language = %s\n", ui_lang[g_settings.ui_lang <= UI_LANG_PT ? g_settings.ui_lang : 0]);
+    static const char *const active_game[] = {"auto", "violet", "scarlet"};
+    fprintf(f, "active_game = %s\n", active_game[g_settings.active_game <= ACTIVE_GAME_SCARLET ? g_settings.active_game : 0]);
     fprintf(f, "mods_order = %s\nmods_off = %s\n", g_settings.mods_order, g_settings.mods_off);
     fclose(f);
 }

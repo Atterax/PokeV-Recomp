@@ -107,9 +107,15 @@ terminado e só foi testado em uma máquina (Intel Arc B580, Xeon E5-2650 v4, Wi
 
 - A taxa de quadros é instável no mundo aberto (em torno de 40 fps na máquina de teste, com quedas), e há travadinhas
   na primeira vez que cada shader é compilado.
-- Tanto *Pokémon Violet* 4.0.0 quanto *Pokémon Scarlet* 4.0.0 são suportados pelo mesmo executável; porém, uma mesma
-  pasta de dados armazena um jogo extraído por vez (use pastas `LARECOMP_DATA_ROOT` separadas para manter ambos prontos
-  sem reextrair). Os saves permanecem isolados (`save/save_0` para Violet, `save/scarlet/save_0` para Scarlet).
+- Tanto *Pokémon Violet* 4.0.0 quanto *Pokémon Scarlet* 4.0.0 são suportados pelo mesmo executável e podem coexistir
+  na mesma pasta de dados usando o seletor **Pokémon Violet | Pokémon Scarlet** no launcher:
+  - Instalações existentes da v0.3.0 em `extracted/` são preservadas no lugar sem migração; o segundo jogo fica em
+    `games/scarlet/` (ou `games/violet/` caso `extracted/` já contenha Scarlet).
+  - Saves (`save/save_0` para Violet, `save/scarlet/save_0` para Scarlet) e DLC (`aoc/<title_id>.bin`) são isolados.
+  - Objetos compilados em comum são compartilhados em `cache/objects/<env_hash>/<source_hash>.o` (chaveados por
+    compilador, flags, headers e SHA-256 do C gerado), enquanto `gamelib_entry` e `lasgame` permanecem por jogo —
+    preparar o segundo jogo reutiliza ~99,9% dos objetos compilados.
+  - `mods/` e `larecomp.ini` continuam compartilhados na pasta de dados.
 - **O Linux quase não foi testado.** As releases incluem um AppImage compilado automaticamente a partir do mesmo
   código. Um contribuidor o abriu e conferiu a preparação no Bazzite (RTX 5070 Ti); ninguém relatou uma sessão de
   jogo completa ainda. Relatos são bem-vindos ([docs/linux.md](docs/linux.md) lista o

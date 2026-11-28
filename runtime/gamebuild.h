@@ -17,6 +17,9 @@ typedef struct {
     bool (*cancelled)(void);  // optional, polled on this thread; completed objects stay reusable
 } GameBuildOpts;
 
+// Optional shared object cache directory (<data_root>/cache/objects); NULL derives it from game_dir.
+void gamebuild_set_shared_cache(const char *dir);
+
 // Builds it (a few minutes). false: why says what went wrong (details in the log).
 bool gamebuild_run(const char *game_dir, const GameBuildOpts *opts, char *why, size_t why_size);
 // After a failed gamebuild_run: a helper was killed by a signal (e.g. out of memory); why then says so, for the player.

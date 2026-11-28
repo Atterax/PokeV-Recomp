@@ -359,8 +359,14 @@ static void add_cflags(Args *a, const Tools *t, bool giant) {
 }
 
 static char g_full_id[GAMELIB_FULL_ID_SIZE];  // this build's library id (gamelib_full_id): GAMELIB_ID-<build ID>
+static char g_shared_cache_dir[1100];
 
-static PlatProc start_compile(const Tools *t, const Unit *u) {
+void gamebuild_set_shared_cache(const char *dir) {
+    if (dir && *dir) snprintf(g_shared_cache_dir, sizeof g_shared_cache_dir, "%s", dir);
+    else g_shared_cache_dir[0] = 0;
+}
+
+static PlatProc start_compile(const Tools *t, const Unit *u, bool embed_id) {
     Args a = {0};
     compiler(&a, t);
     bool giant = cold_giant(u->src);
@@ -372,9 +378,11 @@ static PlatProc start_compile(const Tools *t, const Unit *u) {
     char inc[1200];
     snprintf(inc, sizeof inc, "-I%s", t->inc);
     add(&a, inc);
-    char id[GAMELIB_FULL_ID_SIZE + 32];
-    snprintf(id, sizeof id, "-DGAMELIB_ID=\"%s\"", g_full_id);
-    add(&a, id);
+    if (embed_id) {  // only gamelib_entry.c embeds GAMELIB_ID; chunk objects are Build-ID independent
+        char id[GAMELIB_FULL_ID_SIZE + 32];
+        snprintf(id, sizeof id, "-DGAMELIB_ID=\"%s\"", g_full_id);
+        add(&a, id);
+    }
     add(&a, "-c");
     add(&a, u->src);
     add(&a, "-o");
@@ -382,6 +390,13 @@ static PlatProc start_compile(const Tools *t, const Unit *u) {
     PlatProc p = spawn(a.v, u->log);
     args_free(&a);
     return p;
+}
+
+static void resolve_shared_cache_dir(char *out, size_t n) {
+    out[0] = 0;
+    if (g_shared_cache_dir[0]) { snprintf(out, n, "%s", g_shared_cache_dir); return; }
+    const char *env = getenv("LARECOMP_SHARED_CACHE");
+    if (env && *env) snprintf(out, n, "%s", env);
 }
 
 // ------------------------------------------------------------------ the build
@@ -418,13 +433,19 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
     // Compiler/header/flag changes invalidate every object; entry always rebuilds because it embeds the library id.
     const char *inputs[] = {input_paths[2], input_paths[3], input_paths[4], input_paths[5], t.cc};
     // The compiler's contents identify it, so relocating the app does not discard reusable objects.
-    snprintf(spec, sizeof spec, "LASBUILD3\n%s\n%s\n%s\nzig=%d pointer=%d%s%s\n", GAMELIB_BASE_ID,
-             GAMELIB_CFLAGS, GAMELIB_SHARED, t.zig, (int)sizeof(void *),  // (+ the Linux zig target: objects from
+    snprintf(spec, sizeof spec, "LASBUILD3\n%s\n%s\n%s\nzig=%d pointer=%d old_cpu=%d%s%s\n", GAMELIB_BASE_ID,
+             GAMELIB_CFLAGS, GAMELIB_SHARED, t.zig, (int)sizeof(void *), gamelib_old_cpu() ? 1 : 0,
              t.zig && ZIG_TARGET[0] ? " target=" : "", t.zig ? ZIG_TARGET : "");  // before it are rebuilt once)
     if (o->progress) o->progress(0, "Checking completed build files...");
     bool resuming = build_cache_resumable(game_dir);  // (a cancelled or interrupted build; read before open marks this one)
     BuildCache *cache = build_cache_open(game_dir, spec, inputs, 5, why, why_size);
     if (!cache) return false;
+    char shared_dir[1100];
+    resolve_shared_cache_dir(shared_dir, sizeof shared_dir);
+    if (shared_dir[0]) {
+        build_cache_set_shared_dir(cache, shared_dir);
+        LOG("[gamebuild] shared object cache: %s\n", shared_dir);
+    }
     // an update keeps the last good build's objects (open drops them when compiler, headers or flags changed)
     bool update = false;
     if (!resuming) {
@@ -560,10 +581,15 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
         // compiles
         while (nrun < jobs && next < units.n) {
             Unit *u = &units.u[next];
-            int cached = build_cache_object(cache, u->stem, u->src, u->source_hash);
+            bool shareable = (next != 0);
+            char resolved_obj[1100] = {0};
+            int cached = build_cache_object_ex(cache, u->stem, u->src, shareable, u->source_hash, resolved_obj);
             if (cached < 0) { snprintf(why, why_size, "A generated source file is missing or unreadable."); ok = false; break; }
-            if (cached && next != 0) { done_bytes += u->bytes; ++reused; ++next; continue; }
-            PlatProc p = start_compile(&t, &units.u[next]);
+            if (cached && next != 0) {
+                if (resolved_obj[0]) snprintf(u->obj, sizeof u->obj, "%s", resolved_obj);
+                done_bytes += u->bytes; ++reused; ++next; continue;
+            }
+            PlatProc p = start_compile(&t, &units.u[next], next == 0);
             if (!p) { snprintf(why, why_size, "the compiler didn't start"); ok = false; break; }
             run[nrun].p = p, run[nrun].unit = next++;
             nrun++;
@@ -571,17 +597,20 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
         for (int k = 0; k < nrun; k++) {
             int r = finished(run[k].p);
             if (r < 0) continue;
-            Unit *u = &units.u[run[k].unit];
+            int uidx = run[k].unit;
+            Unit *u = &units.u[uidx];
             if (r != 0 && g_quitting) { ok = false; break; }  // (quitting mid-build ended the compilers: not a failure)
+            char resolved_obj[1100] = {0};
             if (r != 0) {
                 char what[1200];
                 snprintf(what, sizeof what, "compiling %s", u->src);
                 snprintf(why, why_size, "the game code didn't compile");
                 helper_failed(what, r, u->log, why, why_size);
                 ok = false;
-            } else if (!build_cache_save_object(cache, u->stem, u->src, u->source_hash, why, why_size)) {
+            } else if (!build_cache_save_object_ex(cache, u->stem, u->src, u->source_hash, uidx != 0, resolved_obj, why, why_size)) {
                 ok = false;
             } else {
+                if (resolved_obj[0]) snprintf(u->obj, sizeof u->obj, "%s", resolved_obj);
                 ++compiled;
             }
             done_bytes += u->bytes;
