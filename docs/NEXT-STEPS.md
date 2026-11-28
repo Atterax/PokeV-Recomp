@@ -6,6 +6,11 @@ Este documento reúne os próximos passos planejados para o **PokeV-Recomp**, in
 
 ## Concluído Recentemente
 
+- [x] **Seleção nativa Violet / Scarlet e cache compartilhado de compilação (alvo `v0.4.0`):**
+  - Seletor nativo `Pokémon Violet` | `Pokémon Scarlet` na tela inicial (`runtime/ui/launcher.mm`), persistido em `larecomp.ini` (`active_game`) e via `--game-slot` / `LARECOMP_GAME`.
+  - Coexistência retrocompatível no mesmo `data root` (`extracted/` + `games/scarlet/` ou `games/violet/`, com proteção em `runtime/paths.c`), sem migração destrutiva para instalações `v0.3.0` de Violet ou Scarlet.
+  - Cache content-addressed compartilhado em `cache/objects/<env_hash>/<source_hash>.o` (`runtime/build_cache.cpp`, `runtime/gamebuild.c`), excluindo `gamelib_entry.c` (`-DGAMELIB_ID`) e invalidando automaticamente por compilador, flags, `old_cpu` e headers.
+  - Benchmark real (dumps 4.0.0 + DLC): Violet compilou `1730` objetos (`gamebuild` `473s`, total `582s`); Scarlet reutilizou `1728` objetos e compilou apenas `2` (`gamebuild` `111s`, total `226s`; `0s` na terceira execução).
 - [x] **Suporte inicial a Pokémon Scarlet 4.0.0 (PR #73):**
   - Identificação do Build ID `421c5411b487eb4d` em `runtime/game_identity.h` e `tools/sv_patches.py`.
   - Análise binária comprovando equivalência de todos os 12 patches de `sv_patches.py` e dos endereços de HLEs (`npc_detail.c`, `npc_shown.c`, `heaps.c`, `framepace.c`, `libc.c`) com Pokémon Violet 4.0.0 (`709bfd6611529864`).
@@ -41,16 +46,8 @@ Este documento reúne os próximos passos planejados para o **PokeV-Recomp**, in
 2. **Investigar frame rate acima de 60 fps**
    - Avaliar viabilidade de 90/120+ fps (ou destravado) sobre os patches atuais de 60 fps (`tools/sv_patches.py`: `_sv_frame_clock`, `_sv_frame_pace`, `_sv_lua_frame_time`, `_sv_lua_clock_slot`, `_sv_timeline_time`), física, animações, lógica de câmera e frame pacing (`runtime/hle/framepace.c`, `runtime/nvn/pace.c`).
 
-3. **Add game selection between Pokémon Violet and Pokémon Scarlet**
-   - Implementar uma opção para o usuário escolher entre Pokémon Violet e Pokémon Scarlet, permitindo manter os dois jogos e seus respectivos saves no mesmo ambiente, sem precisar trocar manualmente o `LARECOMP_DATA_ROOT`.
-   - **Requisitos e critérios de conclusão:**
-     - Seleção do jogo na interface do launcher (`runtime/ui/launcher.mm`).
-     - Identificação correta dos arquivos e Build IDs de cada jogo (`709bfd6611529864` / `421c5411b487eb4d`).
-     - Saves independentes, sem sobrescrever ou misturar progresso (`save/save_0` vs `save/scarlet/save_0`).
-     - DLC/AOC correspondente a cada versão (`01008f6008c5f001.bin` vs `0100a3d008c5d001.bin`).
-     - Artefatos recompilados e dados extraídos corretamente associados a cada jogo (`extracted/` ou diretórios separados por jogo).
-     - Compatibilidade com instalações existentes de Violet, preservando os saves atuais.
-     - Possibilidade de alternar entre os dois jogos sem precisar reimportar ou recompilar desnecessariamente.
+3. **Melhorias futuras de isolamento multi-jogo (pós-v0.4.0)** *(seleção de jogo e cache compartilhado concluídos; ver Concluído Recentemente)*
+   - Avaliar perfis independentes de `mods/` e configurações por jogo caso necessário (atualmente `mods/` e `larecomp.ini` são compartilhados no mesmo `data root`, enquanto saves, DLCs, arquivos extraídos e `lasgame` são isolados por jogo).
 
 4. **Travamento ao tentar conectar na internet**
    - Investigar os serviços HLE de rede/conta/amigos (`runtime/services/acc.c`, `misc.c`, stubs de `nifm`/`nsd`/`ldn`/`ssl`) que causam travamento ou espera infinita quando o jogo tenta iniciar conexão online.
