@@ -25,6 +25,12 @@ bool build_cache_save_generation(BuildCache *cache, const char *module, int chun
 int build_cache_object(BuildCache *cache, const char *stem, const char *source, char source_hash[65]);
 bool build_cache_save_object(BuildCache *cache, const char *stem, const char *source, const char *source_hash,
                              char *why, size_t cap);
+// Content-addressed object sharing across game installations (<shared_dir>/<env_hash>/<source_hash>.o).
+void build_cache_set_shared_dir(BuildCache *cache, const char *shared_dir);
+int build_cache_object_ex(BuildCache *cache, const char *stem, const char *source, bool shareable,
+                          char source_hash[65], char obj_out[1100]);
+bool build_cache_save_object_ex(BuildCache *cache, const char *stem, const char *source, const char *source_hash,
+                                bool shareable, char obj_out[1100], char *why, size_t cap);
 // Publishes <name>.tmp with its .id, preserving the old pair on failure. Success keeps only objects and receipts.
 bool build_cache_publish(BuildCache *cache, const char *name, const char *runtime_id, char *why,
                          size_t cap);

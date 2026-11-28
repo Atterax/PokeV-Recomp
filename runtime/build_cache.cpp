@@ -20,6 +20,8 @@
 namespace fs = std::filesystem;
 struct BuildCache {
     fs::path root;
+    fs::path shared_root;
+    std::string env_hash;
 #ifdef _WIN32
     HANDLE handle = INVALID_HANDLE_VALUE;
     ~BuildCache() {
@@ -243,7 +245,9 @@ extern "C" BuildCache *build_cache_open(const char *game_dir, const char *spec, 
             auto h = digest(fs::canonical(fs::u8path(inputs[i])));
             key.add(h.data(), h.size());
         }
-        std::string identity = "LASBUILD3\n" + key.finish() + "\n";
+        std::string env_hash = key.finish();
+        c->env_hash = env_hash;
+        std::string identity = "LASBUILD3\n" + env_hash + "\n";
         auto record = c->root / "identity";
         if (!fs::exists(record) || read(record, 128) != identity) {
             for (auto &e : fs::directory_iterator(c->root))
@@ -333,7 +337,25 @@ extern "C" bool build_cache_save_generation(BuildCache *c, const char *module, i
         return false;
     }
 }
-extern "C" int build_cache_object(BuildCache *c, const char *stem, const char *source, char source_hash[65]) {
+extern "C" void build_cache_set_shared_dir(BuildCache *c, const char *shared_dir) {
+    if (!c) return;
+    try {
+        if (shared_dir && *shared_dir) {
+            fs::path p = fs::weakly_canonical(fs::absolute(fs::u8path(shared_dir)));
+            plain(p);
+            fs::create_directories(p);
+            plain(p);
+            c->shared_root = p;
+        } else {
+            c->shared_root.clear();
+        }
+    } catch (...) {
+        c->shared_root.clear();
+    }
+}
+
+extern "C" int build_cache_object_ex(BuildCache *c, const char *stem, const char *source, bool shareable,
+                                     char source_hash[65], char obj_out[1100]) {
     try {
         auto h = digest(fs::u8path(source));
         memcpy(source_hash, h.c_str(), 65);
@@ -342,28 +364,88 @@ extern "C" int build_cache_object(BuildCache *c, const char *stem, const char *s
     }
     try {
         need(valid_stem(stem), "Invalid object name.");
+        if (shareable && !c->shared_root.empty() && !c->env_hash.empty()) {
+            fs::path env_dir = c->shared_root / c->env_hash;
+            fs::path obj = env_dir / (std::string(source_hash) + ".o");
+            fs::path rec = env_dir / (std::string(source_hash) + ".receipt");
+            std::string expected = "LASOBJ2\n" + std::string(source_hash) + "\n" + digest(obj) + "\n";
+            if (read(rec, 256) == expected) {
+                std::string s = obj.u8string();
+                if (s.size() < 1100) {
+                    memcpy(obj_out, s.c_str(), s.size() + 1);
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        fs::path obj = c->root / (std::string(stem) + ".o");
         std::string expected =
-            "LASOBJ1\n" + std::string(source_hash) + "\n" + digest(c->root / (std::string(stem) + ".o")) + "\n";
-        return read(c->root / (std::string(stem) + ".receipt"), 256) == expected ? 1 : 0;
+            "LASOBJ1\n" + std::string(source_hash) + "\n" + digest(obj) + "\n";
+        if (read(c->root / (std::string(stem) + ".receipt"), 256) == expected) {
+            std::string s = obj.u8string();
+            if (s.size() < 1100) {
+                memcpy(obj_out, s.c_str(), s.size() + 1);
+                return 1;
+            }
+        }
+        return 0;
     } catch (...) {
         return 0;
     }
 }
-extern "C" bool build_cache_save_object(BuildCache *c, const char *stem, const char *source, const char *source_hash,
-                                        char *why, size_t cap) {
+
+extern "C" int build_cache_object(BuildCache *c, const char *stem, const char *source, char source_hash[65]) {
+    char dummy[1100];
+    return build_cache_object_ex(c, stem, source, false, source_hash, dummy);
+}
+
+extern "C" bool build_cache_save_object_ex(BuildCache *c, const char *stem, const char *source, const char *source_hash,
+                                           bool shareable, char obj_out[1100], char *why, size_t cap) {
     try {
         need(valid_stem(stem), "Invalid object name.");
         need(digest(fs::u8path(source)) == source_hash, "Generated source changed while being compiled.");
-        auto tmp = c->root / (std::string(stem) + ".o.tmp"), obj = c->root / (std::string(stem) + ".o");
+        auto tmp = c->root / (std::string(stem) + ".o.tmp");
         need(fs::file_size(tmp) > 0, "The compiler did not produce an object.");
         auto hash = digest(tmp);
+        if (shareable && !c->shared_root.empty() && !c->env_hash.empty()) {
+            fs::path env_dir = c->shared_root / c->env_hash;
+            fs::create_directories(env_dir);
+            plain(env_dir);
+            fs::path obj = env_dir / (std::string(source_hash) + ".o");
+            fs::path rec = env_dir / (std::string(source_hash) + ".receipt");
+            fs::path stage = env_dir / (std::string(source_hash) + ".o.tmp");
+            plain(stage);
+            std::error_code ec;
+            fs::rename(tmp, stage, ec);
+            if (ec) {
+                fs::copy_file(tmp, stage, fs::copy_options::overwrite_existing);
+                fs::remove(tmp, ec);
+            }
+            replace(stage, obj);
+            std::string rec_data = "LASOBJ2\n" + std::string(source_hash) + "\n" + hash + "\n";
+            write(rec, rec_data);
+            write(c->root / (std::string(stem) + ".receipt"), rec_data);
+            std::string s = obj.u8string();
+            need(s.size() < 1100, "Shared object path too long.");
+            memcpy(obj_out, s.c_str(), s.size() + 1);
+            return true;
+        }
+        auto obj = c->root / (std::string(stem) + ".o");
         replace(tmp, obj);
         write(c->root / (std::string(stem) + ".receipt"), "LASOBJ1\n" + std::string(source_hash) + "\n" + hash + "\n");
+        std::string s = obj.u8string();
+        if (s.size() < 1100) memcpy(obj_out, s.c_str(), s.size() + 1);
         return true;
     } catch (const std::exception &e) {
         error(why, cap, e);
         return false;
     }
+}
+
+extern "C" bool build_cache_save_object(BuildCache *c, const char *stem, const char *source, const char *source_hash,
+                                        char *why, size_t cap) {
+    char dummy[1100];
+    return build_cache_save_object_ex(c, stem, source, source_hash, false, dummy, why, cap);
 }
 extern "C" bool build_cache_publish(BuildCache *c, const char *name, const char *runtime_id,
                                     char *why, size_t cap) {
