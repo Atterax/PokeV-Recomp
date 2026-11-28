@@ -111,7 +111,7 @@ bool rt_dev_mode(void) { return g_dev; }
 #define MARK_PARTIAL ".lasrecomp_incomplete"    // in a move's destination until its copy was checked
 // What a data folder holds (and a move takes along). Logs stay where they are.
 static const char *const DATA_ENTRIES[] = {"save", "rando", "larecomp.ini", "fonts", "gamecontrollerdb.txt", "cache",
-                                           "extracted"};
+                                           "extracted", "games"};
 #define N_ENTRIES (sizeof DATA_ENTRIES / sizeof *DATA_ENTRIES)
 static char g_home[1024];  // the platform's folder (where POINTER_FILE lives)
 
@@ -383,32 +383,35 @@ static const char *const GAME_FILES[] = {"exefs", "romfs", "romfs.bin", "aoc", G
                                          ".gamebuild", ".zigcache", ".extract", "extract.log", "xci_secure", "nso_raw",
                                          "update_pfs", ".DS_Store"};
 
-// <data root>/extracted with links resolved (false: no data root, or it can't be resolved)
-static bool game_dir_want(char *want, size_t n) {
-    char root[1100];
-    if (!g_root[0] || !resolve(g_root, root, sizeof root)) return false;
-    return (size_t)snprintf(want, n, "%s" SEP "extracted", root) < n;
-}
-
-// game_dir must be <data root>/extracted, a real folder (a dev worktree's symlinked extracted/ is refused)
-static bool game_dir_ok(const char *game_dir) {
-    char want[1100], got[1100];
+// Allowed app-managed game directories: <data root>/extracted, <data root>/games/violet, <data root>/games/scarlet
+static bool game_dir_resolve_allowed(const char *game_dir, char *resolved_out, size_t n) {
+    char root[1100], got[1100];
     if (is_link(game_dir)) {
         fprintf(stderr, "[paths] %s is a link (symlink / junction): its game files are not ours to delete\n", game_dir);
         return false;
     }
-    if (!game_dir_want(want, sizeof want) || !resolve(game_dir, got, sizeof got)) return false;
-    if (!path_eq(want, got)) {
-        fprintf(stderr, "[paths] %s resolves to %s, not the data folder's %s\n", game_dir, got, want);
-        return false;
+    if (!g_root[0] || !resolve(g_root, root, sizeof root) || !resolve(game_dir, got, sizeof got)) return false;
+    static const char *const SLOTS[] = {SEP "extracted", SEP "games" SEP "violet", SEP "games" SEP "scarlet"};
+    for (size_t i = 0; i < sizeof SLOTS / sizeof *SLOTS; i++) {
+        char want[1100];
+        if ((size_t)snprintf(want, sizeof want, "%s%s", root, SLOTS[i]) < sizeof want && path_eq(want, got)) {
+            if (resolved_out && n) snprintf(resolved_out, n, "%s", got);
+            return true;
+        }
     }
-    return true;
+    fprintf(stderr, "[paths] %s resolves to %s, not an app-managed game folder in %s\n", game_dir, got, root);
+    return false;
+}
+
+static bool game_dir_ok(const char *game_dir) {
+    return game_dir_resolve_allowed(game_dir, NULL, 0);
 }
 
 bool rt_remove_game_file(const char *game_dir, const char *name) {
     bool known = false;
     for (size_t i = 0; i < sizeof GAME_FILES / sizeof *GAME_FILES; i++) known |= !strcmp(name, GAME_FILES[i]);
-    if (!known || !game_dir_ok(game_dir)) {
+    char want[1100], got[1100];
+    if (!known || !game_dir_resolve_allowed(game_dir, want, sizeof want)) {
         fprintf(stderr, "[paths] refusing to delete %s/%s (not app-created game files in the data root)\n", game_dir, name);
         return false;
     }
@@ -419,9 +422,8 @@ bool rt_remove_game_file(const char *game_dir, const char *name) {
         fprintf(stderr, "[paths] refusing to delete %s (a link)\n", p);
         return false;
     }
-    // the entry itself must resolve inside <data root>/extracted too (belt and braces: neither it nor game_dir is a link)
-    char want[1100], got[1100];
-    size_t wl = game_dir_want(want, sizeof want) ? strlen(want) : 0;
+    // the entry itself must resolve inside the allowed game_dir too (belt and braces: neither it nor game_dir is a link)
+    size_t wl = strlen(want);
     if (!wl || !resolve(p, got, sizeof got) || strlen(got) <= wl || !path_prefix(got, want, wl) ||
         (got[wl] != '/' && got[wl] != '\\')) {
         fprintf(stderr, "[paths] refusing to delete %s (resolves outside %s)\n", p, wl ? want : "the data folder");

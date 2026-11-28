@@ -328,6 +328,8 @@ int main(int argc, char **argv) {
     setvbuf(stderr, NULL, _IOLBF, 0);
 #endif
     const char *root = "extracted";  // (in the data root)
+    bool explicit_root = false;
+    const char *cli_game_slot = NULL;
     // LARECOMP_NO_LAUNCHER=1 (tools/game_slot.sh sets it for every test run): never the start screen - it can
     // delete game files, and a test's extracted/ may be a link to someone else's. Where it would come up (a forced
     // start screen, "Title screen" in game) the app exits instead. =0: off (start screen tests, scratch data root).
@@ -374,6 +376,7 @@ int main(int argc, char **argv) {
             prep_keys = resolve_cli_path(v, prep_keys_buf, sizeof prep_keys_buf);
         else if (take_flag_value(argc, argv, &i, "--title-keys", &v))
             prep_tkeys = resolve_cli_path(v, prep_tkeys_buf, sizeof prep_tkeys_buf);
+        else if (take_flag_value(argc, argv, &i, "--game-slot", &cli_game_slot)) {}
         else if (take_flag_value(argc, argv, &i, "--data", &v)) {
 #ifdef _WIN32
             _putenv_s("LARECOMP_DATA_ROOT", v);
@@ -381,10 +384,24 @@ int main(int argc, char **argv) {
             setenv("LARECOMP_DATA_ROOT", v, 1);
 #endif
         }
-        else if (argv[i][0] != '-' && !realpath(argv[i], arg_root)) root = argv[i];  // (relative to where we started)
-        else if (argv[i][0] != '-') root = arg_root;
+        else if (argv[i][0] != '-' && !realpath(argv[i], arg_root)) { root = argv[i]; explicit_root = true; }  // (relative to where we started)
+        else if (argv[i][0] != '-') { root = arg_root; explicit_root = true; }
     }
     rt_paths_init();  // the data root becomes the working directory (runtime/paths.h)
+    static char resolved_root[1024];
+    if (!explicit_root) {
+        if (prepare) {
+            if (cli_game_slot) {
+                game_identity_resolve_dir(cli_game_slot, resolved_root, sizeof resolved_root);
+                root = resolved_root;
+            }
+        } else {
+            settings_load();
+            const char *slot = game_identity_active_slot(g_settings.active_game, cli_game_slot);
+            game_identity_resolve_dir(slot, resolved_root, sizeof resolved_root);
+            root = resolved_root;
+        }
+    }
     if (prepare) {
         extern int launcher_prepare(const char *root, const char *game_path, const char *update_path,
                                     const char *const *dlc_paths, int dlc_count,
@@ -422,16 +439,18 @@ int main(int argc, char **argv) {
         }
     }
     log_system();
+    char active_root[1024];
+    snprintf(active_root, sizeof active_root, "%s", root);
     for (bool title = !skip_launcher;;) {
         if (title && no_launcher) {
             fprintf(stderr, "[main] LARECOMP_NO_LAUNCHER is set: not showing the start screen - exiting\n");
             exit(3);
         }
         if (title) {  // start screen (runtime/ui/launcher.mm): game files setup, seed choice, settings
-            extern void launcher_run(const char *root);
-            launcher_run(root);
+            extern void launcher_run(char *root, size_t root_cap);
+            launcher_run(active_root, sizeof active_root);
         }
-        boot(root);
+        boot(active_root);
         int kind = ui_run();  // window and input on the main thread; returns when a reboot is requested
         teardown();
         title = kind == RT_REBOOT_TITLE;

@@ -257,6 +257,24 @@ static void *upd_cleanup(void *) {
 // ------------------------------------------------------------------ game files
 static std::string g_root;  // extracted game: <root>/exefs, <root>/romfs
 
+static void ensure_dir_for_root(const std::string &r) {
+    if (r.rfind("games/", 0) == 0 || r.rfind("games\\", 0) == 0) mkdir("games", 0755);
+    mkdir(r.c_str(), 0755);
+}
+
+static std::string resolve_slot_dir(const char *slot) {
+    char buf[256];
+    return game_identity_resolve_dir(slot, buf, sizeof buf);
+}
+
+static const char *active_slot_name(void) {
+    const GameIdentity *gid = game_identity_for_dir(g_root.c_str());
+    if (gid && gid->slot) return gid->slot;
+    if (g_root.rfind("games/scarlet", 0) == 0 || g_root.rfind("games\\scarlet", 0) == 0) return "scarlet";
+    if (g_root.rfind("games/violet", 0) == 0 || g_root.rfind("games\\violet", 0) == 0) return "violet";
+    return game_identity_active_slot(g_settings.active_game, NULL);
+}
+
 static bool file_exists(const std::string &p) {
     struct stat st;
     return stat(p.c_str(), &st) == 0;
@@ -774,6 +792,8 @@ static bool build_game_code(void) {
     }
     char why[256] = "";
     g_build_frac = 0;
+    std::string shared = std::string(rt_data_root()) + "/cache/objects";
+    gamebuild_set_shared_cache(shared.c_str());
     bool ok = gamebuild_run(g_root.c_str(), &o, why, sizeof why);
     if (!ok) {
         fprintf(stderr, "[launcher] game code: %s\n", why);
@@ -833,7 +853,7 @@ static void *extract_thread(void *) {
         fprintf(stderr, "[launcher] %zu package(s), keys %s, title keys %s\n", pkgs.size(), keys.c_str(),
                 title_keys.empty() ? "-" : title_keys.c_str());
         rt_remove_game_files(g_root.c_str());
-        mkdir(g_root.c_str(), 0755);
+        ensure_dir_for_root(g_root);
         g_import_mode = true;
         set_job("Reading your game files...");
         if (!import_packages(pkgs, keys, title_keys, err)) {
@@ -853,14 +873,14 @@ static void *extract_thread(void *) {
     {
         // (the picked folder can't be LAS Recomp's own copy: setting up again deletes that first)
         char a[4096], b[4096];
-        mkdir(g_root.c_str(), 0755);
+        ensure_dir_for_root(g_root);
         if (realpath(exefs.c_str(), a) && realpath(g_root.c_str(), b) && !strncmp(a, b, strlen(b)) &&
             (a[strlen(b)] == '/' || a[strlen(b)] == '\\' || !a[strlen(b)])) {
             set_failure(FAIL_NOT_FOUND);
             goto done;
         }
         rt_remove_game_files(g_root.c_str());  // (an earlier or interrupted setup's; removes the folder too)
-        mkdir(g_root.c_str(), 0755);
+        ensure_dir_for_root(g_root);
         unsigned long long rbytes = romfs_dir_bytes(romfs.c_str());
         g_total = rbytes;
         set_job("Copying the game files...");
@@ -1693,7 +1713,7 @@ static bool aspect_prompt(float s) {
         if (pick >= 0) {
             g_settings.aspect = pick;
             g_settings.aspect_asked = true;
-            settings_save();
+    settings_save();
             ImGui::CloseCurrentPopup();
             done = true;
         }
@@ -1744,7 +1764,7 @@ static bool video_prompt(float s) {
             if (pick) settings_video_apply_recommended();
             fprintf(stderr, "[launcher] recommended video settings %s\n", pick ? "applied" : "declined");
             g_settings.video_rec = VREC_DONE;
-            settings_save();
+    settings_save();
             ImGui::CloseCurrentPopup();
             done = true;
         }
@@ -1773,7 +1793,7 @@ static bool menu_tip(float s) {
         if (ImGui::Button("OK", ImVec2(180 * s, 44 * s)) || ImGui::IsKeyPressed(ImGuiKey_Enter) ||
             ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown)) {
             g_settings.menu_tip_seen = true;
-            settings_save();
+    settings_save();
             ImGui::CloseCurrentPopup();
             go = true;
         }
@@ -2225,7 +2245,7 @@ static float party_panel(ImDrawList *dl, float x, float y, float w) {
     return 26 + ch;
 }
 
-extern "C" void launcher_run(const char *root) {
+extern "C" void launcher_run(char *root, size_t root_cap) {
     g_root = root;
     g_start_screen = 1;
     settings_load();
@@ -2563,7 +2583,7 @@ extern "C" void launcher_run(const char *root) {
                     ImGui::PushID(100 + i);
                     if (ui_invisible_button("##lang", S(bw, sh - 6), ImGuiButtonFlags_EnableNav)) {
                         g_settings.ui_lang = i == 0 ? UI_LANG_PT : UI_LANG_EN;
-                        settings_save();
+    settings_save();
                         lang_update();
                     }
                     bool hot = item_hot();
@@ -2586,7 +2606,7 @@ extern "C" void launcher_run(const char *root) {
             }
             if (g_tab != prev_tab) {
                 bind_capture_cancel();
-                settings_save();
+    settings_save();
                 if (g_tab == TAB_SETTINGS) { static bool opened; menu_tabs_focus(!opened); opened = true; }
                 if (g_tab == TAB_SAVES) g_save_scanned = false;
                 if (g_tab == TAB_MODS) g_mods_changed = true;
@@ -2607,6 +2627,48 @@ extern "C" void launcher_run(const char *root) {
             // ================= Play
             if (g_tab == TAB_PLAY) {
                 float x = 72, w = fminf(640, W_ - 144);
+                {   // Game selector: Pokémon Violet | Pokémon Scarlet (disabled while a build/setup is running)
+                    const char *cur_slot = active_slot_name();
+                    std::string v_dir = resolve_slot_dir("violet"), s_dir = resolve_slot_dir("scarlet");
+                    bool v_ready = check_game_files(v_dir).empty(), s_ready = check_game_files(s_dir).empty();
+                    float sw = 186, sh = 30, sy = 64;
+                    struct { const char *slot, *label; bool ready; } opts[2] = {
+                        {"violet",  v_ready ? "Pokémon Violet ✓"  : "Pokémon Violet",  v_ready},
+                        {"scarlet", s_ready ? "Pokémon Scarlet ✓" : "Pokémon Scarlet", s_ready},
+                    };
+                    panel(dl, x, sy, sw * 2 + 8, sh + 6, C_PANEL, IM_COL32(255, 255, 255, 34), 10);
+                    for (int gi = 0; gi < 2; gi++) {
+                        bool on = !strcmp(cur_slot, opts[gi].slot);
+                        float bx = x + 3 + gi * (sw + 2);
+                        ImGui::SetCursorScreenPos(P(bx, sy + 3));
+                        char bid[32];
+                        snprintf(bid, sizeof bid, "##game_%s", opts[gi].slot);
+                        if (ImGui::InvisibleButton(bid, ImVec2(sw * g_s, sh * g_s)) && !busy && !on) {
+                            g_settings.active_game = gi == 0 ? ACTIVE_GAME_VIOLET : ACTIVE_GAME_SCARLET;
+    settings_save();
+                            g_root = resolve_slot_dir(opts[gi].slot);
+                            status = check_game_files(g_root);
+                            ready = status.empty();
+                            g_changing_folder = false;
+                            g_save_scanned = false;
+                            pthread_mutex_lock(&g_lock);
+                            g_src.clear();
+                            g_fail = 0;
+                            g_fail_detail.clear();
+                            g_job_hint.clear();
+                            g_job_failed = false;
+                            pthread_mutex_unlock(&g_lock);
+                            fprintf(stderr, "[launcher] switched active game to %s (%s)\n", opts[gi].slot, g_root.c_str());
+                        }
+                        bool hov = ImGui::IsItemHovered() && !busy;
+                        ImU32 bg = on ? (gi == 0 ? IM_COL32(138, 102, 224, 235) : IM_COL32(218, 86, 72, 235))
+                                      : (hov ? IM_COL32(255, 255, 255, 24) : 0);
+                        if (bg) dl->AddRectFilled(P(bx, sy + 3), P(bx + sw, sy + 3 + sh), bg, 8 * g_s);
+                        ImVec2 ts = text_size(F_LABEL, 13, opts[gi].label);
+                        text(dl, F_LABEL, 13, bx + (sw - ts.x) / 2, sy + 3 + (sh - ts.y) / 2,
+                             on ? IM_COL32(255, 255, 255, 255) : (busy ? C_MUTED : C_SOFT), opts[gi].label);
+                    }
+                }
                 if (busy) {
                     // ---- setting up: the steps, the bar, PLAY greyed out until it's done
                     float f = test_busy ? 0.62f : extract_progress();
@@ -2655,9 +2717,10 @@ extern "C" void launcher_run(const char *root) {
                 } else if (!ready || g_changing_folder) {
                     // ---- not set up (or choosing another dump): the folder with the dump + keys, then set up
                     bool rebuild = !ready && src.empty() && check_copied_files(g_root).empty();  // (an update: new code)
-                    page_title(dl, x, 104, rebuild ? TR("AFTER AN UPDATE", "DEPOIS DE UMA ATUALIZAÇÃO") : TR("SET UP", "CONFIGURAÇÃO"),
+                    page_title(dl, x, 104, rebuild ? TR("AFTER AN UPDATE", "DEPOIS DE UMA ATUALIZAÇÃO")
+                                                   : (!strcmp(active_slot_name(), "scarlet") ? "POKÉMON SCARLET" : "POKÉMON VIOLET"),
                                rebuild ? TR("The game code needs a rebuild", "O código do jogo precisa ser recompilado")
-                                       : TR("Let's set the game up", "Vamos preparar o jogo"));
+                                       : TR("Set up the game files to play", "Prepare os arquivos do jogo para jogar"));
                     const char *what = rebuild
                         ? TR("This version of PokeV-Recomp builds the game's code a little differently. Your game files "
                              "are already here: only the code is compiled again (a few minutes).",
@@ -3076,7 +3139,7 @@ extern "C" void launcher_run(const char *root) {
                 bar = {C_TEAL, TR("Settings are saved as you change them · in game: F1", "As configurações são salvas na hora · no jogo: F1")};
                 if (back_key && !controls_ui_took_back() && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
                     bind_capture_cancel();
-                    settings_save();
+    settings_save();
                     g_tab = TAB_PLAY, g_focus_play = true;
                 }
             }
@@ -3596,6 +3659,7 @@ extern "C" void launcher_run(const char *root) {
     // play: hand the window to the game - fullscreen now, if that is the setting (the start screen always opens in a
     // window: ui_window_init and menu_apply_window_requests leave it windowed while g_start_screen is set)
     updater_shutdown();
+    if (root && root_cap) snprintf(root, root_cap, "%s", g_root.c_str());
     settings_save();
     xbox_layout_before_play();
     if (g_settings.fullscreen && !getenv("LARECOMP_WINDOW") && !getenv("LARECOMP_HIDDEN")) SDL_SetWindowFullscreen(win, true);
@@ -3691,7 +3755,7 @@ static bool import_aoc_packages(const std::vector<std::string> &dlcs, const char
                                            : (game_path && *game_path ? parent_dir_or_dot(game_path) : ".");
     std::string keys, tkeys, err;
     if (!resolve_prep_keys(search_dir, keys_path, title_keys_path, keys, tkeys)) return false;
-    mkdir(g_root.c_str(), 0755);
+    ensure_dir_for_root(g_root);
     if (!import_packages(dlcs, keys, tkeys, err, true)) {
         fprintf(stderr, "%s\n", err.empty() ? "Failed to import DLC packages." : err.c_str());
         return false;
@@ -3772,7 +3836,7 @@ extern "C" int launcher_prepare(const char *root, const char *game_path, const c
                     return 1;
                 }
                 rt_remove_game_files(g_root.c_str());
-                mkdir(g_root.c_str(), 0755);
+                ensure_dir_for_root(g_root);
                 printf("progress 0.05 Copying game files...\n");
                 fflush(stdout);
                 if (!romfs_copy_tree(exefs.c_str(), (g_root + "/exefs").c_str(), NULL) ||
@@ -3806,7 +3870,7 @@ extern "C" int launcher_prepare(const char *root, const char *game_path, const c
                     return 1;
                 }
                 rt_remove_game_files(g_root.c_str());
-                mkdir(g_root.c_str(), 0755);
+                ensure_dir_for_root(g_root);
                 printf("progress 0.05 Importing game packages...\n");
                 fflush(stdout);
                 if (!import_packages(pkgs, keys, tkeys, err)) {
@@ -3825,7 +3889,7 @@ extern "C" int launcher_prepare(const char *root, const char *game_path, const c
             std::string keys, tkeys, err;
             if (!resolve_prep_keys(dir, keys_path, title_keys_path, keys, tkeys)) return 1;
             rt_remove_game_files(g_root.c_str());
-            mkdir(g_root.c_str(), 0755);
+            ensure_dir_for_root(g_root);
             printf("progress 0.05 Importing game packages...\n");
             fflush(stdout);
             if (!import_packages(pkgs, keys, tkeys, err)) {
