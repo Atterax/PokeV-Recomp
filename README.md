@@ -27,7 +27,17 @@
 > I inhered this project from > [fabioschmidt01](https://github.com/fabioschmidt01), since he was going to focus on Legends Arceus. Big thanks @fabioschmidt01, has been a nice project.
 
 > [!NOTE]
-> **Latest updates (v0.0.23 to v0.2.0): big improvements in performance, graphics, 60 fps stability, and cross-platform updates.**
+> **Latest updates (v0.0.23 to v0.4.0): Pokémon Scarlet & Violet dual-game support, shared compilation cache, and major rendering/60 fps improvements.**
+> - **[v0.4.0](../../releases/tag/v0.4.0):**
+>   - **Native Violet / Scarlet Selector & Coexistence ([#74](../../pull/74)):** Choose between **Pokémon Violet 4.0.0**
+>     and **Pokémon Scarlet 4.0.0** directly in the launcher (`active_game` in `larecomp.ini`, `--game-slot`) within the
+>     same data root, with independent saves (`save/save_0` vs `save/scarlet/save_0`) and DLC (`aoc/<title_id>.bin`),
+>     and non-destructive backward compatibility with existing `v0.3.0` installations.
+>   - **Shared Content-Addressed Compilation Cache:** Common generated C chunks are compiled once into
+>     `cache/objects/<env_hash>/<source_hash>.o` and reused across both games (~99.88% object reuse in real-dump
+>     benchmarks, `gamebuild` `473s` → `111s`).
+> - **[v0.3.0](../../releases/tag/v0.3.0):** Added **Pokémon Scarlet 4.0.0** (`421C5411B487EB4D`) support ([#73](../../pull/73))
+>   with isolated saves (`save/scarlet/save_0`).
 > - **[v0.2.0](../../releases/tag/v0.2.0):**
 >   - **Graphics & Rendering:** DLAA object-motion vector fixes for black lines on Tera Raid bosses ([#66](../../pull/66));
 >     Tera Raid catch camera and 60 fps timeline/indoor camera fixes ([#65](../../pull/65), [#59](../../pull/59),

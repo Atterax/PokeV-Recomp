@@ -28,7 +28,17 @@
 > [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp).
 
 > [!NOTE]
-> **Últimas atualizações (v0.0.23 a v0.2.0): grandes melhorias de desempenho, gráficos, estabilidade a 60 fps e atualizações multiplataforma.**
+> **Últimas atualizações (v0.0.23 a v0.4.0): suporte duplo a Pokémon Scarlet & Violet, cache compartilhado de compilação e grandes melhorias gráficas e a 60 fps.**
+> - **[v0.4.0](../../releases/tag/v0.4.0):**
+>   - **Seletor Nativo Violet / Scarlet e Coexistência ([#74](../../pull/74)):** Escolha entre **Pokémon Violet 4.0.0**
+>     e **Pokémon Scarlet 4.0.0** diretamente no launcher (`active_game` em `larecomp.ini`, `--game-slot`) na mesma
+>     pasta de dados, com saves independentes (`save/save_0` vs `save/scarlet/save_0`) e DLC (`aoc/<title_id>.bin`),
+>     preservando retrocompatibilidade não destrutiva com instalações `v0.3.0`.
+>   - **Cache Compartilhado Content-Addressed:** Chunks C em comum são compilados uma única vez em
+>     `cache/objects/<env_hash>/<source_hash>.o` e reutilizados entre ambos os jogos (~99,88% de reuso em benchmark
+>     real, `gamebuild` `473s` → `111s`).
+> - **[v0.3.0](../../releases/tag/v0.3.0):** Adicionado suporte a **Pokémon Scarlet 4.0.0** (`421C5411B487EB4D`) ([#73](../../pull/73))
+>   com isolamento de saves (`save/scarlet/save_0`).
 > - **[v0.2.0](../../releases/tag/v0.2.0):**
 >   - **Gráficos e Renderização:** correções de vetores de movimento no DLAA para linhas pretas em chefes de Tera Raid
 >     ([#66](../../pull/66)); correções na câmera de captura de Tera Raid e em clipes/câmera interna a 60 fps
