@@ -3,6 +3,7 @@
 #include "cosmetic_colour.h"
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
 enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12, RES_X15 = 13 };
@@ -143,6 +144,8 @@ typedef struct {
     // same file (folders not listed come after, by name); off: not loaded. Edited on the start screen's Mods page.
     char mods_order[1024];
     char mods_off[1024];
+    char mods_violet_off[1024];
+    char mods_scarlet_off[1024];
 } Settings;
 
 
@@ -157,6 +160,15 @@ bool settings_ui_portuguese(void);
 #define UI_TR(en, pt) (settings_ui_portuguese() ? (pt) : (en))
 // name is one of list's '|'-separated entries
 bool settings_list_has(const char *list, const char *name);
+
+// Whether mod `name` is enabled globally AND for `slot` ("violet" or "scarlet").
+static inline bool settings_mod_enabled_for(const Settings *s, const char *name, const char *slot) {
+    if (!s || !name || !*name) return false;
+    if (settings_list_has(s->mods_off, name)) return false;
+    if (slot && !strcmp(slot, "scarlet")) return !settings_list_has(s->mods_scarlet_off, name);
+    if (slot && !strcmp(slot, "violet")) return !settings_list_has(s->mods_violet_off, name);
+    return true;
+}
 
 extern Settings g_settings;
 

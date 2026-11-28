@@ -35,11 +35,19 @@
 
 static char g_default_save_dir[128] = "save";
 const char *g_save_dir = g_default_save_dir;
+static char g_game_slot[32] = "violet";
 
 void fs_set_save_root(const char *dir) {
     if (dir && *dir) snprintf(g_default_save_dir, sizeof g_default_save_dir, "%s", dir);
     else snprintf(g_default_save_dir, sizeof g_default_save_dir, "save");
     g_save_dir = g_default_save_dir;
+}
+
+void fs_set_game_slot(const char *slot) {
+    if (slot && (!strcmp(slot, "scarlet") || !strcmp(slot, "violet")))
+        snprintf(g_game_slot, sizeof g_game_slot, "%s", slot);
+    else
+        snprintf(g_game_slot, sizeof g_game_slot, "violet");
 }
 
 // ------------------------------------------------------------------ the base RomFS image
@@ -338,7 +346,10 @@ static void layer_init(void) {
     settings_load();  // (the start screen's Mods page: mods_off, mods_order)
     for (struct dirent *e; (e = readdir(d)) && n < 15;) {
         if (e->d_name[0] == '.' || e->d_name[0] == '_') continue;
-        if (settings_list_has(g_settings.mods_off, e->d_name)) { LOG("[fs] mod %s: off\n", e->d_name); continue; }
+        if (!settings_mod_enabled_for(&g_settings, e->d_name, g_game_slot)) {
+            LOG("[fs] mod %s: off (%s)\n", e->d_name, g_game_slot);
+            continue;
+        }
         char p[1100];
         struct stat sb;
         snprintf(p, sizeof p, "mods/%s/romfs", e->d_name);
