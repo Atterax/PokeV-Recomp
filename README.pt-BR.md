@@ -6,7 +6,7 @@
 
 # PokeV-Recomp (SV Recomp)
 
-**Port nativo para PC de *Pokémon Violet*, feito por recompilação estática. Em desenvolvimento.**
+**Port nativo para PC de *Pokémon Violet* e *Pokémon Scarlet*, feito por recompilação estática. Em desenvolvimento.**
 
 [English](README.md) · **Português (Brasil)**
 
@@ -28,9 +28,27 @@
 > [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp).
 
 > [!NOTE]
-> **Últimas atualizações (v0.0.23 a v0.1.0): grandes melhorias de desempenho e estabilidade, e várias correções de
-> bugs.**
-> - **v0.1.0:** integração com o RecompLauncher (`recomplauncher.json`, `--prepare` / `--play`, suporte a saves e
+> **Últimas atualizações (v0.0.23 a v0.2.0): grandes melhorias de desempenho, gráficos, estabilidade a 60 fps e atualizações multiplataforma.**
+> - **[v0.2.0](../../releases/tag/v0.2.0):**
+>   - **Gráficos e Renderização:** correções de vetores de movimento no DLAA para linhas pretas em chefes de Tera Raid
+>     ([#66](../../pull/66)); correções na câmera de captura de Tera Raid e em clipes/câmera interna a 60 fps
+>     ([#65](../../pull/65), [#59](../../pull/59), [#61](../../pull/61)); depth clamp no chão da Poké Bola
+>     ([#57](../../pull/57)), correção de expressões faciais em storage snapshots ([#60](../../pull/60)) e otimização de
+>     spin de espera do kernel ([#58](../../pull/58)); melhorias de renderização ultrawide e apresentação cinemática
+>     preservando a proporção nativa 16:9 com barras pretas opacas (pillarbox/letterbox) para cutscenes pré-renderizadas
+>     e vídeos Bink planares em telas 32:9, 21:9 e 16:10, mantendo o gameplay em largura total ([#67](../../pull/67),
+>     [#69](../../pull/69); `LARECOMP_WIDE_MOVIE_BOX=0` desativa).
+>   - **Suporte ao Linux e Multiplataforma:** distribuição atualizada do `PokeV-Recomp-linux-x86_64.AppImage` com
+>     verificação `SHA256SUMS`, auto-atualizador ZIP no Windows ([#63](../../pull/63)), trabalho contínuo na integração com
+>     o RecompLauncher (*em desenvolvimento*: suporte opt-in incluído no [#50](../../pull/50) e validado no Linux, com
+>     validação completa multiplataforma ainda em andamento) e melhorias contínuas de compatibilidade entre Linux,
+>     Windows e macOS (builds de Linux e Windows são publicadas em [Releases](../../releases); builds de macOS ainda não
+>     foram lançadas).
+>   - **Atualizar da v0.1.0/v0.1.1 aciona uma recompilação única do código do jogo (`GAMELIB_ID` atualizado para correções a 60 fps).**
+> - **[v0.1.1](../../releases/tag/v0.1.1):** verificador assíncrono de atualizações e modal de notas de lançamento
+>   ([#54](../../pull/54), [#62](../../pull/62)), canal de pré-lançamento ([#56](../../pull/56)) e auto-atualizador do
+>   AppImage no Linux com verificação SHA-256 ([#55](../../pull/55)).
+> - **v0.1.0:** integração com o RecompLauncher (*em desenvolvimento*; `recomplauncher.json`, `--prepare` / `--play`, suporte a saves e
 >   pasta de dados; [#50](../../pull/50)), reflexos na água (SSPR e planar) com opções no F1 e correções em cachoeiras
 >   / água distante ([#44](../../pull/44)), correção do salto de Miraidon/Koraidon a 60 fps ([#48](../../pull/48)),
 >   estabilidade de quadros em sessões longas e DLAA ([#45](../../pull/45)), correção de letras faltando no mapa /
@@ -89,7 +107,9 @@ terminado e só foi testado em uma máquina (Intel Arc B580, Xeon E5-2650 v4, Wi
 
 - A taxa de quadros é instável no mundo aberto (em torno de 40 fps na máquina de teste, com quedas), e há travadinhas
   na primeira vez que cada shader é compilado.
-- Só o *Pokémon Violet* 4.0.0 é reconhecido. O *Pokémon Scarlet* ainda não é suportado.
+- Tanto *Pokémon Violet* 4.0.0 quanto *Pokémon Scarlet* 4.0.0 são suportados pelo mesmo executável; porém, uma mesma
+  pasta de dados armazena um jogo extraído por vez (use pastas `LARECOMP_DATA_ROOT` separadas para manter ambos prontos
+  sem reextrair). Os saves permanecem isolados (`save/save_0` para Violet, `save/scarlet/save_0` para Scarlet).
 - **O Linux quase não foi testado.** As releases incluem um AppImage compilado automaticamente a partir do mesmo
   código. Um contribuidor o abriu e conferiu a preparação no Bazzite (RTX 5070 Ti); ninguém relatou uma sessão de
   jogo completa ainda. Relatos são bem-vindos ([docs/linux.md](docs/linux.md) lista o
@@ -124,8 +144,8 @@ disponíveis no menu F1; nem todos foram validados com o *Pokémon Violet* ainda
 - **Mods**: `mods/<nome>/romfs` em camadas sobre os arquivos do jogo, cada um ligado ou desligado na aba Mods da tela
   inicial. A tradução para português do Brasil da [PKG Traduções](https://pkgtraducoes.com.br/) é instalada assim (não
   vem incluída: baixe com eles). A aba Mods tem o link para baixar e os créditos.
-- **Backup dos saves**: cada save também é copiado para `save/backups/` (os 10 mais novos, no máximo um a cada
-  5 minutos).
+- **Isolamento e backup dos saves**: os saves de Violet ficam em `save/save_0` e os de Scarlet em `save/scarlet/save_0`,
+  mantendo os dois jogos separados. Cada save também recebe backup em `save/backups/` (ou `save/scarlet/backups/`).
 
 ### Controles
 - Controles via SDL3 (Xbox, DualShock 4, DualSense, Switch Pro Controller, Steam Deck).
@@ -133,12 +153,12 @@ disponíveis no menu F1; nem todos foram validados com o *Pokémon Violet* ainda
 
 ---
 
-## Versão suportada
+## Versões suportadas
 
 | Jogo | Title ID | Versão | Build ID (`main`) | Estado |
 |---|---|---|---|---|
 | **Pokémon Violet** | `01008F6008C5E000` | **4.0.0** (update v786432) | `709BFD6611529864` | Suportado |
-| **Pokémon Scarlet** | `0100A3D008C5C000` | 4.0.0 | - | Ainda não suportado |
+| **Pokémon Scarlet** | `0100A3D008C5C000` | **4.0.0** (update v786432) | `421C5411B487EB4D` | Suportado |
 
 ---
 
@@ -165,8 +185,9 @@ disponíveis no menu F1; nem todos foram validados com o *Pokémon Violet* ainda
      console.
 4. Abra o `PokeV-Recomp.exe`.
 5. Na tela inicial, escolha a pasta com os arquivos do jogo e clique em **Preparar o jogo**.
-   A versão do jogo é conferida antes: só Pokémon Violet 4.0.0 é preparado (Scarlet, outras versões e arquivos de
-   outros jogos são recusados, com o motivo na tela). No Linux, os arquivos do jogo, saves e configurações ficam em
+   A versão do jogo é conferida antes: só Pokémon Violet 4.0.0 e Pokémon Scarlet 4.0.0 são preparados (outras versões e
+   arquivos de outros jogos são recusados, com o motivo na tela). No Linux, os arquivos do jogo, saves e configurações
+   ficam em
    `~/.local/share/pokev-recomp` (veja [docs/linux.md](docs/linux.md)); o `prod.keys` também é encontrado em `~/.switch`.
 6. A primeira configuração recompila o código do jogo no seu PC. Leva de 10 a 30 minutos, conforme o processador, e
    acontece uma vez (de novo só quando uma atualização muda o modo como o código é gerado).
@@ -206,7 +227,10 @@ Obrigado a todos que relataram problemas e enviaram correções: sem eles esses 
   ([#26](../../pull/26)), áudio `hwopus` ([#28](../../pull/28)) e melhorias no DLAA ([#29](../../pull/29)). Na v0.1.0:
   reflexos na água e opções no F1 ([#44](../../pull/44)), estabilidade de quadros em sessões longas e DLAA
   ([#45](../../pull/45)), cópias de storage para textos do mapa ([#46](../../pull/46)) e correção do salto do
-  Miraidon a 60 fps ([#48](../../pull/48)).
+  Miraidon a 60 fps ([#48](../../pull/48)). Na v0.2.0: depth clamp no chão da Poké Bola ([#57](../../pull/57)),
+  otimização de spin de espera do kernel ([#58](../../pull/58)), correções de captura e câmera de Tera Raid a 60 fps
+  ([#59](../../pull/59), [#65](../../pull/65)), correção de rostos em pose neutra ([#60](../../pull/60)), câmera interna
+  a 60 fps ([#61](../../pull/61)) e correção de linhas pretas no DLAA em chefes de Tera Raid ([#66](../../pull/66)).
 - **[didslima](https://github.com/didslima)**: testou o AppImage no Bazzite, relatou que ele usava a pasta de dados do
   Legends: Arceus ([#1](../../issues/1)) e corrigiu: pasta de dados própria do PokeV-Recomp, só arquivos do Pokémon
   Violet aceitos, nomes do PokeV-Recomp no AppImage, com testes ([#2](../../pull/2)). Na v0.0.28: suporte a
@@ -218,7 +242,11 @@ Obrigado a todos que relataram problemas e enviaram correções: sem eles esses 
   [#40](../../pull/40)).
   Na v0.0.30: contorno do travamento da GPU nos golpes de Água Terastalizados ([#22](../../issues/22)) e tabelas de
   salto com verificação distante no gerador ([#42](../../pull/42)). Na v0.1.0: staging de UBOs em compute de pools
-  secundários ([#43](../../pull/43), [#27](../../issues/27)) e integração com o RecompLauncher ([#50](../../pull/50)).
+  secundários ([#43](../../pull/43), [#27](../../issues/27)) e integração com o RecompLauncher ([#50](../../pull/50)). Na
+  v0.1.1: verificador assíncrono de atualizações e UX das notas de lançamento ([#54](../../pull/54),
+  [#62](../../pull/62)), canal de pré-lançamento ([#56](../../pull/56)) e auto-atualizador do AppImage no Linux
+  ([#55](../../pull/55)). Na v0.2.0: auto-atualizador ZIP no Windows ([#63](../../pull/63)) e preservação de proporção e
+  pillarboxing cinemático em ultrawide ([#67](../../pull/67), [#69](../../pull/69)).
 
 Relatos e pull requests são bem-vindos: veja o [CONTRIBUTING.md](CONTRIBUTING.md).
 

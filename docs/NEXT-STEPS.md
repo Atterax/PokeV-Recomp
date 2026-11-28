@@ -6,6 +6,12 @@ Este documento reúne os próximos passos planejados para o **PokeV-Recomp**, in
 
 ## Concluído Recentemente
 
+- [x] **Suporte inicial a Pokémon Scarlet 4.0.0 (PR #73):**
+  - Identificação do Build ID `421c5411b487eb4d` em `runtime/game_identity.h` e `tools/sv_patches.py`.
+  - Análise binária comprovando equivalência de todos os 12 patches de `sv_patches.py` e dos endereços de HLEs (`npc_detail.c`, `npc_shown.c`, `heaps.c`, `framepace.c`, `libc.c`) com Pokémon Violet 4.0.0 (`709bfd6611529864`).
+  - Isolamento de saves (`save/save_0` para Violet; `save/scarlet/save_0` para Scarlet) em `runtime/services/fs.c`, `runtime/main.c` e `runtime/ui/launcher.mm`.
+  - Importação (`zaimport` Base + Update 4.0.0 + DLC `0100a3d008c5d001.bin`), geração (`lasgen`) e compilação (`gamebuild` -> `lasgame.so`) validadas no Linux AppImage.
+  - Validação manual confirmada pelo usuário no Bazzite: inicialização e gameplay, overworld, resolução ultrawide 32:9, funcionamento do DLC, persistência do save após fechar/reabrir e texturas HD.
 - [x] **Suporte a pacotes DLC no RecompLauncher (PR #72, merge `084d2311`, release `v0.2.1`):**
   - Suporte completo a importação, detecção incremental e exibição de pacotes DLC (`aoc/*.bin` + `.dlc_stamp`) no `RecompLauncher` e `zaimport` (`tools/zaimport/ZaImportLogic.cs`, `runtime/ui/launcher.mm`).
   - PR #72 merged em `main` e publicado na release `v0.2.1` (`4100b401`).
@@ -35,8 +41,16 @@ Este documento reúne os próximos passos planejados para o **PokeV-Recomp**, in
 2. **Investigar frame rate acima de 60 fps**
    - Avaliar viabilidade de 90/120+ fps (ou destravado) sobre os patches atuais de 60 fps (`tools/sv_patches.py`: `_sv_frame_clock`, `_sv_frame_pace`, `_sv_lua_frame_time`, `_sv_lua_clock_slot`, `_sv_timeline_time`), física, animações, lógica de câmera e frame pacing (`runtime/hle/framepace.c`, `runtime/nvn/pace.c`).
 
-3. **Suporte para Pokémon Scarlet** *(implementado em `feature/pokemon-scarlet-support` — aguardando CI build e validação em runtime; ver seção [Investigação e Implementação: Suporte a Pokémon Scarlet](#investigação-e-implementação-suporte-a-pokémon-scarlet) abaixo)*
-   - **Status atual:** Extração testada, análise binária concluída (equivalência comprovada com Violet 4.0.0), suporte de identidade/patches/isolamento de saves implementado e testado em suíte automatizada; **ainda pendente** recompilação completa + validação de boot e gameplay em runtime.
+3. **Add game selection between Pokémon Violet and Pokémon Scarlet**
+   - Implementar uma opção para o usuário escolher entre Pokémon Violet e Pokémon Scarlet, permitindo manter os dois jogos e seus respectivos saves no mesmo ambiente, sem precisar trocar manualmente o `LARECOMP_DATA_ROOT`.
+   - **Requisitos e critérios de conclusão:**
+     - Seleção do jogo na interface do launcher (`runtime/ui/launcher.mm`).
+     - Identificação correta dos arquivos e Build IDs de cada jogo (`709bfd6611529864` / `421c5411b487eb4d`).
+     - Saves independentes, sem sobrescrever ou misturar progresso (`save/save_0` vs `save/scarlet/save_0`).
+     - DLC/AOC correspondente a cada versão (`01008f6008c5f001.bin` vs `0100a3d008c5d001.bin`).
+     - Artefatos recompilados e dados extraídos corretamente associados a cada jogo (`extracted/` ou diretórios separados por jogo).
+     - Compatibilidade com instalações existentes de Violet, preservando os saves atuais.
+     - Possibilidade de alternar entre os dois jogos sem precisar reimportar ou recompilar desnecessariamente.
 
 4. **Travamento ao tentar conectar na internet**
    - Investigar os serviços HLE de rede/conta/amigos (`runtime/services/acc.c`, `misc.c`, stubs de `nifm`/`nsd`/`ldn`/`ssl`) que causam travamento ou espera infinita quando o jogo tenta iniciar conexão online.
@@ -54,8 +68,9 @@ Este documento reúne os próximos passos planejados para o **PokeV-Recomp**, in
 > **Status:**
 > - **Extração (`zaimport`):** Testada e funcional (Base + Update 4.0.0 + DLC `0100a3d008c5d001.bin`).
 > - **Análise binária (Scarlet vs Violet 4.0.0):** Concluída — equivalência de endereços comprovada byte a byte.
-> - **Identidade, patches, isolamento de saves e testes:** Implementados em `feature/pokemon-scarlet-support`.
-> - **Build completo (CI) e validação em runtime (boot + gameplay):** **Pendentes** — não marcar como jogável até validação em runtime.
+> - **Identidade, patches, isolamento de saves e testes:** Implementados no PR #73.
+> - **Compilação e validação manual (Bazzite):** Concluídas — `lasgen` + `gamebuild` (`lasgame.so`) e testes manuais confirmados pelo usuário (boot/gameplay, overworld, ultrawide 32:9, DLC, persistência de save e texturas HD).
+> - **Próxima etapa:** `Add game selection between Pokémon Violet and Pokémon Scarlet` (alternância sem reimportar/recompilar no mesmo ambiente).
 
 ### Resultados da Análise Binária (`exefs/main` Scarlet `421c5411b487eb4d` vs Violet `709bfd6611529864`)
 
