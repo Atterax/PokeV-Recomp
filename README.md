@@ -149,11 +149,17 @@ available in the F1 menu; not all of them have been validated with *Pokémon Vio
 - **Lighting options**: ambient occlusion (XeGTAO), indirect light, water reflections, shadow resolution and sharpness.
 - **HDR output** (option).
 - **HD texture packs**: an *Original / HD* switch in the menu loads replacement textures from `textures/hd/`.
-- **Mods**: `mods/<name>/romfs` layers over the game's files, each switched on or off in the start screen's Mods tab.
-  A Brazilian Portuguese translation by [PKG Traduções](https://pkgtraducoes.com.br/) installs this way (not included:
-  get it from them). The Mods tab links their download and credits them.
-- **Save isolation & backups**: Violet saves are stored in `save/save_0` and Scarlet saves in `save/scarlet/save_0`,
-  keeping both games separate. Each save is also backed up to `save/backups/` (or `save/scarlet/backups/`).
+- **Mods**: `mods/<name>/romfs` provides a shared mod library layered over game files, with deterministic load
+  order (`mods_order`), a global on/off toggle (`mods_off`), and independent per-game toggles (`mods_violet_off`,
+  `mods_scarlet_off` in `larecomp.ini`) in the start screen's Mods tab. A Brazilian Portuguese translation by
+  [PKG Traduções](https://pkgtraducoes.com.br/) installs this way (not included: get it from them). The Mods tab
+  links their download and credits them.
+- **Independent Saves**: the Saves tab has its own **Pokémon Violet** / **Pokémon Scarlet** selector independent
+  of the active Play selection. Violet saves live in `save/save_0` and Scarlet saves in `save/scarlet/save_0`, each
+  with its own backups (`save/backups/` or `save/scarlet/backups/`), import, export, and folder access.
+- **Global Settings & Independent Files**: graphics, audio, controls, performance, and interface settings in the
+  Settings tab apply globally to both games, while the **Files** tab manages per-game extraction directories, build
+  caches, DLC status, and the shared game font independently.
 
 ### Controls
 - Gamepads through SDL3 (Xbox, DualShock 4, DualSense, Switch Pro Controller, Steam Deck).

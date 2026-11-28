@@ -6,6 +6,12 @@ Este documento reúne os próximos passos planejados para o **PokeV-Recomp**, in
 
 ## Concluído Recentemente
 
+- [x] **Configurações globais, biblioteca compartilhada de mods e abas independentes (`Saves` e `Files`) (alvo `v0.5.0`, em revisão):**
+  - **Saves independentes (`runtime/ui/launcher.mm`):** A aba `Saves` possui seletor próprio `Pokémon Violet` | `Pokémon Scarlet` (`g_saves_slot`), desacoplado da seleção ativa na aba `Play`, gerenciando `save/` vs `save/scarlet/`, backups, importação e exportação sem alterar o jogo selecionado para iniciar.
+  - **Mods compartilhados com preferências por jogo (`runtime/settings.h`, `runtime/settings.c`, `runtime/services/fs.c`, `runtime/main.c`, `runtime/ui/launcher.mm`):** A pasta `mods/<nome>/romfs` permanece única no `data root`, com ordem determinística (`mods_order`), chave global (`mods_off`) e chaves por jogo (`mods_violet_off`, `mods_scarlet_off` em `larecomp.ini`). No boot, `fs_set_game_slot()` filtra as camadas aplicadas via `settings_mod_enabled_for()`. Migração retrocompatível de `v0.4.0`: arquivos `larecomp.ini` sem `mods_violet_off`/`mods_scarlet_off` habilitam todos os mods instalados (exceto `mods_off`) para ambos os jogos.
+  - **Configurações globais (`runtime/ui/launcher.mm`, `runtime/ui/menu.mm`):** `Settings` aplica gráficos, áudio, controles, desempenho e idioma globalmente para Violet e Scarlet, sem depender da aba `Play` e sem exibir `Quit` no launcher (`prelaunch == NULL`).
+  - **Aba `Files` independente (`runtime/ui/launcher.mm`):** Nova aba dedicada com seletor próprio `Pokémon Violet` | `Pokémon Scarlet` (`g_files_slot`), exibindo diretório, Build ID, status, tamanho, contagem de DLCs (`aoc/`), ações por jogo (`Open folder`, `Clear build cache`, `Delete game files`) e a seção compartilhada `Game Font`.
+  - **Limitações atuais:** Validação interativa da UI na janela gráfica do launcher e boot completo de ambos os jogos com mods por jogo requerem execução manual com os dumps locais do usuário.
 - [x] **Seleção nativa Violet / Scarlet e cache compartilhado de compilação (alvo `v0.4.0`):**
   - Seletor nativo `Pokémon Violet` | `Pokémon Scarlet` na tela inicial (`runtime/ui/launcher.mm`), persistido em `larecomp.ini` (`active_game`) e via `--game-slot` / `LARECOMP_GAME`.
   - Coexistência retrocompatível no mesmo `data root` (`extracted/` + `games/scarlet/` ou `games/violet/`, com proteção em `runtime/paths.c`), sem migração destrutiva para instalações `v0.3.0` de Violet ou Scarlet.
@@ -46,8 +52,8 @@ Este documento reúne os próximos passos planejados para o **PokeV-Recomp**, in
 2. **Investigar frame rate acima de 60 fps**
    - Avaliar viabilidade de 90/120+ fps (ou destravado) sobre os patches atuais de 60 fps (`tools/sv_patches.py`: `_sv_frame_clock`, `_sv_frame_pace`, `_sv_lua_frame_time`, `_sv_lua_clock_slot`, `_sv_timeline_time`), física, animações, lógica de câmera e frame pacing (`runtime/hle/framepace.c`, `runtime/nvn/pace.c`).
 
-3. **Melhorias futuras de isolamento multi-jogo (pós-v0.4.0)** *(seleção de jogo e cache compartilhado concluídos; ver Concluído Recentemente)*
-   - Avaliar perfis independentes de `mods/` e configurações por jogo caso necessário (atualmente `mods/` e `larecomp.ini` são compartilhados no mesmo `data root`, enquanto saves, DLCs, arquivos extraídos e `lasgame` são isolados por jogo).
+3. **Melhorias futuras de isolamento multi-jogo (pós-v0.5.0)** *(seleção de jogo, cache compartilhado, mods por jogo, Saves/Files independentes e configurações globais concluídos)*
+   - Avaliar perfis opcionais de configurações por jogo (atualmente `larecomp.ini` é global para ambos os jogos, enquanto `mods/` usa biblioteca compartilhada com aplicação por jogo via `mods_violet_off` / `mods_scarlet_off`, e saves, DLCs, arquivos extraídos e `lasgame` são isolados por jogo).
 
 4. **Travamento ao tentar conectar na internet**
    - Investigar os serviços HLE de rede/conta/amigos (`runtime/services/acc.c`, `misc.c`, stubs de `nifm`/`nsd`/`ldn`/`ssl`) que causam travamento ou espera infinita quando o jogo tenta iniciar conexão online.
