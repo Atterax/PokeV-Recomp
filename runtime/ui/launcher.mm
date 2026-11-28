@@ -2633,8 +2633,8 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                     bool v_ready = check_game_files(v_dir).empty(), s_ready = check_game_files(s_dir).empty();
                     float sw = 186, sh = 30, sy = 64;
                     struct { const char *slot, *label; bool ready; } opts[2] = {
-                        {"violet",  v_ready ? "Pokémon Violet ✓"  : "Pokémon Violet",  v_ready},
-                        {"scarlet", s_ready ? "Pokémon Scarlet ✓" : "Pokémon Scarlet", s_ready},
+                        {"violet",  "Pokémon Violet",  v_ready},
+                        {"scarlet", "Pokémon Scarlet", s_ready},
                     };
                     panel(dl, x, sy, sw * 2 + 8, sh + 6, C_PANEL, IM_COL32(255, 255, 255, 34), 10);
                     for (int gi = 0; gi < 2; gi++) {
