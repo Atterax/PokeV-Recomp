@@ -1220,7 +1220,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                                TR("Quit", "Sair")};
         static const int ids[] = {8, 0, 1, 10, 9};
         for (int i = 0; i < 5; i++)
-            if (ids[i] != 9 || !prelaunch) tabs[ntabs++] = {names[i], ids[i], true};
+            if (ids[i] != 9 || in_game) tabs[ntabs++] = {names[i], ids[i], true};
     } else {
         static const char *names[] = {"Video", "Audio", "Save Editor", "Randomizer", "Warp", "Cheats", "Gameplay",
                                       "Cosmetics", "Controls", "Quit"};
