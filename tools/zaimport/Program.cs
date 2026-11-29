@@ -45,6 +45,8 @@ static int Fail(string why)
 
 static int Run(string[] args)
 {
+    if (args.Length > 0 && args[0] == "--cheat")
+        return SaveCheatEngine.Run(args[1..]);
     string? titleKeys = null;  // (--title-keys: the launcher found it by its contents, whatever its name)
     bool aocOnly = false;      // (--aoc-only: incremental DLC import into <out dir>/aoc/ without base game)
     while (args.Length > 0 && args[0].StartsWith("--"))

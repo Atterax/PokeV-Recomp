@@ -1003,6 +1003,7 @@ static void ensure_save_root(const std::string &root) {
 }
 static std::string g_saves_slot;  // independent game selected in Saves ("violet" / "scarlet")
 static std::string g_files_slot;  // independent game selected in Files ("violet" / "scarlet")
+static std::string g_cheats_slot; // independent game selected in Cheats ("violet" / "scarlet")
 static const char *saves_slot_name(void) {
     if (g_saves_slot != "violet" && g_saves_slot != "scarlet") g_saves_slot = active_slot_name();
     return g_saves_slot.c_str();
@@ -1010,6 +1011,10 @@ static const char *saves_slot_name(void) {
 static const char *files_slot_name(void) {
     if (g_files_slot != "violet" && g_files_slot != "scarlet") g_files_slot = active_slot_name();
     return g_files_slot.c_str();
+}
+static const char *cheats_slot_name(void) {
+    if (g_cheats_slot != "violet" && g_cheats_slot != "scarlet") g_cheats_slot = active_slot_name();
+    return g_cheats_slot.c_str();
 }
 static void import_save() {
     pthread_mutex_lock(&g_lock);
@@ -1464,6 +1469,170 @@ static void save_export(void) {
     fprintf(stderr, "[launcher] save export to %s: %s\n", out.c_str(), ok ? "ok" : "failed");
 }
 
+// ------------------------------------------------------------------ cheats (save-backed via zaimport --cheat / PKHeX.Core)
+extern "C" int game_in_play(void);
+enum { CHEAT_CAT_ALL = 0, CHEAT_CAT_ITEMS = 1, CHEAT_CAT_TRAINING = 2, CHEAT_CAT_TMS = 3 };
+struct CheatEntry {
+    const char *id;
+    int category;
+    const char *name_en, *name_pt;
+    const char *desc_en, *desc_pt;
+    bool has_qty;
+    int default_qty, max_qty;
+    bool supported;
+    int qty;
+    bool applied;
+};
+static CheatEntry g_cheats[] = {
+    {"master_ball", CHEAT_CAT_ITEMS, "Master Balls", "Master Balls",
+     "Set Master Ball quantity in your Balls pocket (1-999).", "Define a quantidade de Master Balls na mochila (1-999).",
+     true, 99, 999, true, 99, false},
+    {"gold_bottle_cap", CHEAT_CAT_ITEMS, "Golden Bottle Caps", "Tampas Douradas",
+     "Set Gold Bottle Cap quantity for Hyper Training (1-999).", "Define a quantidade de Gold Bottle Caps para Hyper Training (1-999).",
+     true, 99, 999, true, 99, false},
+    {"rare_candy", CHEAT_CAT_TRAINING, "Rare Candies", "Rare Candies",
+     "Set Rare Candy quantity in your Items pocket (1-999).", "Define a quantidade de Rare Candies na mochila (1-999).",
+     true, 99, 999, true, 99, false},
+    {"ability_capsule", CHEAT_CAT_TRAINING, "Ability Capsules", "Cápsulas de Habilidade",
+     "Set Ability Capsule quantity to switch standard abilities (1-999).", "Define a quantidade de Ability Capsules para trocar habilidades padrão (1-999).",
+     true, 99, 999, true, 99, false},
+    {"ability_patch", CHEAT_CAT_TRAINING, "Ability Patches", "Patches de Habilidade",
+     "Set Ability Patch quantity to switch Hidden Abilities (1-999).", "Define a quantidade de Ability Patches para trocar habilidades ocultas (1-999).",
+     true, 99, 999, true, 99, false},
+    {"all_tms", CHEAT_CAT_TMS, "All TMs", "Todas as TMs",
+     "Unlock all legal Technical Machines for your save revision with at least this quantity (1-999).",
+     "Desbloqueia todas as TMs legais para a revisão do seu save com pelo menos esta quantidade (1-999).",
+     true, 1, 999, true, 1, false},
+};
+static int g_cheat_cat = CHEAT_CAT_ALL;
+static char g_cheat_search[64] = "";
+static std::string g_cheat_msg;
+static bool g_cheat_failed;
+
+// Parse a manually entered cheat quantity; rejects empty/non-digit/non-positive text (keeps current_qty)
+// and clamps values above max_qty to max_qty.
+static int cheat_parse_clamp_qty(const char *text, int current_qty, int max_qty) {
+    if (!text) return current_qty;
+    while (*text == ' ' || *text == '\t') text++;
+    if (!*text) return current_qty;
+    long long val = 0;
+    for (const char *p = text; *p; p++) {
+        if (*p == ' ' || *p == '\t') {
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p) return current_qty;
+            break;
+        }
+        if (*p < '0' || *p > '9') return current_qty;
+        val = val * 10 + (*p - '0');
+        if (val > max_qty) return max_qty;
+    }
+    if (val < 1) return current_qty;
+    return (int)val;
+}
+
+// Copy current save_0 into backup-YYYYMMDD-HHMMSS without removing save_0 (so Saves tab can restore it anytime).
+static bool cheat_backup_save(const std::string &slot, std::string &backup_dir) {
+    backup_dir.clear();
+    std::string sr = save_root_for_slot(slot.c_str()), s0 = sr + "/save_0";
+    if (!is_dir(s0.c_str()) || !file_exists(s0 + "/main")) return false;
+    ensure_save_root(sr);
+    char name[64];
+    time_t now = time(NULL);
+    strftime(name, sizeof name, "backup-%Y%m%d-%H%M%S", localtime(&now));
+    std::string base = sr + "/" + name;
+    backup_dir = base;
+    for (int i = 2; file_exists(backup_dir); i++) backup_dir = base + "-" + std::to_string(i);
+    return copy_save_tree(s0, backup_dir);
+}
+
+static bool cheats_apply(const char *slot, const std::vector<int> &indices) {
+    g_cheat_failed = true;
+    if (indices.empty()) {
+        g_cheat_msg = TR("No cheats selected in this view.", "Nenhum cheat selecionado nesta categoria.");
+        return false;
+    }
+    pthread_mutex_lock(&g_lock);
+    bool job_busy = !g_job.empty();
+    pthread_mutex_unlock(&g_lock);
+    if (game_in_play() || job_busy) {
+        g_cheat_msg = TR("Close the game and wait for setup to finish before editing saves.",
+                         "Feche o jogo e aguarde a preparação terminar antes de editar saves.");
+        return false;
+    }
+    std::string sr = save_root_for_slot(slot), s0 = sr + "/save_0", main_path = s0 + "/main";
+    if (!file_exists(main_path)) {
+        g_cheat_msg = TR("No save file found for this game yet. Launch and save at least once first.",
+                         "Nenhum arquivo de save encontrado para este jogo. Abra e salve pelo menos uma vez antes.");
+        return false;
+    }
+    char tool[1100];
+    if (!rt_resource("zaimport/zaimport" PLAT_EXE_SUFFIX, "build/zaimport/zaimport" PLAT_EXE_SUFFIX, tool, sizeof tool)) {
+        g_cheat_msg = TR("Save editor helper (zaimport) is missing from this build.",
+                         "O utilitário de edição de save (zaimport) não foi encontrado nesta build.");
+        return false;
+    }
+    std::string backup_dir;
+    if (!cheat_backup_save(slot, backup_dir)) {
+        g_cheat_msg = TR("Could not create automatic save backup: nothing was modified.",
+                         "Não foi possível criar o backup automático do save: nada foi alterado.");
+        return false;
+    }
+
+    std::vector<std::string> specs;
+    for (int idx : indices) {
+        if (idx < 0 || idx >= (int)(sizeof g_cheats / sizeof *g_cheats) || !g_cheats[idx].supported) continue;
+        int q = g_cheats[idx].qty;
+        if (q < 1) q = 1;
+        if (q > g_cheats[idx].max_qty) q = g_cheats[idx].max_qty;
+        g_cheats[idx].qty = q;
+        specs.push_back(std::string(g_cheats[idx].id) + ":" + std::to_string(q));
+    }
+    if (specs.empty()) {
+        g_cheat_msg = TR("No supported cheats selected.", "Nenhum cheat suportado selecionado.");
+        return false;
+    }
+
+    std::string log = sr + "/.cheat.log";
+    std::vector<const char *> argv = {tool, "--cheat", "--save", main_path.c_str(), "--game", slot};
+    for (auto &sp : specs) argv.push_back("--apply"), argv.push_back(sp.c_str());
+    argv.push_back(NULL);
+
+    PlatProc p = plat_spawn(argv.data(), log.c_str(), false);
+    if (!p) {
+        g_cheat_msg = TR("Failed to start save editor helper.", "Falha ao iniciar o utilitário de edição de save.");
+        return false;
+    }
+    int r = plat_proc_wait(p, true);
+    char last[512] = "";
+    if (FILE *f = fopen(log.c_str(), "rb")) {
+        char buf[2048];
+        size_t k = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[k] = 0;
+        while (k && (buf[k - 1] == '\n' || buf[k - 1] == '\r')) buf[--k] = 0;
+        char *nl = strrchr(buf, '\n');
+        snprintf(last, sizeof last, "%s", nl ? nl + 1 : buf);
+    }
+    remove(log.c_str());
+
+    if (r != 0) {
+        const char *reason = !strncmp(last, "error: ", 7) ? last + 7 : (*last ? last : "unknown error");
+        g_cheat_msg = std::string(TR("Save validation/edit failed (original save untouched): ",
+                                     "Falha na validação/edição do save (save original intacto): ")) + reason;
+        return false;
+    }
+
+    for (int idx : indices) {
+        if (idx >= 0 && idx < (int)(sizeof g_cheats / sizeof *g_cheats) && g_cheats[idx].supported)
+            g_cheats[idx].applied = true;
+    }
+    g_save_scanned = false;
+    g_cheat_failed = false;
+    g_cheat_msg = std::string(TR("Applied and verified! Backup saved at: ",
+                                 "Aplicado e verificado! Backup salvo em: ")) + backup_dir;
+    return true;
+}
+
 // ------------------------------------------------------------------ screen
 // ZA Recomp's start screen (2026-10-27, its own look - not LAS Recomp's): a top bar (logo, version, the pages Play,
 // Mods, Saves, Settings and About, PT | EN), the page under it over a night city of our own (drawn here: nothing of
@@ -1900,7 +2069,7 @@ static SDL_Window *g_launcher_win;
 static bool g_files_deleted;
 
 // ---- the pages
-enum Tab { TAB_PLAY, TAB_MODS, TAB_SAVES, TAB_SETTINGS, TAB_FILES, TAB_ABOUT, N_TABS };
+enum Tab { TAB_PLAY, TAB_MODS, TAB_SAVES, TAB_CHEATS, TAB_SETTINGS, TAB_FILES, TAB_ABOUT, N_TABS };
 static int g_tab = TAB_PLAY;
 static bool g_changing_folder;  // Play page: "Change game folder" pressed on a set-up copy
 static bool g_focus_play;       // put the controller's cursor on PLAY (opening, back from a page)
@@ -2507,7 +2676,8 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
             float lx = 64 + text(dl, F_H2, 20, 64, 32 - text_size(F_H2, 20, "POKEV-RECOMP").y / 2, C_TEXT, "POKEV-RECOMP").x;
             text(dl, F_SMALL, 13, lx + 8, 32 - text_size(F_SMALL, 13, "v").y / 2 + 1, C_MUTED, LARECOMP_VERSION);
             const char *tab_names[N_TABS] = {TR("Play", "Jogar"), TR("Mods", "Mods"), TR("Saves", "Saves"),
-                                             TR("Settings", "Configurações"), TR("Files", "Arquivos"), TR("About", "Sobre")};
+                                             TR("Cheats", "Cheats"), TR("Settings", "Configurações"),
+                                             TR("Files", "Arquivos"), TR("About", "Sobre")};
             float tx = lx + 64;
             int prev_tab = g_tab;
             for (int i = 0; i < N_TABS; i++) {
@@ -2515,7 +2685,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                 bool cur = g_tab == i;
                 ImGui::SetCursorScreenPos(P(tx, 12));
                 ImGui::PushID(i);
-                bool en = !busy || (i != TAB_SETTINGS && i != TAB_FILES);  // (stay put while a game is being set up)
+                bool en = !busy || (i != TAB_SETTINGS && i != TAB_FILES && i != TAB_CHEATS);  // (stay put while a game is being set up)
                 ImGui::BeginDisabled(!en);
                 if (ui_invisible_button("##tab", S(tw, 40), ImGuiButtonFlags_EnableNav)) g_tab = i;
                 ImGui::EndDisabled();
@@ -3129,6 +3299,215 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                 }
                 ImGui::EndChild();
                 bar = {C_TEAL, TR("Saves live in the save folder next to PokeV-Recomp", "Os saves ficam na pasta save, ao lado do PokeV-Recomp")};
+                if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
+            }
+
+            // ================= Cheats: safe save-backed cheats (PKHeX.Core via zaimport --cheat)
+            if (g_tab == TAB_CHEATS) {
+                float x = 36, y = 84, w = W_ - 72, h = H_ - 134;
+                panel(dl, x, y, w, h);
+                const char *cur_cheat_slot = cheats_slot_name();
+                float ly = y + 22;
+                text(dl, F_H1, 30, x + 26, ly, C_TEXT, TR("Cheats", "Cheats"));
+
+                // Independent Violet | Scarlet selector (never changes Play selection)
+                {
+                    float sw = 180, sh = 30, sx = x + w - 26 - (sw * 2 + 8);
+                    struct { const char *slot, *label; } copts[2] = {
+                        {"violet", "Pokémon Violet"}, {"scarlet", "Pokémon Scarlet"},
+                    };
+                    panel(dl, sx - 3, ly, sw * 2 + 8, sh + 6, IM_COL32(255, 255, 255, 10), IM_COL32(255, 255, 255, 34), 10);
+                    for (int gi = 0; gi < 2; gi++) {
+                        bool on = !strcmp(cur_cheat_slot, copts[gi].slot);
+                        float sbx = sx + gi * (sw + 2);
+                        ImGui::SetCursorScreenPos(P(sbx, ly + 3));
+                        char bid[32];
+                        snprintf(bid, sizeof bid, "##cheats_game_%s", copts[gi].slot);
+                        if (ImGui::InvisibleButton(bid, ImVec2(sw * g_s, sh * g_s)) && !on) {
+                            g_cheats_slot = copts[gi].slot;
+                            g_cheat_msg.clear();
+                            cur_cheat_slot = cheats_slot_name();
+                            for (auto &c : g_cheats) c.applied = false;
+                        }
+                        bool hov = ImGui::IsItemHovered();
+                        ImU32 bg = on ? (gi == 0 ? IM_COL32(138, 102, 224, 235) : IM_COL32(218, 86, 72, 235))
+                                      : (hov ? IM_COL32(255, 255, 255, 24) : 0);
+                        if (bg) dl->AddRectFilled(P(sbx, ly + 3), P(sbx + sw, ly + 3 + sh), bg, 8 * g_s);
+                        ImVec2 ts = text_size(F_LABEL, 13, copts[gi].label);
+                        text(dl, F_LABEL, 13, sbx + (sw - ts.x) / 2, ly + 3 + (sh - ts.y) / 2,
+                             on ? IM_COL32(255, 255, 255, 255) : C_SOFT, copts[gi].label);
+                    }
+                }
+                ly += 44;
+
+                std::string s0 = save_slot0_for_slot(cur_cheat_slot), main_path = s0 + "/main";
+                bool has_save = file_exists(main_path);
+                time_t st = 0;
+                unsigned long long sb = 0;
+                if (has_save) tree_stat(s0.c_str(), st, sb);
+                panel(dl, x + 26, ly, w - 52, 52,
+                      has_save ? IM_COL32(63, 208, 201, 20) : IM_COL32(242, 181, 68, 20),
+                      has_save ? IM_COL32(63, 208, 201, 70) : IM_COL32(242, 181, 68, 70), 12);
+                text(dl, F_LABEL, 14, x + 42, ly + 8, has_save ? C_TEAL : C_GOLD_HI,
+                     has_save ? TR("Target save ready (automatic backup created before every edit)",
+                                   "Save alvo pronto (backup automático criado antes de cada edição)")
+                              : TR("No save file found for this game yet", "Nenhum save encontrado para este jogo ainda"));
+                text(dl, F_BODY, 12, x + 42, ly + 28, C_SOFT,
+                     has_save ? (main_path + " · " + fmt_size(sb) + " · " + fmt_time(st)).c_str() : main_path.c_str());
+                ly += 64;
+
+                // Category filter pills + search box + Apply All in Category
+                const char *cat_names[4] = {TR("All", "Todos"), TR("Items", "Itens"), TR("Training", "Treino"), "TMs"};
+                float cx = x + 26;
+                for (int ci = 0; ci < 4; ci++) {
+                    float cw_btn = text_size(F_LABEL, 13, cat_names[ci]).x + 26;
+                    bool on = g_cheat_cat == ci;
+                    ImGui::SetCursorScreenPos(P(cx, ly));
+                    ImGui::PushID(500 + ci);
+                    if (ImGui::InvisibleButton("##cheat_cat", ImVec2(cw_btn * g_s, 32 * g_s))) g_cheat_cat = ci;
+                    bool hov = ImGui::IsItemHovered();
+                    ImGui::PopID();
+                    dl->AddRectFilled(P(cx, ly), P(cx + cw_btn, ly + 32),
+                                      on ? IM_COL32(63, 208, 201, 48) : (hov ? IM_COL32(255, 255, 255, 22) : IM_COL32(255, 255, 255, 10)),
+                                      8 * g_s);
+                    if (on) dl->AddRect(P(cx, ly), P(cx + cw_btn, ly + 32), C_TEAL, 8 * g_s, 0, 1.2f * g_s);
+                    ImVec2 ts = text_size(F_LABEL, 13, cat_names[ci]);
+                    text(dl, F_LABEL, 13, cx + (cw_btn - ts.x) / 2, ly + (32 - ts.y) / 2, on ? C_TEAL : C_SOFT, cat_names[ci]);
+                    cx += cw_btn + 8;
+                }
+
+                float apply_all_w = 220;
+                float search_w = (x + w - 26 - apply_all_w - 12) - (cx + 8);
+                if (search_w < 160) search_w = 160;
+                ImGui::SetCursorScreenPos(P(cx + 8, ly));
+                ImGui::PushItemWidth(search_w * g_s);
+                ImGui::InputTextWithHint("##cheat_search", TR("Search cheats...", "Buscar cheats..."),
+                                         g_cheat_search, sizeof g_cheat_search);
+                ImGui::PopItemWidth();
+
+                std::vector<int> visible;
+                std::string needle = lower(g_cheat_search);
+                int n_cheats = (int)(sizeof g_cheats / sizeof *g_cheats);
+                for (int i = 0; i < n_cheats; i++) {
+                    if (g_cheat_cat != CHEAT_CAT_ALL && g_cheats[i].category != g_cheat_cat) continue;
+                    if (!needle.empty()) {
+                        std::string hay = lower(g_cheats[i].name_en) + " " + lower(g_cheats[i].name_pt) + " " +
+                                          lower(g_cheats[i].desc_en) + " " + lower(g_cheats[i].desc_pt);
+                        if (hay.find(needle) == std::string::npos) continue;
+                    }
+                    visible.push_back(i);
+                }
+
+                if (button("##apply_cat", TR("Apply all in category", "Aplicar tudo na categoria"),
+                           x + w - 26 - apply_all_w, ly - 2, apply_all_w, 36, BTN_PRIMARY, has_save && !visible.empty(),
+                           IC_CHECK, F_LABEL, 13, false)) {
+                    cheats_apply(cur_cheat_slot, visible);
+                }
+                ly += 46;
+
+                float msg_h = g_cheat_msg.empty() ? 0 : 30;
+                float list_h = (y + h - 18 - msg_h) - ly;
+                if (list_h < 120) list_h = 120;
+                ImGui::SetCursorScreenPos(P(x + 20, ly));
+                ImGui::BeginChild("##cheats_list", S(w - 40, list_h), 0, ImGuiWindowFlags_NavFlattened);
+                ImDrawList *cl = ImGui::GetWindowDrawList();
+                if (visible.empty()) {
+                    ImVec2 o = ImGui::GetCursorScreenPos();
+                    cl->AddText(F_BODY, 14 * g_fb * g_s, ImVec2(o.x + 8 * g_s, o.y + 10 * g_s), C_MUTED,
+                                TR("No cheats match your filter.", "Nenhum cheat corresponde ao filtro."));
+                }
+                for (int idx : visible) {
+                    CheatEntry &c = g_cheats[idx];
+                    ImVec2 o = ImGui::GetCursorScreenPos();
+                    ImVec2 save_o = g_o;
+                    g_o = o;
+                    float rw = w - 56, rh = 68;
+                    cl->AddRectFilled(P(0, 0), P(rw, rh), IM_COL32(255, 255, 255, 13), 12 * g_s);
+                    const char *cname = g_pt ? c.name_pt : c.name_en;
+                    const char *cdesc = g_pt ? c.desc_pt : c.desc_en;
+                    const char *ccat = cat_names[c.category >= 1 && c.category <= 3 ? c.category : 0];
+
+                    ImVec2 nt = text(cl, F_LABEL, 16, 18, 12, C_TEXT, cname);
+                    text(cl, F_SMALL, 12, 28 + nt.x, 14, C_TEAL, ccat);
+                    if (c.applied) {
+                        const char *ok_lbl = TR("Applied", "Aplicado");
+                        float bx_ok = 40 + nt.x + text_size(F_SMALL, 12, ccat).x;
+                        float bw_ok = text_size(F_SMALL, 12, ok_lbl).x + 16;
+                        cl->AddRectFilled(P(bx_ok, 11), P(bx_ok + bw_ok, 31), IM_COL32(78, 203, 138, 42), 6 * g_s);
+                        text(cl, F_SMALL, 12, bx_ok + 8, 14, C_GREEN, ok_lbl);
+                    }
+                    text(cl, F_BODY, 13, 18, 38, C_SOFT, cdesc);
+
+                    ImGui::PushID(idx);
+                    float rx = rw - 126;
+                    if (button("##apply_one", TR("Apply", "Aplicar"), rx, 16, 112, 36, BTN_SECONDARY,
+                               has_save && c.supported, IC_CHECK, F_LABEL, 13, false)) {
+                        cheats_apply(cur_cheat_slot, {idx});
+                    }
+                    if (c.has_qty) {
+                        static int edit_idx = -1;
+                        static char edit_buf[16] = "";
+                        static bool edit_focus = false;
+                        float qx = rx - 156;
+                        if (button("##minus", "-", qx, 16, 32, 36, BTN_SECONDARY, c.qty > 1, IC_NONE, F_LABEL, 15, false)) {
+                            c.qty = c.qty > 10 ? c.qty - 10 : 1;
+                            if (edit_idx == idx) edit_idx = -1;
+                        }
+                        if (edit_idx == idx) {
+                            cl->AddRectFilled(P(qx + 38, 16), P(qx + 106, 52), IM_COL32(0, 0, 0, 90), 8 * g_s);
+                            cl->AddRect(P(qx + 38, 16), P(qx + 106, 52), C_TEAL, 8 * g_s, 0, 1.4f * g_s);
+                            ImGui::SetCursorScreenPos(P(qx + 42, 20));
+                            ImGui::PushItemWidth(60 * g_s);
+                            if (edit_focus) {
+                                ImGui::SetKeyboardFocusHere();
+                                edit_focus = false;
+                            }
+                            bool enter = ImGui::InputText("##qty_in", edit_buf, sizeof edit_buf,
+                                                          ImGuiInputTextFlags_CharsDecimal |
+                                                          ImGuiInputTextFlags_EnterReturnsTrue |
+                                                          ImGuiInputTextFlags_AutoSelectAll);
+                            ImGui::PopItemWidth();
+                            if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                                edit_idx = -1;
+                            } else if (enter || ImGui::IsItemDeactivatedAfterEdit() ||
+                                       (!ImGui::IsItemActive() && ImGui::IsMouseClicked(0))) {
+                                c.qty = cheat_parse_clamp_qty(edit_buf, c.qty, c.max_qty);
+                                edit_idx = -1;
+                            }
+                        } else {
+                            ImGui::SetCursorScreenPos(P(qx + 38, 16));
+                            bool clicked = ui_invisible_button("##qty_edit", S(68, 36), ImGuiButtonFlags_EnableNav);
+                            bool qhov = item_hot();
+                            cl->AddRectFilled(P(qx + 38, 16), P(qx + 106, 52),
+                                              qhov ? IM_COL32(255, 255, 255, 24) : IM_COL32(0, 0, 0, 60), 8 * g_s);
+                            if (qhov) cl->AddRect(P(qx + 38, 16), P(qx + 106, 52), IM_COL32(255, 255, 255, 65), 8 * g_s, 0, 1.0f * g_s);
+                            char qbuf[24];
+                            snprintf(qbuf, sizeof qbuf, "x%d", c.qty);
+                            ImVec2 qts = text_size(F_LABEL, 14, qbuf);
+                            text(cl, F_LABEL, 14, qx + 38 + (68 - qts.x) / 2, 16 + (36 - qts.y) / 2, C_TEXT, qbuf);
+                            if (clicked) {
+                                edit_idx = idx;
+                                snprintf(edit_buf, sizeof edit_buf, "%d", c.qty);
+                                edit_focus = true;
+                            }
+                        }
+                        if (button("##plus", "+", qx + 112, 16, 32, 36, BTN_SECONDARY, c.qty < c.max_qty, IC_NONE, F_LABEL, 15, false)) {
+                            c.qty = c.qty + 10 <= c.max_qty ? c.qty + 10 : c.max_qty;
+                            if (edit_idx == idx) edit_idx = -1;
+                        }
+                    }
+                    ImGui::PopID();
+                    g_o = save_o;
+                    ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + (rh + 8) * g_s));
+                    ImGui::Dummy(ImVec2(1, 0));
+                }
+                ImGui::EndChild();
+
+                if (!g_cheat_msg.empty())
+                    text(dl, F_BODY, 14, x + 26, y + h - 34, g_cheat_failed ? C_RED : C_GREEN, g_cheat_msg.c_str(), w - 52);
+
+                bar = {C_TEAL, TR("Cheats edit your saved game safely via PKHeX.Core with automatic backups",
+                                  "Os cheats editam o save com segurança via PKHeX.Core e backup automático")};
                 if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
             }
 
