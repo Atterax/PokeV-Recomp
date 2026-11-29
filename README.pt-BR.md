@@ -28,7 +28,15 @@
 > [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp).
 
 > [!NOTE]
-> **Últimas atualizações (v0.0.23 a v0.4.0): suporte duplo a Pokémon Scarlet & Violet, cache compartilhado de compilação e grandes melhorias gráficas e a 60 fps.**
+> **Últimas atualizações (v0.0.23 a v0.5.0): arquitetura multi-jogo no launcher, configurações globais, mods compartilhados com preferências por jogo e abas independentes Saves e Files.**
+> - **[v0.5.0](../../releases/tag/v0.5.0):**
+>   - **Abas Independentes Saves e Files ([#75](../../pull/75)):** `Saves` e `Files` têm seus próprios seletores
+>     **Pokémon Violet** / **Pokémon Scarlet**, independentes da aba `Play` (gerenciando `save/` vs `save/scarlet/`,
+>     backups, importação/exportação, diretórios por jogo, cache de build, contagem de DLCs e `Game Font` compartilhada).
+>   - **Mods Compartilhados com Preferências por Jogo:** `mods/<nome>/romfs` segue como biblioteca compartilhada com
+>     ordem determinística (`mods_order`), chave global (`mods_off`) e chaves independentes por jogo
+>     (`mods_violet_off`, `mods_scarlet_off` em `larecomp.ini`, retrocompatível com `v0.4.0`).
+>   - **Configurações Globais:** gráficos, áudio, controles, desempenho e interface valem globalmente para os dois jogos.
 > - **[v0.4.0](../../releases/tag/v0.4.0):**
 >   - **Seletor Nativo Violet / Scarlet e Coexistência ([#74](../../pull/74)):** Escolha entre **Pokémon Violet 4.0.0**
 >     e **Pokémon Scarlet 4.0.0** diretamente no launcher (`active_game` em `larecomp.ini`, `--game-slot`) na mesma

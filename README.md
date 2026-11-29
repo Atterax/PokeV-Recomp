@@ -27,7 +27,15 @@
 > I inhered this project from > [fabioschmidt01](https://github.com/fabioschmidt01), since he was going to focus on Legends Arceus. Big thanks @fabioschmidt01, has been a nice project.
 
 > [!NOTE]
-> **Latest updates (v0.0.23 to v0.4.0): Pokémon Scarlet & Violet dual-game support, shared compilation cache, and major rendering/60 fps improvements.**
+> **Latest updates (v0.0.23 to v0.5.0): multi-game launcher architecture, global settings, shared mods with per-game preferences, and independent Saves & Files tabs.**
+> - **[v0.5.0](../../releases/tag/v0.5.0):**
+>   - **Independent Saves & Files Tabs ([#75](../../pull/75)):** `Saves` and `Files` each have their own
+>     **Pokémon Violet** / **Pokémon Scarlet** selector independent of `Play` (managing `save/` vs `save/scarlet/`,
+>     backups, import/export, per-game directories, build cache, DLC count, and shared `Game Font`).
+>   - **Shared Mods with Per-Game Preferences:** `mods/<name>/romfs` remains a shared library with deterministic
+>     load order (`mods_order`), a global toggle (`mods_off`), and independent per-game toggles (`mods_violet_off`,
+>     `mods_scarlet_off` in `larecomp.ini`, backward-compatible with `v0.4.0`).
+>   - **Global Settings:** graphics, audio, controls, performance, and interface settings apply globally across both games.
 > - **[v0.4.0](../../releases/tag/v0.4.0):**
 >   - **Native Violet / Scarlet Selector & Coexistence ([#74](../../pull/74)):** Choose between **Pokémon Violet 4.0.0**
 >     and **Pokémon Scarlet 4.0.0** directly in the launcher (`active_game` in `larecomp.ini`, `--game-slot`) within the
@@ -89,8 +97,7 @@
 >   (by [didslima](https://github.com/didslima), [#2](../../pull/2)).
 > - The supported game version is shown correctly as **4.0.0** (reported by Atterax, [#3](../../issues/3)).
 
-**PokeV-Recomp** (SV Recomp) turns the Nintendo Switch code of *Pokémon Violet* into a native 64-bit program for
-Windows (and Linux, barely tested so far).
+**PokeV-Recomp** (SV Recomp) turns the Nintendo Switch code of *Pokémon Violet* and *Pokémon Scarlet* into a native 64-bit program for Windows and Linux.
 The game's ARM64 machine code is translated ahead of time into C and compiled for x86-64 on your own PC. The Switch's
 operating system services, file system, audio and NVN graphics are re-implemented on top of Vulkan.
 
