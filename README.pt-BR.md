@@ -157,11 +157,17 @@ disponíveis no menu F1; nem todos foram validados com o *Pokémon Violet* ainda
   sombras.
 - **Saída em HDR** (opção).
 - **Pacotes de texturas HD**: a opção *Originais / HD* do menu carrega texturas de substituição de `textures/hd/`.
-- **Mods**: `mods/<nome>/romfs` em camadas sobre os arquivos do jogo, cada um ligado ou desligado na aba Mods da tela
-  inicial. A tradução para português do Brasil da [PKG Traduções](https://pkgtraducoes.com.br/) é instalada assim (não
-  vem incluída: baixe com eles). A aba Mods tem o link para baixar e os créditos.
-- **Isolamento e backup dos saves**: os saves de Violet ficam em `save/save_0` e os de Scarlet em `save/scarlet/save_0`,
-  mantendo os dois jogos separados. Cada save também recebe backup em `save/backups/` (ou `save/scarlet/backups/`).
+- **Mods**: `mods/<nome>/romfs` funciona como uma biblioteca compartilhada aplicada em camadas sobre os arquivos do
+  jogo, com ordem determinística (`mods_order`), chave global liga/desliga (`mods_off`) e chaves independentes por jogo
+  (`mods_violet_off`, `mods_scarlet_off` em `larecomp.ini`) na aba Mods da tela inicial. A tradução para português do
+  Brasil da [PKG Traduções](https://pkgtraducoes.com.br/) é instalada assim (não vem incluída: baixe com eles). A aba
+  Mods tem o link para baixar e os créditos.
+- **Saves independentes**: a aba Saves tem seu próprio seletor **Pokémon Violet** / **Pokémon Scarlet**, independente
+  da seleção ativa na aba Jogar. Os saves de Violet ficam em `save/save_0` e os de Scarlet em `save/scarlet/save_0`,
+  cada um com seus próprios backups (`save/backups/` ou `save/scarlet/backups/`), importação, exportação e pasta.
+- **Configurações globais e Arquivos independentes**: gráficos, áudio, controles, desempenho e interface na aba
+  Configurações valem globalmente para os dois jogos, enquanto a aba **Arquivos** gerencia separadamente os diretórios
+  extraídos de cada jogo, cache de compilação, DLCs e a fonte compartilhada do jogo.
 
 ### Controles
 - Controles via SDL3 (Xbox, DualShock 4, DualSense, Switch Pro Controller, Steam Deck).

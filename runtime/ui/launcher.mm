@@ -39,6 +39,7 @@ extern "C" {
 #include "paths.h"
 #include "path_overlap.h"
 #include "game_identity.h"
+#include "build_cache.h"
 #include "gamebuild.h"
 #include "gamelib.h"
 #include "romfs_build.h"
@@ -982,6 +983,12 @@ static bool copy_save_tree(const std::string &src, const std::string &dst) {
 
 static std::string system_tar(void);
 static bool run_tool(const std::vector<const char *> &args, const char *log);
+static std::string save_root_for_slot(const char *slot) {
+    const char *sd = getenv("LARECOMP_SAVE_DIR");
+    if (sd && *sd) return std::string(sd);
+    return (slot && !strcmp(slot, "scarlet")) ? "save/scarlet" : "save";
+}
+static std::string save_slot0_for_slot(const char *slot) { return save_root_for_slot(slot) + "/save_0"; }
 static std::string save_root_dir(void) {
     const char *sd = getenv("LARECOMP_SAVE_DIR");
     if (sd && *sd) return std::string(sd);
@@ -994,6 +1001,16 @@ static void ensure_save_root(const std::string &root) {
     mkdir("save", 0755);
     if (root != "save") mkdir(root.c_str(), 0755);
 }
+static std::string g_saves_slot;  // independent game selected in Saves ("violet" / "scarlet")
+static std::string g_files_slot;  // independent game selected in Files ("violet" / "scarlet")
+static const char *saves_slot_name(void) {
+    if (g_saves_slot != "violet" && g_saves_slot != "scarlet") g_saves_slot = active_slot_name();
+    return g_saves_slot.c_str();
+}
+static const char *files_slot_name(void) {
+    if (g_files_slot != "violet" && g_files_slot != "scarlet") g_files_slot = active_slot_name();
+    return g_files_slot.c_str();
+}
 static void import_save() {
     pthread_mutex_lock(&g_lock);
     std::string pick;
@@ -1001,7 +1018,7 @@ static void import_save() {
     pthread_mutex_unlock(&g_lock);
     if (pick.empty()) return;
     g_save_failed = true;
-    std::string sr = save_root_dir(), s0 = sr + "/save_0";
+    std::string sr = save_root_for_slot(saves_slot_name()), s0 = sr + "/save_0";
     ensure_save_root(sr);
     std::string tmp;
     if (!is_dir(pick)) {  // a file: a .zip of the save (JKSV can zip its backups), opened into <save_root>/.import
@@ -1202,7 +1219,7 @@ static std::string fmt_size(unsigned long long n) {
 // the same file), each on unless it's in mods_off. Installed from a downloaded archive (.zip / .rar / .7z, by the
 // system's tar) or a folder: the folder holding a romfs/ (or an arc/ - a romfs without its own folder) in it becomes
 // mods/<name>/romfs. Mods of the game's code (exefs, IPS patches, cheats) are refused: this port has no such layer.
-struct ModEntry { std::string name; bool on; int files; };
+struct ModEntry { std::string name; bool on; bool violet; bool scarlet; int files; };
 static std::vector<ModEntry> g_mods;
 static pthread_mutex_t g_mod_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::string g_mod_pick, g_mod_msg;  // a pick waiting to install; the last install's result
@@ -1244,16 +1261,23 @@ static void mods_reload(void) {
         if (std::find(ordered.begin(), ordered.end(), n) == ordered.end()) ordered.push_back(n);
     g_mods.clear();
     for (auto &n : ordered)
-        g_mods.push_back({n, !settings_list_has(g_settings.mods_off, n.c_str()), count_files("mods/" + n + "/romfs")});
+        g_mods.push_back({n, !settings_list_has(g_settings.mods_off, n.c_str()),
+                          !settings_list_has(g_settings.mods_violet_off, n.c_str()),
+                          !settings_list_has(g_settings.mods_scarlet_off, n.c_str()),
+                          count_files("mods/" + n + "/romfs")});
 }
 static void mods_store(void) {
-    std::string order, off;
+    std::string order, off, v_off, s_off;
     for (auto &m : g_mods) {
         order += (order.empty() ? "" : "|") + m.name;
         if (!m.on) off += (off.empty() ? "" : "|") + m.name;
+        if (!m.violet) v_off += (v_off.empty() ? "" : "|") + m.name;
+        if (!m.scarlet) s_off += (s_off.empty() ? "" : "|") + m.name;
     }
     snprintf(g_settings.mods_order, sizeof g_settings.mods_order, "%s", order.c_str());
     snprintf(g_settings.mods_off, sizeof g_settings.mods_off, "%s", off.c_str());
+    snprintf(g_settings.mods_violet_off, sizeof g_settings.mods_violet_off, "%s", v_off.c_str());
+    snprintf(g_settings.mods_scarlet_off, sizeof g_settings.mods_scarlet_off, "%s", s_off.c_str());
     settings_save();
 }
 
@@ -1366,7 +1390,7 @@ static std::string g_export_pick;
 
 static void saves_scan(void) {
     g_save_time = 0, g_save_bytes = 0;
-    std::string sr = save_root_dir(), s0 = sr + "/save_0";
+    std::string sr = save_root_for_slot(saves_slot_name()), s0 = sr + "/save_0";
     if (is_dir(s0.c_str())) tree_stat(s0.c_str(), g_save_time, g_save_bytes);
     g_backups.clear();
     if (DIR *d = opendir(sr.c_str())) {
@@ -1386,7 +1410,7 @@ static void saves_scan(void) {
 // the current save moved aside as a dated backup ("" when there was none; false: it couldn't be)
 static bool save_set_aside(std::string &backup) {
     backup.clear();
-    std::string sr = save_root_dir(), s0 = sr + "/save_0";
+    std::string sr = save_root_for_slot(saves_slot_name()), s0 = sr + "/save_0";
     if (!is_dir(s0.c_str())) return true;
     ensure_save_root(sr);
     char name[64];
@@ -1402,7 +1426,7 @@ static void save_restore(const std::string &dir) {
     g_save_failed = true;
     if (!save_set_aside(backup)) { g_save_msg = TR("The current save couldn't be moved aside: nothing changed.",
                                                    "Não deu para guardar o save atual: nada mudou."); return; }
-    std::string sr = save_root_dir(), s0 = sr + "/save_0";
+    std::string sr = save_root_for_slot(saves_slot_name()), s0 = sr + "/save_0";
     ensure_save_root(sr);
     if (!copy_save_tree(dir, s0)) {
         g_save_msg = TR("The backup couldn't be copied.", "Não deu para copiar o backup.");
@@ -1427,7 +1451,7 @@ static void save_export(void) {
     pthread_mutex_unlock(&g_lock);
     if (out.empty()) return;
     if (lower(out).size() < 4 || lower(out).compare(lower(out).size() - 4, 4, ".zip")) out += ".zip";
-    std::string sr = save_root_dir();
+    std::string sr = save_root_for_slot(saves_slot_name());
     std::string tar = system_tar(), log = std::string(rt_data_root()) + "/" + sr + "/.export.log";
     remove(out.c_str());
     // -a: the archive type from the name (.zip)
@@ -1873,78 +1897,10 @@ static void reveal_folder(const std::string &dir) {
 // Settings' first tab, on the start screen only: the set-up game files (size, delete) and the player's own Switch
 // fonts (import / back to the substitute)
 static SDL_Window *g_launcher_win;
-static bool g_files_deleted;  // set here: the start screen goes back to setting the game files up
-static void prelaunch_tab(float sc) {
-    const ImVec4 gold(0.95f, 0.71f, 0.27f, 1);
-    auto heading = [&](const char *t) {
-        ImGui::PushFont(g_font_menu);
-        ImGui::TextColored(gold, "%s", t);
-        ImGui::PopFont();
-        ImGui::Separator();
-        ImGui::Spacing();
-    };
-    heading(TR("Game files", "Arquivos do jogo"));
-    static double gb = -1;
-    if (gb < 0) gb = rt_game_files_size(g_root.c_str()) / 1e9;
-    if (ImGui::Button(TR("Open the folder", "Abrir a pasta"))) reveal_folder(g_root);
-    ImGui::SameLine();
-    static bool shot_del = getenv("LARECOMP_LAUNCHER_SHOT") && strstr(getenv("LARECOMP_LAUNCHER_SHOT"), ":askdelete");
-    if (ImGui::Button(TR("Delete game files", "Apagar arquivos do jogo")) || shot_del)
-        ImGui::OpenPopup("##delfiles"), shot_del = false;  // (test: :askdelete)
-    if (ImGui::BeginPopupModal("##delfiles", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
-        ImGui::PushFont(g_font_menu);
-        ImGui::TextColored(ImVec4(1, 0.72f, 0.4f, 1), "%s", TR("Are you sure?", "Tem certeza?"));
-        ImGui::PopFont();
-        ImGui::Text(TR("This deletes PokeV-Recomp's copy of the game files (%.1f GB).",
-                       "Isso apaga a cópia dos arquivos do jogo do PokeV-Recomp (%.1f GB)."), gb);
-        ImGui::TextDisabled("%s", TR("Saves, mods and settings are kept. Your own game files aren't touched.",
-                                     "Saves, mods e configurações ficam. Os seus próprios arquivos do jogo não são tocados."));
-        if (rt_dev_mode()) {  // (a source checkout: the files are the project's own extracted/)
-            bool abs = !g_root.empty() && (g_root[0] == '/' || (g_root.size() > 1 && g_root[1] == ':'));
-            std::string where = abs ? g_root : std::string(rt_data_root()) + "/" + g_root;
-            ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "Dev checkout: this is %s", where.c_str());
-        }
-        ImGui::Spacing();
-        if (ImGui::Button(TR("Delete", "Apagar"), ImVec2(220 * sc, 0))) {
-            bool ok = rt_remove_game_files(g_root.c_str());  // (runtime/paths.c: only what the extraction made)
-            set_job(ok ? "Game files deleted." : "Could not delete the game files (not in PokeV-Recomp's data folder?).", !ok);
-            g_files_deleted = true, gb = -1;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        ImGui::SetItemDefaultFocus();
-        if (ImGui::Button(TR("Cancel", "Cancelar"), ImVec2(220 * sc, 0)) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
-            ImGui::IsKeyPressed(ImGuiKey_Escape, false))
-            ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-    }
-    ImGui::Spacing();
-    ImGui::Spacing();
-    heading(TR("Game font", "Fonte do jogo"));
-    import_fonts();
-    bool fs = have_font(FONT_STD, 4), fe = have_font(FONT_EXT, 2);
-    ImGui::Text(TR("Text: %s    Button icons: %s", "Texto: %s    Ícones dos botões: %s"),
-                fs ? TR("Nintendo font (imported)", "fonte da Nintendo (importada)") : TR("substitute", "substituta"),
-                fe ? TR("imported", "importados") : TR("substitute", "substitutos"));
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", TR("Fonts aren't included. For the original look, import your own copies of: "
-                                 "nintendo_udsg-r_std_003.bfttf (text) and nintendo_ext_003.bfttf (button icons). "
-                                 ".ttf versions with the same names work too.",
-                                 "As fontes não vêm junto. Para o visual original, importe as suas próprias cópias de: "
-                                 "nintendo_udsg-r_std_003.bfttf (texto) e nintendo_ext_003.bfttf (ícones dos botões). "
-                                 "Versões .ttf com os mesmos nomes também servem."));
-    ImGui::PopTextWrapPos();
-    if (!g_font_msg.empty()) ImGui::Text("%s", g_font_msg.c_str());
-    static const SDL_DialogFileFilter font_f[] = {{"Switch fonts", "bfttf;ttf"}};
-    if (ImGui::Button(TR("Import fonts", "Importar fontes"))) SDL_ShowOpenFileDialog(picked_fonts, NULL, g_launcher_win, font_f, 1, NULL, true);
-    if (fs || fe) {
-        ImGui::SameLine();
-        if (ImGui::Button(TR("Use substitute font", "Usar fonte substituta"))) remove_fonts();
-    }
-}
+static bool g_files_deleted;
 
 // ---- the pages
-enum Tab { TAB_PLAY, TAB_MODS, TAB_SAVES, TAB_SETTINGS, TAB_ABOUT, N_TABS };
+enum Tab { TAB_PLAY, TAB_MODS, TAB_SAVES, TAB_SETTINGS, TAB_FILES, TAB_ABOUT, N_TABS };
 static int g_tab = TAB_PLAY;
 static bool g_changing_folder;  // Play page: "Change game folder" pressed on a set-up copy
 static bool g_focus_play;       // put the controller's cursor on PLAY (opening, back from a page)
@@ -2351,7 +2307,8 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
         if (pg && !strncmp(pg + 1, "mods", 4)) g_tab = TAB_MODS;
         if (pg && !strncmp(pg + 1, "saves", 5)) g_tab = TAB_SAVES;
         if (pg && !strncmp(pg + 1, "about", 5)) g_tab = TAB_ABOUT;
-        if (pg && (!strncmp(pg + 1, "settings", 8) || !strcmp(pg + 1, "askdelete"))) g_tab = TAB_SETTINGS, menu_tabs_focus(true);
+        if (pg && (!strncmp(pg + 1, "files", 5) || !strcmp(pg + 1, "askdelete"))) g_tab = TAB_FILES;
+        if (pg && !strncmp(pg + 1, "settings", 8)) g_tab = TAB_SETTINGS, menu_tabs_focus(true);
         if (pg && !strncmp(pg + 1, "settings", 8) && pg[9] == ':' && isdigit((unsigned char)pg[10])) g_tab_request_ext = atoi(pg + 10);
         if (pg && !strncmp(pg + 1, "setup", 5)) g_changing_folder = true;
         if (pg && !strncmp(pg + 1, "extracting", 10)) test_busy = true;
@@ -2550,15 +2507,15 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
             float lx = 64 + text(dl, F_H2, 20, 64, 32 - text_size(F_H2, 20, "POKEV-RECOMP").y / 2, C_TEXT, "POKEV-RECOMP").x;
             text(dl, F_SMALL, 13, lx + 8, 32 - text_size(F_SMALL, 13, "v").y / 2 + 1, C_MUTED, LARECOMP_VERSION);
             const char *tab_names[N_TABS] = {TR("Play", "Jogar"), TR("Mods", "Mods"), TR("Saves", "Saves"),
-                                             TR("Settings", "Configurações"), TR("About", "Sobre")};
-            float tx = lx + 70;
+                                             TR("Settings", "Configurações"), TR("Files", "Arquivos"), TR("About", "Sobre")};
+            float tx = lx + 64;
             int prev_tab = g_tab;
             for (int i = 0; i < N_TABS; i++) {
-                float tw = text_size(F_LABEL, 15, tab_names[i]).x + 32;
+                float tw = text_size(F_LABEL, 15, tab_names[i]).x + 28;
                 bool cur = g_tab == i;
                 ImGui::SetCursorScreenPos(P(tx, 12));
                 ImGui::PushID(i);
-                bool en = !busy || i != TAB_SETTINGS;  // (settings stay put while the game is being set up)
+                bool en = !busy || (i != TAB_SETTINGS && i != TAB_FILES);  // (stay put while a game is being set up)
                 ImGui::BeginDisabled(!en);
                 if (ui_invisible_button("##tab", S(tw, 40), ImGuiButtonFlags_EnableNav)) g_tab = i;
                 ImGui::EndDisabled();
@@ -2785,7 +2742,10 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                                                                               "is compiled for this PC.", "Os seus arquivos do "
                                                                               "jogo estão configurados e o código já foi "
                                                                               "compilado para este PC."), w).y + 18;
-                    if (!g_save_scanned) saves_scan();
+                    time_t play_save_t = 0;
+                    unsigned long long play_save_b = 0;
+                    std::string play_s0 = save_slot0_dir();
+                    if (is_dir(play_s0.c_str())) tree_stat(play_s0.c_str(), play_save_t, play_save_b);
                     float cx = x;
                     cx += chip(dl, cx, ty, IC_CHECK, std::string(TR("Version ", "Versão ")) + game_version(g_root) +
                                                       (is_dir(g_root + "/aoc") ? " + DLC" : "")) + 8;
@@ -2793,7 +2753,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                     char mods_t[64];
                     snprintf(mods_t, sizeof mods_t, on == 1 ? TR("1 mod on", "1 mod ativo") : TR("%d mods on", "%d mods ativos"), on);
                     cx += chip(dl, cx, ty, IC_LAYERS, mods_t) + 8;
-                    if (g_save_time) chip(dl, cx, ty, IC_SAVE, std::string(TR("Save from ", "Save de ")) + fmt_time(g_save_time));
+                    if (play_save_t) chip(dl, cx, ty, IC_SAVE, std::string(TR("Save from ", "Save de ")) + fmt_time(play_save_t));
                     ty += 34 + 34;
                     bool rec_blocked = updater_is_recovery_blocked();
                     if (rec_blocked) {
@@ -2885,13 +2845,12 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                     reveal_folder("mods");
                 }
                 y += ts.y + 10;
-                y += text(dl, F_BODY, 15, x, y, C_SOFT, TR("Mods replace the game's files (a romfs folder): translations, "
-                                                          "textures, models. Mods of the game's code (exefs, IPS, cheats) "
-                                                          "don't work here. Where two mods replace the same file, the one "
-                                                          "higher up wins.", "Mods trocam arquivos do jogo (uma pasta romfs): "
-                                                          "tradução, texturas, modelos. Mods que mexem no código do jogo "
-                                                          "(exefs, IPS, cheats) não funcionam aqui. Se dois mods trocam o "
-                                                          "mesmo arquivo, vale o que está mais acima."), w).y + 16;
+                y += text(dl, F_BODY, 15, x, y, C_SOFT, TR("Shared mod library (mods/<name>/romfs): new mods apply to both "
+                                                          "Violet and Scarlet by default (not a compatibility guarantee for "
+                                                          "title-specific mods). Toggle global or per-game application below.",
+                                                          "Biblioteca compartilhada (mods/<nome>/romfs): novos mods são "
+                                                          "aplicados a Violet e Scarlet por padrão (sem garantia de "
+                                                          "compatibilidade para mods exclusivos de uma versão)."), w).y + 16;
                 {   // the PT-BR translation: PKG Traduções' download and their credit (installed: a pointer to its row)
                     bool have = false;
                     for (auto &m : g_mods) have |= mod_is_ptbr(m.name);
@@ -2941,18 +2900,34 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                     ImVec2 is = text_size(F_H2, 16, ini.c_str());
                     text(cl, F_H2, 16, 34 - is.x / 2, 32 - is.y / 2, m.on ? IM_COL32(127, 230, 224, 255) : C_MUTED, ini.c_str());
                     text(cl, F_LABEL, 17, 70, 10, m.on ? C_TEXT : C_SOFT, m.name.c_str());
-                    char sub[192];
-                    snprintf(sub, sizeof sub, TR("%d files · mods/%s%s%s", "%d arquivos · mods/%s%s%s"), m.files, m.name.c_str(),
+                    char sub[224];
+                    snprintf(sub, sizeof sub,
+                             TR("%d files · mods/%s%s · Violet: %s · Scarlet: %s%s",
+                                "%d arquivos · mods/%s%s · Violet: %s · Scarlet: %s%s"),
+                             m.files, m.name.c_str(),
                              mod_is_ptbr(m.name) ? TR(" · by PKG Traduções", " · por PKG Traduções") : "",
-                             m.on ? "" : TR(" · off", " · desligado"));
+                             (m.on && m.violet) ? TR("on", "sim") : TR("off", "não"),
+                             (m.on && m.scarlet) ? TR("on", "sim") : TR("off", "não"),
+                             m.on ? "" : TR(" · global off", " · desligado"));
                     text(cl, F_BODY, 13, 70, 36, C_MUTED, sub);
                     ImGui::PushID(i);
-                    float bx = rw - 16 - 54 - 3 * 44;
-                    if (toggle("##on", &m.on, bx, 17)) changed = true;
-                    if (button("##up", "", bx + 66, 14, 36, 36, BTN_GHOST, i > 0, IC_CHEV_UP)) move_from = i, move_to = i - 1;
-                    if (button("##dn", "", bx + 106, 14, 36, 36, BTN_GHOST, i + 1 < (int)g_mods.size(), IC_CHEV_DOWN))
+                    float bx = rw - 16 - 54 - 3 * 44 - 164;
+                    if (button("##v", "Violet", bx, 16, 74, 32, (m.on && m.violet) ? BTN_PRIMARY : BTN_SECONDARY, m.on, 0,
+                               F_LABEL, 12, false)) {
+                        m.violet = !m.violet;
+                        changed = true;
+                    }
+                    if (button("##s", "Scarlet", bx + 80, 16, 74, 32, (m.on && m.scarlet) ? BTN_PRIMARY : BTN_SECONDARY, m.on,
+                               0, F_LABEL, 12, false)) {
+                        m.scarlet = !m.scarlet;
+                        changed = true;
+                    }
+                    float tx_on = bx + 164;
+                    if (toggle("##on", &m.on, tx_on, 17)) changed = true;
+                    if (button("##up", "", tx_on + 66, 14, 36, 36, BTN_GHOST, i > 0, IC_CHEV_UP)) move_from = i, move_to = i - 1;
+                    if (button("##dn", "", tx_on + 106, 14, 36, 36, BTN_GHOST, i + 1 < (int)g_mods.size(), IC_CHEV_DOWN))
                         move_from = i, move_to = i + 1;
-                    if (button("##rm", "", bx + 146, 14, 36, 36, BTN_GHOST, true, IC_TRASH)) remove_at = i;
+                    if (button("##rm", "", tx_on + 146, 14, 36, 36, BTN_GHOST, true, IC_TRASH)) remove_at = i;
                     ImGui::PopID();
                     g_o = save_o;
                     ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + (rh + 10) * g_s));
@@ -3025,33 +3000,69 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                 save_export();
                 static std::string last_msg;
                 if (g_save_msg != last_msg) last_msg = g_save_msg, g_save_scanned = false;
+                const char *cur_save_slot = saves_slot_name();
                 if (!g_save_scanned) saves_scan();
                 float x = 56, gap = 20, cw = (W_ - 112 - gap) / 2, y = 88, h = H_ - 48 - 24 - y;
                 panel(dl, x, y, cw, h);
-                float ly = y + 22;
-                ly += text(dl, F_H1, 32, x + 26, ly, C_TEXT, TR("Saves", "Saves")).y + 10;
-                panel(dl, x + 26, ly, cw - 52, 96, IM_COL32(63, 208, 201, 26), IM_COL32(63, 208, 201, 90), 14);
-                text(dl, F_SMALL, 12, x + 44, ly + 14, C_TEAL, TR("CURRENT SAVE", "SAVE ATUAL"));
+                float ly = y + 20;
+                const char *s_title = !strcmp(cur_save_slot, "scarlet") ? TR("Saves · Scarlet", "Saves · Scarlet")
+                                                                        : TR("Saves · Violet", "Saves · Violet");
+                ly += text(dl, F_H1, 30, x + 26, ly, C_TEXT, s_title).y + 8;
+                {   // Independent Violet | Scarlet selector for Saves (does not change Play selection)
+                    float sw = (cw - 60) / 2, sh = 30;
+                    struct { const char *slot, *label; } sopts[2] = {
+                        {"violet", "Pokémon Violet"}, {"scarlet", "Pokémon Scarlet"},
+                    };
+                    panel(dl, x + 26, ly, cw - 52, sh + 6, IM_COL32(255, 255, 255, 10), IM_COL32(255, 255, 255, 34), 10);
+                    for (int gi = 0; gi < 2; gi++) {
+                        bool on = !strcmp(cur_save_slot, sopts[gi].slot);
+                        float sbx = x + 29 + gi * (sw + 2);
+                        ImGui::SetCursorScreenPos(P(sbx, ly + 3));
+                        char bid[32];
+                        snprintf(bid, sizeof bid, "##saves_game_%s", sopts[gi].slot);
+                        if (ImGui::InvisibleButton(bid, ImVec2(sw * g_s, sh * g_s)) && !on) {
+                            g_saves_slot = sopts[gi].slot;
+                            g_save_scanned = false;
+                            g_save_msg.clear();
+                            cur_save_slot = saves_slot_name();
+                            saves_scan();
+                        }
+                        bool hov = ImGui::IsItemHovered();
+                        ImU32 bg = on ? (gi == 0 ? IM_COL32(138, 102, 224, 235) : IM_COL32(218, 86, 72, 235))
+                                      : (hov ? IM_COL32(255, 255, 255, 24) : 0);
+                        if (bg) dl->AddRectFilled(P(sbx, ly + 3), P(sbx + sw, ly + 3 + sh), bg, 8 * g_s);
+                        ImVec2 ts = text_size(F_LABEL, 13, sopts[gi].label);
+                        text(dl, F_LABEL, 13, sbx + (sw - ts.x) / 2, ly + 3 + (sh - ts.y) / 2,
+                             on ? IM_COL32(255, 255, 255, 255) : C_SOFT, sopts[gi].label);
+                    }
+                    ly += sh + 14;
+                }
+                panel(dl, x + 26, ly, cw - 52, 92, IM_COL32(63, 208, 201, 26), IM_COL32(63, 208, 201, 90), 14);
+                text(dl, F_SMALL, 12, x + 44, ly + 12, C_TEAL, TR("CURRENT SAVE", "SAVE ATUAL"));
                 std::string cur = g_save_time ? std::string(TR("Saved ", "Salvo em ")) + fmt_time(g_save_time)
                                               : TR("No save yet", "Nenhum save ainda");
-                text(dl, F_H2, 20, x + 44, ly + 32, C_TEXT, cur.c_str());
-                if (g_save_time) text(dl, F_BODY, 13, x + 44, ly + 66, C_SOFT, (fmt_size(g_save_bytes) + " · " + save_slot0_dir()).c_str());
-                ly += 112;
+                text(dl, F_H2, 20, x + 44, ly + 30, C_TEXT, cur.c_str());
+                text(dl, F_BODY, 13, x + 44, ly + 62, C_SOFT,
+                     g_save_time ? (fmt_size(g_save_bytes) + " · " + save_slot0_for_slot(cur_save_slot)).c_str()
+                                 : save_slot0_for_slot(cur_save_slot).c_str());
+                ly += 106;
                 float bx = x + 26;
-                if (button("##import", TR("Import save...", "Importar save..."), bx, ly, 0, 46, BTN_PRIMARY, true, IC_UP_ARROW,
+                if (button("##import", TR("Import save...", "Importar save..."), bx, ly, 0, 44, BTN_PRIMARY, true, IC_UP_ARROW,
                            F_LABEL, 15, false))
                     SDL_ShowOpenFolderDialog(picked_save, NULL, win, NULL, false);
                 bx += ImGui::GetItemRectSize().x / g_s + 10;
                 static const SDL_DialogFileFilter zip_f[] = {{"Zip", "zip"}};
-                if (button("##export", TR("Export (.zip)", "Exportar (.zip)"), bx, ly, 0, 46, BTN_SECONDARY, g_save_time != 0,
+                std::string exp_name = std::string("PokeV-Recomp ") + cur_save_slot + " save.zip";
+                if (button("##export", TR("Export (.zip)", "Exportar (.zip)"), bx, ly, 0, 44, BTN_SECONDARY, g_save_time != 0,
                            IC_DOWN_ARROW))
-                    SDL_ShowSaveFileDialog(picked_export, NULL, win, zip_f, 1, "PokeV-Recomp save.zip");
+                    SDL_ShowSaveFileDialog(picked_export, NULL, win, zip_f, 1, exp_name.c_str());
                 bx += ImGui::GetItemRectSize().x / g_s + 10;
-                if (button("##opensave", TR("Open folder", "Abrir pasta"), bx, ly, 0, 46, BTN_SECONDARY, true, IC_FOLDER)) {
-                    mkdir("save", 0755);
-                    reveal_folder("save");
+                if (button("##opensave", TR("Open folder", "Abrir pasta"), bx, ly, 0, 44, BTN_SECONDARY, true, IC_FOLDER)) {
+                    std::string sr = save_root_for_slot(cur_save_slot);
+                    ensure_save_root(sr);
+                    reveal_folder(sr);
                 }
-                ly += 64;
+                ly += 58;
                 const char *from = TR("Where from: a JKSV backup (modded Switch: JKSV/Pokémon Violet/...), a save from "
                                       "an emulator or from another copy of PokeV-Recomp. Choose the folder holding the file "
                                       "\"main\", or drop it (or a .zip) on this window. Your current save becomes a backup "
@@ -3121,7 +3132,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                 if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
             }
 
-            // ================= Settings: the in-game menu's tabs (runtime/ui/menu.mm), in a panel
+            // ================= Settings: global graphics, audio, controls & performance (shared across Violet & Scarlet)
             if (g_tab == TAB_SETTINGS) {
                 float sc = ds.y / 1080.0f;
                 ImGui::SetCursorScreenPos(P(40, 80));
@@ -3133,15 +3144,159 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                 ImGui::PopStyleVar(2);
                 ImGui::PopStyleColor();
                 ImGui::PushFont(g_font_small);
-                menu_tabs_draw(sc, g_font_small, g_font_menu, false, prelaunch_tab);
+                menu_tabs_draw(sc, g_font_small, g_font_menu, false, NULL);
                 ImGui::PopFont();
                 ImGui::EndChild();
-                bar = {C_TEAL, TR("Settings are saved as you change them · in game: F1", "As configurações são salvas na hora · no jogo: F1")};
+                bar = {C_TEAL, TR("Global settings apply to both Violet and Scarlet · in game: F1",
+                                  "Configurações globais valem para Violet e Scarlet · no jogo: F1")};
                 if (back_key && !controls_ui_took_back() && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
                     bind_capture_cancel();
-    settings_save();
+                    settings_save();
                     g_tab = TAB_PLAY, g_focus_play = true;
                 }
+            }
+
+            // ================= Files: independent per-game file & DLC inspection/cleanup + shared fonts
+            if (g_tab == TAB_FILES) {
+                const char *cur_f_slot = files_slot_name();
+                std::string f_dir = resolve_slot_dir(cur_f_slot);
+                static std::string f_msg;
+                static bool f_msg_err;
+                float x = 56, gap = 20, cw = (W_ - 112 - gap) / 2, y = 88, h = H_ - 48 - 24 - y;
+                panel(dl, x, y, cw, h);
+                float ly = y + 20;
+                const char *f_title = !strcmp(cur_f_slot, "scarlet") ? TR("Files · Scarlet", "Arquivos · Scarlet")
+                                                                     : TR("Files · Violet", "Arquivos · Violet");
+                ly += text(dl, F_H1, 30, x + 26, ly, C_TEXT, f_title).y + 8;
+                {
+                    float sw = (cw - 60) / 2, sh = 30;
+                    struct { const char *slot, *label; } fopts[2] = {
+                        {"violet", "Pokémon Violet"}, {"scarlet", "Pokémon Scarlet"},
+                    };
+                    panel(dl, x + 26, ly, cw - 52, sh + 6, IM_COL32(255, 255, 255, 10), IM_COL32(255, 255, 255, 34), 10);
+                    for (int gi = 0; gi < 2; gi++) {
+                        bool on = !strcmp(cur_f_slot, fopts[gi].slot);
+                        float fbx = x + 29 + gi * (sw + 2);
+                        ImGui::SetCursorScreenPos(P(fbx, ly + 3));
+                        char bid[32];
+                        snprintf(bid, sizeof bid, "##files_game_%s", fopts[gi].slot);
+                        if (ImGui::InvisibleButton(bid, ImVec2(sw * g_s, sh * g_s)) && !on) {
+                            g_files_slot = fopts[gi].slot;
+                            cur_f_slot = files_slot_name();
+                            f_dir = resolve_slot_dir(cur_f_slot);
+                            f_msg.clear();
+                        }
+                        bool hov = ImGui::IsItemHovered();
+                        ImU32 bg = on ? (gi == 0 ? IM_COL32(138, 102, 224, 235) : IM_COL32(218, 86, 72, 235))
+                                      : (hov ? IM_COL32(255, 255, 255, 24) : 0);
+                        if (bg) dl->AddRectFilled(P(fbx, ly + 3), P(fbx + sw, ly + 3 + sh), bg, 8 * g_s);
+                        ImVec2 ts = text_size(F_LABEL, 13, fopts[gi].label);
+                        text(dl, F_LABEL, 13, fbx + (sw - ts.x) / 2, ly + 3 + (sh - ts.y) / 2,
+                             on ? IM_COL32(255, 255, 255, 255) : C_SOFT, fopts[gi].label);
+                    }
+                    ly += sh + 14;
+                }
+                std::string f_status = check_game_files(f_dir);
+                const GameIdentity *fgid = game_identity_for_dir(f_dir.c_str());
+                double f_gb = is_dir(f_dir.c_str()) ? rt_game_files_size(f_dir.c_str()) / 1e9 : 0.0;
+                panel(dl, x + 26, ly, cw - 52, 118, IM_COL32(63, 208, 201, 20), IM_COL32(63, 208, 201, 75), 14);
+                text(dl, F_SMALL, 12, x + 44, ly + 12, C_TEAL, TR("GAME INSTALLATION", "INSTALAÇÃO DO JOGO"));
+                text(dl, F_H2, 19, x + 44, ly + 30, C_TEXT,
+                     fgid ? (std::string(fgid->game) + " " + fgid->version).c_str()
+                          : TR("Not set up yet", "Ainda não configurado"));
+                char fmeta[256];
+                snprintf(fmeta, sizeof fmeta, "%s · %.2f GB · %s", f_dir.c_str(), f_gb,
+                         f_status.empty() ? TR("Ready", "Pronto") : f_status.c_str());
+                text(dl, F_BODY, 13, x + 44, ly + 60, C_SOFT, fmeta);
+                int dlc_cnt = 0;
+                if (DIR *ad = opendir((f_dir + "/aoc").c_str())) {
+                    while (struct dirent *ae = readdir(ad)) {
+                        size_t al = strlen(ae->d_name);
+                        if (al > 4 && !strcmp(ae->d_name + al - 4, ".bin")) dlc_cnt++;
+                    }
+                    closedir(ad);
+                }
+                char dmeta[128];
+                snprintf(dmeta, sizeof dmeta, TR("DLC packages: %d · Shared cache: cache/objects",
+                                                 "Pacotes DLC: %d · Cache compartilhado: cache/objects"), dlc_cnt);
+                text(dl, F_BODY, 13, x + 44, ly + 84, C_MUTED, dmeta);
+                ly += 132;
+                float bx = x + 26;
+                if (button("##openfiles", TR("Open folder", "Abrir pasta"), bx, ly, 0, 44, BTN_SECONDARY,
+                           is_dir(f_dir.c_str()), IC_FOLDER))
+                    reveal_folder(f_dir);
+                bx += ImGui::GetItemRectSize().x / g_s + 10;
+                if (button("##clearcache", TR("Clear build cache", "Limpar cache"), bx, ly, 0, 44, BTN_SECONDARY,
+                           is_dir((f_dir + "/.gamebuild").c_str()) && !busy, 0)) {
+                    char cwhy[256] = "";
+                    f_msg_err = !build_cache_clear(f_dir.c_str(), cwhy, sizeof cwhy);
+                    f_msg = f_msg_err ? cwhy : TR("Build cache cleared.", "Cache de build limpo.");
+                }
+                bx += ImGui::GetItemRectSize().x / g_s + 10;
+                static bool shot_del = getenv("LARECOMP_LAUNCHER_SHOT") && strstr(getenv("LARECOMP_LAUNCHER_SHOT"), ":askdelete");
+                if (button("##delfiles", TR("Delete files", "Apagar arquivos"), bx, ly, 0, 44, BTN_SECONDARY,
+                           is_dir(f_dir.c_str()) && !busy, IC_TRASH) || shot_del) {
+                    shot_del = false;
+                    ImGui::OpenPopup("##delfiles_tab");
+                }
+                if (begin_question("##delfiles_tab", s)) {
+                    ImGui::PushTextWrapPos(0);
+                    ImGui::Text(TR("Delete %s game files (%.2f GB)?", "Apagar arquivos de %s (%.2f GB)?"),
+                                !strcmp(cur_f_slot, "scarlet") ? "Pokémon Scarlet" : "Pokémon Violet", f_gb);
+                    ImGui::TextDisabled("%s", TR("Saves, shared mods and global settings are kept.",
+                                                 "Saves, mods compartilhados e configurações globais ficam."));
+                    ImGui::PopTextWrapPos();
+                    ImGui::Dummy(ImVec2(0, 10 * s));
+                    if (ImGui::Button(TR("Delete", "Apagar"), ImVec2(220 * s, 44 * s))) {
+                        bool ok = rt_remove_game_files(f_dir.c_str());
+                        f_msg_err = !ok;
+                        f_msg = ok ? TR("Game files deleted.", "Arquivos do jogo apagados.")
+                                   : TR("Could not delete the game files.", "Não foi possível apagar os arquivos.");
+                        if (ok && f_dir == g_root) status = check_game_files(g_root), ready = status.empty();
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::SameLine();
+                    ImGui::SetItemDefaultFocus();
+                    if (ImGui::Button(TR("Cancel", "Cancelar"), ImVec2(220 * s, 44 * s)) ||
+                        ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+                        ImGui::CloseCurrentPopup();
+                    ImGui::EndPopup();
+                }
+                ly += 58;
+                if (!f_msg.empty())
+                    text(dl, F_BODY, 14, x + 26, ly, f_msg_err ? C_RED : C_GREEN, f_msg.c_str(), cw - 52);
+
+                float rx = x + cw + gap;
+                panel(dl, rx, y, cw, h);
+                float ry = y + 22;
+                ry += text(dl, F_H2, 24, rx + 26, ry, C_TEXT, TR("Shared Game Font", "Fonte do Jogo (Compartilhada)")).y + 12;
+                import_fonts();
+                bool f_std = have_font(FONT_STD, 4), f_ext = have_font(FONT_EXT, 2);
+                char ftxt[160];
+                snprintf(ftxt, sizeof ftxt, TR("Text: %s · Button icons: %s", "Texto: %s · Ícones dos botões: %s"),
+                         f_std ? TR("Nintendo font (imported)", "fonte da Nintendo (importada)") : TR("substitute", "substituta"),
+                         f_ext ? TR("imported", "importados") : TR("substitute", "substitutos"));
+                ry += text(dl, F_LABEL, 15, rx + 26, ry, C_TEXT, ftxt).y + 10;
+                const char *fdesc = TR("Fonts aren't included. Import your own copies of nintendo_udsg-r_std_003.bfttf "
+                                       "and nintendo_ext_003.bfttf (.ttf versions with the same names work too).",
+                                       "As fontes não vêm junto. Importe suas próprias cópias de nintendo_udsg-r_std_003.bfttf "
+                                       "e nintendo_ext_003.bfttf (versões .ttf com os mesmos nomes também servem).");
+                ry += text(dl, F_BODY, 14, rx + 26, ry, C_SOFT, fdesc, cw - 52).y + 18;
+                static const SDL_DialogFileFilter font_f[] = {{"Switch fonts", "bfttf;ttf"}};
+                float fbx = rx + 26;
+                if (button("##impfonts", TR("Import fonts", "Importar fontes"), fbx, ry, 0, 44, BTN_PRIMARY, true, IC_UP_ARROW,
+                           F_LABEL, 15, false))
+                    SDL_ShowOpenFileDialog(picked_fonts, NULL, win, font_f, 1, NULL, true);
+                fbx += ImGui::GetItemRectSize().x / g_s + 10;
+                if ((f_std || f_ext) && button("##rmfonts", TR("Use substitute font", "Usar fonte substituta"), fbx, ry, 0, 44,
+                                               BTN_SECONDARY))
+                    remove_fonts();
+                if (!g_font_msg.empty())
+                    text(dl, F_BODY, 14, rx + 26, ry + 58, C_SOFT, g_font_msg.c_str(), cw - 52);
+
+                bar = {C_TEAL, TR("Game files and DLC are managed independently per title",
+                                  "Arquivos do jogo e DLC são gerenciados de forma independente por título")};
+                if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
             }
 
             // ================= About

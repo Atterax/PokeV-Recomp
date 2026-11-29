@@ -273,6 +273,8 @@ void settings_load(void) {
         // (the start screen's keys: an empty value is valid - no mods off, no order)
         if (!strcmp(key, "mods_order")) { strlcpy(g_settings.mods_order, val, sizeof g_settings.mods_order); continue; }
         if (!strcmp(key, "mods_off")) { strlcpy(g_settings.mods_off, val, sizeof g_settings.mods_off); continue; }
+        if (!strcmp(key, "mods_violet_off")) { strlcpy(g_settings.mods_violet_off, val, sizeof g_settings.mods_violet_off); continue; }
+        if (!strcmp(key, "mods_scarlet_off")) { strlcpy(g_settings.mods_scarlet_off, val, sizeof g_settings.mods_scarlet_off); continue; }
         if (!strcmp(key, "launcher_language")) {
             g_settings.ui_lang = !strcmp(val, "pt") ? UI_LANG_PT : !strcmp(val, "en") ? UI_LANG_EN : UI_LANG_AUTO;
             continue;
@@ -529,7 +531,8 @@ void settings_save(void) {
     fprintf(f, "launcher_language = %s\n", ui_lang[g_settings.ui_lang <= UI_LANG_PT ? g_settings.ui_lang : 0]);
     static const char *const active_game[] = {"auto", "violet", "scarlet"};
     fprintf(f, "active_game = %s\n", active_game[g_settings.active_game <= ACTIVE_GAME_SCARLET ? g_settings.active_game : 0]);
-    fprintf(f, "mods_order = %s\nmods_off = %s\n", g_settings.mods_order, g_settings.mods_off);
+    fprintf(f, "mods_order = %s\nmods_off = %s\nmods_violet_off = %s\nmods_scarlet_off = %s\n",
+            g_settings.mods_order, g_settings.mods_off, g_settings.mods_violet_off, g_settings.mods_scarlet_off);
     fclose(f);
 }
 
