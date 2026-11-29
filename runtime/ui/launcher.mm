@@ -2097,16 +2097,28 @@ static int mods_on_count(void) {
     for (auto &m : g_mods) n += m.on;
     return n;
 }
+static int mods_on_for_active_count(void) {
+    bool scarlet = !strcmp(active_slot_name(), "scarlet");
+    int n = 0;
+    for (auto &m : g_mods) n += (m.on && (scarlet ? m.scarlet : m.violet));
+    return n;
+}
 
 // ------------------------------------------------------------------ "Your team" (the Play page, from the player's save)
 // The party read straight out of save/save_0/main (read only), re-implemented from the format as PKHeX documents it:
 // the file XORed with a 0x7F-byte pad (its last 32 bytes a SHA-256, not checked), then blocks of u32 key + type
 // (+ size) + data, each XORed by a xorshift32 stream seeded by its key. The party is block 0x3AA1A9AD: 6 slots of
-// 0x1E0, each a Gen 8 Pokémon (0x148 bytes LCG-encrypted from the encryption constant and shuffled in 4 blocks of
+// 0x158, each a Gen 9 Pokémon (0x148 bytes LCG-encrypted from the encryption constant and shuffled in 4 blocks of
 // 0x50, then the party stats, level at 0x148).
 struct PartyMon { int species, form, level; bool egg, shiny; std::string name; };
 static std::vector<PartyMon> g_party;
-static time_t g_party_time = -1;  // (the save's time it was read for: read again when saves_scan sees a new one)
+static std::string g_party_path;
+static time_t g_party_time = -1;  // (path + mtime of the active save/main it was read for)
+static void party_invalidate(void) {
+    g_party.clear();
+    g_party_path.clear();
+    g_party_time = -1;
+}
 
 struct SaveXs {  // the blocks' xorshift32 stream: bytes LSB first, the state advanced popcount(key) times first
     uint32_t s;
@@ -2185,12 +2197,16 @@ static void party_decrypt(uint8_t *d) {  // one slot's first 0x158 bytes, in pla
     for (int b = 0; b < 4; b++) memcpy(d + 8 + 0x50 * b, src + 0x50 * pos[sv * 4 + b], 0x50);
 }
 
+static time_t file_mtime(const std::string &path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 ? st.st_mtime : 0;
+}
+
 static int party_model(int species);
-static void party_load(void) {
+static void party_load(const std::string &main_path, time_t mtime) {
     g_party.clear();
-    g_party_time = g_save_time;
-    // (the save the game plays: LARECOMP_SAVE_DIR, as runtime/services/fs.c, else the active game's save_0)
-    std::string main_path = save_slot0_dir() + "/main";
+    g_party_path = main_path;
+    g_party_time = mtime;
     FILE *f = fopen(main_path.c_str(), "rb");
     if (!f) return;
     std::vector<uint8_t> p, blk;
@@ -2206,7 +2222,7 @@ static void party_load(void) {
         if (!p.empty()) fprintf(stderr, "[launcher] team: no party in %s\n", main_path.c_str());
         return;
     }
-    for (size_t i = 0; i + 0x158 <= blk.size() && i < 6 * 0x1E0; i += 0x1E0) {
+    for (size_t i = 0; i + 0x158 <= blk.size() && i < 6 * 0x158; i += 0x158) {
         uint8_t d[0x158];
         memcpy(d, &blk[i], sizeof d);
         if (!rd32(d)) continue;  // (an empty slot)
@@ -2257,22 +2273,63 @@ static int party_model(int species) {
     return -1;
 }
 
+struct PartySpeciesEntry { int species, form, model, mform; };
+static std::vector<PartySpeciesEntry> g_party_species_map;
+static bool g_party_species_map_loaded;
+static void party_species_map_load(void) {
+    if (g_party_species_map_loaded) return;
+    g_party_species_map_loaded = true;
+    g_party_species_map.clear();
+    FILE *f = fopen(PARTY_ICONS "/species_map.txt", "rb");
+    if (!f) return;
+    int sp = 0, fm = 0, mdl = 0, mfm = 0;
+    while (fscanf(f, "%d %d %d %d", &sp, &fm, &mdl, &mfm) == 4)
+        g_party_species_map.push_back({sp, fm, mdl, mfm});
+    fclose(f);
+}
+static bool party_resolve_icon_model(int species, int form, int *out_model, int *out_form) {
+    party_species_map_load();
+    for (const auto &e : g_party_species_map) {
+        if (e.species == species && e.form == form) {
+            *out_model = e.model;
+            *out_form = e.mform;
+            return true;
+        }
+    }
+    if (form != 0) {
+        for (const auto &e : g_party_species_map) {
+            if (e.species == species && e.form == 0) {
+                *out_model = e.model;
+                *out_form = form;
+                return true;
+            }
+        }
+    }
+    int m = party_model(species);
+    if (m >= 0) {
+        *out_model = m;
+        *out_form = form;
+        return true;
+    }
+    return false;
+}
+
 static PlatProc g_party_icons_proc;
-static void party_icons_kick(void) {  // made when missing (3 tries: cache/party_icons.tried)
-    static bool asked;  // (once a start)
+static void party_icons_kick(void) {  // made when missing (3 tries: cache/party_icons.v2.tried)
+    static std::string last_root;  // (once per game root)
     char tool[1100];
-    if (asked) return;
-    asked = true;
+    if (last_root == g_root) return;
+    last_root = g_root;
     // (the game's data: the RomFS image the setup makes, else a romfs/ folder extracted by the player)
     std::string romfs = file_exists(g_root + "/romfs.bin") ? g_root + "/romfs.bin" : g_root + "/romfs";
     if (file_exists(PARTY_ICONS "/.made") || !file_exists(romfs + (is_dir(romfs) ? "/arc/data.trpfs" : "")) ||
         !rt_resource("zaprompts/zaprompts" PLAT_EXE_SUFFIX, "build/helper/zaprompts/zaprompts" PLAT_EXE_SUFFIX, tool, sizeof tool))
         return;
     int tries = 0;
-    if (FILE *f = fopen(PARTY_ICONS ".tried", "rb")) tries = fscanf(f, "%d", &tries) == 1 ? tries : 0, fclose(f);
+    if (FILE *f = fopen(PARTY_ICONS ".v2.tried", "rb")) tries = fscanf(f, "%d", &tries) == 1 ? tries : 0, fclose(f);
     if (tries >= 3) return;
     mkdir("cache", 0755);
-    if (FILE *f = fopen(PARTY_ICONS ".tried", "wb")) fprintf(f, "%d", tries + 1), fclose(f);
+    if (FILE *f = fopen(PARTY_ICONS ".v2.tried", "wb")) fprintf(f, "%d", tries + 1), fclose(f);
     const char *argv[] = {tool, "--romfs", romfs.c_str(), "--party-icons", PARTY_ICONS, NULL};
     g_party_icons_proc = plat_spawn(argv, PARTY_ICONS ".log", false);
     fprintf(stderr, "[launcher] team icons: %s\n", g_party_icons_proc ? "being made (" PARTY_ICONS ".log)" : "zaprompts didn't start");
@@ -2293,19 +2350,24 @@ static uint64_t party_texture(const void *rgba, int w, int h) { return vk_imgui_
 
 static std::vector<std::pair<std::string, uint64_t>> g_party_icons;  // (mon -> texture, 0 = none: emptied when made)
 static uint64_t party_icon(const PartyMon &m) {  // 0: none (yet)
-    int model = m.egg ? 0 : party_model(m.species);
-    if (model < 0) return 0;
+    int model = 0, mform = 0;
+    if (!m.egg && !party_resolve_icon_model(m.species, m.form, &model, &mform)) return 0;
     char name[64];
-    snprintf(name, sizeof name, "%d/%d/%d", model, m.form, m.shiny);
+    snprintf(name, sizeof name, "%d/%d/%d/%d", model, mform, m.form, m.shiny);
     std::string key = name;
     for (auto &l : g_party_icons)
         if (l.first == key) return l.second;
-    // the form's own icon (a form number, or 11 + it for species whose base form is 11: Vivillon, Furfrou...), else
-    // the base form's; the shiny one, else the normal one. An all-grey icon is the game's own placeholder ball (no art
+    // the form's own icon (catalog form, raw form number, or 11 + it for species whose base form is 11: Vivillon, Furfrou...),
+    // else the base form's; the shiny one, else the normal one. An all-grey icon is the game's own placeholder ball (no art
     // for that shiny form: Zygarde's 14 / 15, a grey ball on a shiny Zygarde's card): the next one is used instead
     uint64_t tex = 0;
+    int forms[5] = {m.egg ? 0 : mform, m.egg ? 0 : m.form, m.egg ? 0 : 11 + m.form, 0, 11};
     for (int sh = m.shiny && !m.egg ? 1 : 0; sh >= 0 && !tex; sh--)
-        for (int form : {m.egg ? 0 : m.form, m.egg ? 0 : 11 + m.form, 0, 11}) {
+        for (int fi = 0; fi < 5; fi++) {
+            int form = forms[fi];
+            bool dup = false;
+            for (int pj = 0; pj < fi && !dup; pj++) dup = forms[pj] == form;
+            if (dup) continue;
             snprintf(name, sizeof name, PARTY_ICONS "/pm%04d_%02d_00_00_%d.png", model, form, sh);
             SDL_Surface *s0 = file_exists(name) ? SDL_LoadPNG(name) : NULL;
             if (!s0) continue;
@@ -2325,14 +2387,24 @@ static uint64_t party_icon(const PartyMon &m) {  // 0: none (yet)
     return tex;
 }
 
-// the panel: up to six cards (icon, name, level) - drawn only with a save that has a party
+// the panel: up to six cards (icon, name, level) - or an empty state when the active game's save has no party
 static float party_panel(ImDrawList *dl, float x, float y, float w) {
-    if (g_party_time != g_save_time) party_load();
-    if (g_party.empty()) return 0;
-    if (g_party_icons_proc && plat_proc_wait(g_party_icons_proc, false) >= 0)
-        g_party_icons_proc = 0, g_party_icons.clear();  // (made: looked for again)
+    std::string main_path = save_slot0_dir() + "/main";
+    time_t mtime = file_mtime(main_path);
+    if (g_party_path != main_path || g_party_time != mtime) party_load(main_path, mtime);
     text(dl, F_LABEL, 13, x, y, C_GOLD_HI, TR("YOUR TEAM", "SEU TIME"));
     y += 26;
+    if (g_party.empty()) {
+        float eh = 56;
+        panel(dl, x, y, w, eh, IM_COL32(8, 19, 31, 160), C_LINE, 14);
+        const char *msg = mtime ? TR("No Pokémon in your party yet.", "Nenhum Pokémon no seu time ainda.")
+                                : TR("No save file yet for this game.", "Nenhum arquivo de save para este jogo ainda.");
+        ImVec2 ts = text_size(F_BODY, 14, msg);
+        text(dl, F_BODY, 14, x + 20, y + (eh - ts.y) / 2, C_MUTED, msg);
+        return 26 + eh;
+    }
+    if (g_party_icons_proc && plat_proc_wait(g_party_icons_proc, false) >= 0)
+        g_party_icons_proc = 0, g_party_icons.clear(), g_party_species_map_loaded = false;  // (made: looked for again)
     float gap = 10, cw = (w - gap * 5) / 6, ch = cw + 44;
     for (size_t i = 0; i < g_party.size(); i++) {
         const PartyMon &m = g_party[i];
@@ -2778,6 +2850,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                             ready = status.empty();
                             g_changing_folder = false;
                             g_save_scanned = false;
+                            party_invalidate();
                             pthread_mutex_lock(&g_lock);
                             g_src.clear();
                             g_fail = 0;
@@ -2919,7 +2992,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                     float cx = x;
                     cx += chip(dl, cx, ty, IC_CHECK, std::string(TR("Version ", "Versão ")) + game_version(g_root) +
                                                       (is_dir(g_root + "/aoc") ? " + DLC" : "")) + 8;
-                    int on = mods_on_count();
+                    int on = mods_on_for_active_count();
                     char mods_t[64];
                     snprintf(mods_t, sizeof mods_t, on == 1 ? TR("1 mod on", "1 mod ativo") : TR("%d mods on", "%d mods ativos"), on);
                     cx += chip(dl, cx, ty, IC_LAYERS, mods_t) + 8;

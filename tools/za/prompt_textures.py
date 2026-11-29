@@ -260,10 +260,75 @@ def deswizzle_np(src, wb, hb, bpb, bh_log2):  # deswizzle() with numpy: the same
     return np.where(o < len(a), a[np.minimum(o, len(a) - 1)], 0).astype(np.uint8).tobytes()
 
 
+def _decode_bc2_rgba(raw, w, h):
+    wb, hb = (w + 3) // 4, (h + 3) // 4
+    blk = np.frombuffer(raw[:wb * hb * 16], dtype=np.uint8).reshape(hb, wb, 16)
+    a4 = blk[:, :, :8].reshape(hb, wb, 4, 2)
+    alpha = np.empty((hb, wb, 4, 4), dtype=np.uint8)
+    alpha[:, :, :, 0] = (a4[:, :, :, 0] & 0x0F) * 17
+    alpha[:, :, :, 1] = (a4[:, :, :, 0] >> 4) * 17
+    alpha[:, :, :, 2] = (a4[:, :, :, 1] & 0x0F) * 17
+    alpha[:, :, :, 3] = (a4[:, :, :, 1] >> 4) * 17
+    c0 = blk[:, :, 8].astype(np.uint16) | (blk[:, :, 9].astype(np.uint16) << 8)
+    c1 = blk[:, :, 10].astype(np.uint16) | (blk[:, :, 11].astype(np.uint16) << 8)
+    idx = blk[:, :, 12:16]
+    def unpack565(c):
+        r = ((c >> 11) & 0x1F) * 255 // 31
+        g = ((c >> 5) & 0x3F) * 255 // 63
+        b = (c & 0x1F) * 255 // 31
+        return np.stack([r, g, b], axis=-1).astype(np.uint16)
+    p0, p1 = unpack565(c0), unpack565(c1)
+    pal = np.empty((hb, wb, 4, 3), dtype=np.uint8)
+    pal[:, :, 0] = p0.astype(np.uint8)
+    pal[:, :, 1] = p1.astype(np.uint8)
+    pal[:, :, 2] = ((2 * p0 + p1 + 1) // 3).astype(np.uint8)
+    pal[:, :, 3] = ((p0 + 2 * p1 + 1) // 3).astype(np.uint8)
+    ci = np.empty((hb, wb, 4, 4), dtype=np.uint8)
+    for x in range(4):
+        ci[:, :, :, x] = (idx >> (2 * x)) & 3
+    rgb = np.take_along_axis(
+        pal[:, :, None, None, :, :].repeat(4, axis=2).repeat(4, axis=3),
+        ci[:, :, :, :, None, None].repeat(3, axis=5), axis=4,
+    )[:, :, :, :, 0, :]
+    rgba = np.concatenate([rgb, alpha[:, :, :, :, None]], axis=-1)
+    return rgba.transpose(0, 2, 1, 3, 4).reshape(hb * 4, wb * 4, 4)[:h, :w]
+
+def _try_parse_trpmcatalog(d):
+    if len(d) < 32 or d[:4] == b'BNTX':
+        return None
+    try:
+        cfb = FB(d)
+        rt = cfb.table(cfb.u32(0))
+        if len(rt) < 2 or not rt[1]:
+            return None
+        cnt, vp = cfb.vec(rt[1])
+        if not (400 <= cnt <= 3000):
+            return None
+        rx_mdl = re.compile(r'^pm(\d{4})/pm\d{4}_(\d{2})_(\d{2})/')
+        out = []
+        for k in range(cnt):
+            e = vp + 4 * k
+            et = cfb.table(e + cfb.u32(e))
+            if len(et) < 2 or not et[0] or not et[1]:
+                continue
+            kt = cfb.table(et[0] + cfb.u32(et[0]))
+            species = struct.unpack_from('<H', d, kt[0])[0] if len(kt) > 0 and kt[0] else 0
+            form = struct.unpack_from('<H', d, kt[1])[0] if len(kt) > 1 and kt[1] else 0
+            sp = et[1] + cfb.u32(et[1])
+            s = bytes(d[sp + 4:sp + 4 + cfb.u32(sp)]).decode('utf-8', 'ignore')
+            m_mdl = rx_mdl.match(s)
+            if species and m_mdl:
+                out.append((species, form, int(m_mdl.group(1)), int(m_mdl.group(2))))
+        return out if len(out) >= 400 else None
+    except Exception:
+        return None
+
 if args.party_icons:
     import texture2ddecoder
     os.makedirs(args.party_icons, exist_ok=True)
-    rx, made = re.compile(r'^pm\d{4}_\d\d_00_00_[01]$'), 0
+    rx_za = re.compile(r'^pm(\d{4})_(\d{2})_00_00_([01])$')
+    rx_sv = re.compile(r'^pm(\d{4})_(\d{2})_00_0([01])(_big)?$')
+    saved_prio, species_map = {}, {}
     for romfs in args.romfs:
         m = open_game(romfs)[0]
         fb = FB(m)
@@ -283,16 +348,56 @@ if args.party_icons:
                     d = unpack(comp, size, m[dp:dp + dn])
                 except ValueError:
                     continue
-                if d[:4] != b'BNTX': continue
+                if d[:4] != b'BNTX':
+                    if not species_map and 100000 <= len(d) <= 1000000:
+                        cat = _try_parse_trpmcatalog(d)
+                        if cat:
+                            for sp, fm, mdl, mfm in cat:
+                                species_map.setdefault((sp, fm), (mdl, mfm))
+                    continue
                 for name, w, h, fmt, bh, data in bntx_textures(d):
                     name = name.split('^')[0]
-                    if not rx.match(name) or (fmt >> 8) != 0x20: continue  # (BC7)
+                    mz = rx_za.match(name)
+                    if mz:
+                        out_name = name
+                        prio = 2
+                    else:
+                        ms = rx_sv.match(name)
+                        if not ms:
+                            continue
+                        out_name = f'pm{ms.group(1)}_{ms.group(2)}_00_00_{ms.group(3)}'
+                        prio = 0 if ms.group(4) else 1
+                    if prio <= saved_prio.get(out_name, -1):
+                        continue
+                    fmt_hi = fmt >> 8
+                    if fmt_hi not in (0x1b, 0x1c, 0x20):
+                        continue
+                    if w <= 0 or h <= 0:
+                        continue
                     wb, hb = (w + 3) // 4, (h + 3) // 4
-                    raw = texture2ddecoder.decode_bc7(deswizzle_np(data, wb, hb, 16, bh), wb * 4, hb * 4)
-                    im = Image.frombytes('RGBA', (wb * 4, hb * 4), raw, 'raw', 'BGRA').crop((0, 0, w, h))
-                    im.resize((96, 96), Image.LANCZOS).save(os.path.join(args.party_icons, name + '.png'))
-                    made += 1
-    print('party icons:', made, flush=True)
+                    try:
+                        desw = deswizzle_np(data, wb, hb, 16, bh)
+                        if len(desw) < wb * hb * 16:
+                            continue
+                        if fmt_hi == 0x1b:
+                            rgba = _decode_bc2_rgba(desw, w, h)
+                            im = Image.fromarray(rgba, 'RGBA')
+                        elif fmt_hi == 0x1c:
+                            raw = texture2ddecoder.decode_bc3(desw, wb * 4, hb * 4)
+                            im = Image.frombytes('RGBA', (wb * 4, hb * 4), raw, 'raw', 'BGRA').crop((0, 0, w, h))
+                        else:
+                            raw = texture2ddecoder.decode_bc7(desw, wb * 4, hb * 4)
+                            im = Image.frombytes('RGBA', (wb * 4, hb * 4), raw, 'raw', 'BGRA').crop((0, 0, w, h))
+                        im.resize((96, 96), Image.LANCZOS).save(os.path.join(args.party_icons, out_name + '.png'))
+                        saved_prio[out_name] = prio
+                    except Exception:
+                        continue
+    made = len(saved_prio)
+    if species_map:
+        with open(os.path.join(args.party_icons, 'species_map.txt'), 'w') as f:
+            for (sp, fm), (mdl, mfm) in sorted(species_map.items()):
+                f.write('%d %d %d %d\n' % (sp, fm, mdl, mfm))
+    print('party icons:', made, 'species_map:', len(species_map), flush=True)
     if made:
         with open(os.path.join(args.party_icons, '.made'), 'w') as f: f.write('%d\n' % made)
     sys.exit(0 if made else 1)
