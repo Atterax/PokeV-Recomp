@@ -28,7 +28,13 @@
 > [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp).
 
 > [!NOTE]
-> **Últimas atualizações (v0.0.23 a v0.5.0): arquitetura multi-jogo no launcher, configurações globais, mods compartilhados com preferências por jogo e abas independentes Saves e Files.**
+> **Últimas atualizações (v0.0.23 a v0.6.0): seção Cheats no launcher, arquitetura multi-jogo, configurações globais, mods compartilhados e abas independentes Saves e Files.**
+> - **[v0.6.0](../../releases/tag/v0.6.0):**
+>   - **Seção Cheats (`PKHeX.Core`, [#76](../../pull/76)):** Nova aba **Cheats** no launcher com seletor independente
+>     **Pokémon Violet** / **Pokémon Scarlet**, categorias, busca, edição manual clicável de quantidade (`1–999`, além
+>     dos botões `±10`), **Aplicar** / **Aplicar tudo na categoria**, backup automático datado
+>     (`backup-YYYYMMDD-HHMMSS`) e validação `SwishCrypto` para **Master Balls**, **Golden Bottle Caps**,
+>     **Rare Candies**, **Ability Capsules**, **Ability Patches** e **Todas as TMs**.
 > - **[v0.5.0](../../releases/tag/v0.5.0):**
 >   - **Abas Independentes Saves e Files ([#75](../../pull/75)):** `Saves` e `Files` têm seus próprios seletores
 >     **Pokémon Violet** / **Pokémon Scarlet**, independentes da aba `Play` (gerenciando `save/` vs `save/scarlet/`,

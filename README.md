@@ -27,7 +27,13 @@
 > I inhered this project from > [fabioschmidt01](https://github.com/fabioschmidt01), since he was going to focus on Legends Arceus. Big thanks @fabioschmidt01, has been a nice project.
 
 > [!NOTE]
-> **Latest updates (v0.0.23 to v0.5.0): multi-game launcher architecture, global settings, shared mods with per-game preferences, and independent Saves & Files tabs.**
+> **Latest updates (v0.0.23 to v0.6.0): launcher Cheats section, multi-game architecture, global settings, shared mods, and independent Saves & Files tabs.**
+> - **[v0.6.0](../../releases/tag/v0.6.0):**
+>   - **Cheats Section (`PKHeX.Core`, [#76](../../pull/76)):** Dedicated **Cheats** tab in the launcher with
+>     independent **Pokémon Violet** / **Pokémon Scarlet** selection, categories, search filter, clickable inline
+>     manual quantity editing (`1–999`, plus `±10` buttons), **Apply** / **Apply all in category**, automatic
+>     dated backups (`backup-YYYYMMDD-HHMMSS`), and `SwishCrypto` checksum validation for **Master Balls**,
+>     **Golden Bottle Caps**, **Rare Candies**, **Ability Capsules**, **Ability Patches**, and **All TMs**.
 > - **[v0.5.0](../../releases/tag/v0.5.0):**
 >   - **Independent Saves & Files Tabs ([#75](../../pull/75)):** `Saves` and `Files` each have their own
 >     **Pokémon Violet** / **Pokémon Scarlet** selector independent of `Play` (managing `save/` vs `save/scarlet/`,
