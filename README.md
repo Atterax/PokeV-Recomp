@@ -6,10 +6,18 @@
 
 # PokeV-Recomp (SV Recomp)
 
-**A native PC port of *Pokémon Violet* and *Pokémon Scarlet*, built by static recompilation. Work in progress.**
+**A native PC port and static recompiler for *Pokémon Violet* and *Pokémon Scarlet* (v4.0.0), running directly on Vulkan.**
+
+[![Release v0.6.1](https://img.shields.io/badge/release-v0.6.1-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.6.1)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20x64%20%7C%20Linux%20x86__64-2563eb?style=flat-square)](#downloads)
+[![License: MIT](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
 
 **English** · [Português (Brasil)](README.pt-BR.md)
 
+[Downloads](#downloads) ·
+[What's New](#whats-new--v061) ·
+[Features](#features) ·
+[Getting Started](#quick-start) ·
 [Report an issue](../../issues) ·
 [Releases](../../releases)
 
@@ -24,10 +32,38 @@
 > [reporting bugs and crashes](../../issues) (with your `logs/play.log` file when you can): every report helps
 > improve the project.
 >
-> I inhered this project from > [fabioschmidt01](https://github.com/fabioschmidt01), since he was going to focus on Legends Arceus. Big thanks @fabioschmidt01, has been a nice project.
+> I inherited this project from [fabioschmidt01](https://github.com/fabioschmidt01), since he was going to focus on Legends Arceus. Big thanks @fabioschmidt01, it has been a great project.
+
+## What's New — v0.6.1
+
+**[PokeV-Recomp v0.6.1](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.6.1)** ([full release notes](docs/releases/v0.6.1.md)) focuses on Pokémon party display reliability and runtime sprite rendering in RecompLauncher:
+
+- **Scarlet / Violet Party Isolation ([#77](../../pull/77)):** Party caching now keys on the active save path and `mtime`, invalidates on game switch, counts active mods per game, and displays clean empty-party / missing-save states without leaking the other game's team.
+- **Full 6-Slot `PK9` Party Support:** Fixed the Gen 9 `PK9` party slot stride from `0x1E0` to `0x158` in `party_load()` so all six party members load in order with accurate names and levels.
+- **Runtime Pokémon Sprite Extraction & Rendering:** Parses `poke_resource_table.trpmcatalog` from your own RomFS into `species_map.txt` and adds **BC2 (`0x1b`)**, **BC3 (`0x1c`)**, and **BC7 (`0x20`)** texture decoding with malformed-texture guards in `zaprompts --party-icons`.
+- **Smart Cache & Fallbacks:** Supports form lookup, shiny-to-normal and base-form fallbacks, grey-placeholder filtering, Poké Ball placeholder fallback, and `cache/party_icons.v2.tried` so existing installations automatically extract SV icons.
+
+*(Features such as the `PKHeX.Core` **Cheats** tab, independent **Saves** / **Files** tabs, shared **Mods**, and dual **Violet / Scarlet** support were introduced in `v0.3.0`–`v0.6.0` and are included in `v0.6.1`.)*
+
+## Downloads
+
+| Platform | Package | Notes |
+|---|---|---|
+| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.6.1/PokeV-Recomp-linux-x86_64.AppImage) | Portable AppImage (`GLIBC_2.35` baseline), includes `zaimport` & `zaprompts` |
+| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.6.1/PokeV-Recomp-windows-x64.zip) | Portable ZIP built with MSYS2 UCRT64 & .NET 8 |
+| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.6.1/SHA256SUMS) | Verify download integrity |
+| **Release Notes** | [v0.6.1 on GitHub](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.6.1) · [`docs/releases/v0.6.1.md`](docs/releases/v0.6.1.md) | Complete changelog & artifact list |
 
 > [!NOTE]
-> **Latest updates (v0.0.23 to v0.6.0): launcher Cheats section, multi-game architecture, global settings, shared mods, and independent Saves & Files tabs.**
+> Release downloads are published for **Linux x86_64** and **Windows x64**. macOS (Apple Silicon) builds are validated in CI, but no downloadable macOS release package is published yet.
+
+<p align="center">
+  <img src="docs/start_screen.jpg" alt="PokeV-Recomp launcher and start screen" width="820">
+</p>
+
+<details>
+<summary><strong>Previous release history (v0.0.23 – v0.6.0)</strong></summary>
+
 > - **[v0.6.0](../../releases/tag/v0.6.0):**
 >   - **Cheats Section (`PKHeX.Core`, [#76](../../pull/76)):** Dedicated **Cheats** tab in the launcher with
 >     independent **Pokémon Violet** / **Pokémon Scarlet** selection, categories, search filter, clickable inline
@@ -103,6 +139,8 @@
 >   (by [didslima](https://github.com/didslima), [#2](../../pull/2)).
 > - The supported game version is shown correctly as **4.0.0** (reported by Atterax, [#3](../../issues/3)).
 
+</details>
+
 **PokeV-Recomp** (SV Recomp) turns the Nintendo Switch code of *Pokémon Violet* and *Pokémon Scarlet* into a native 64-bit program for Windows and Linux.
 The game's ARM64 machine code is translated ahead of time into C and compiled for x86-64 on your own PC. The Switch's
 operating system services, file system, audio and NVN graphics are re-implemented on top of Vulkan.
@@ -149,34 +187,18 @@ Every fix and its validation state is logged in
 
 ## Features
 
-Most of these come from the runtime this project is built on (see [Credits](#credits--acknowledgements)). They are
-available in the F1 menu; not all of them have been validated with *Pokémon Violet* yet.
+### Launcher & Game Management
+- **Pokémon Scarlet & Violet Support (`v0.3.0`–`v0.4.0`)**: Native **Pokémon Violet | Pokémon Scarlet** selector in RecompLauncher (`4.0.0` + DLC) within one data root, sharing ~99.9% of compiled C object chunks (`cache/objects/`).
+- **Pokémon Party Display (Improved in `v0.6.1`)**: Displays all 6 party slots (`PK9` `0x158` stride) with per-game save isolation, runtime-extracted RomFS sprites (`trpmcatalog` + BC2/BC3/BC7 decoding), form mapping, and Poké Ball fallback.
+- **Cheat Management (Introduced in `v0.6.0`)**: Dedicated **Cheats** tab powered by `PKHeX.Core` with independent Violet/Scarlet selection, categories, search, inline quantity editing (`1–999` + `±10`), batch apply, automatic dated backups, and `SwishCrypto` checksum validation for Master Balls, Rare Candies, Golden Bottle Caps, Ability Capsules/Patches, and legal TMs.
+- **Save Management (`v0.5.0`)**: Independent **Saves** and **Files** tabs managing `save/` (Violet) and `save/scarlet/` (Scarlet), dated backups, import/export, and per-game directories.
+- **Mod Management (`v0.5.0`)**: Shared `mods/<name>/romfs` library layered over game files with deterministic load order (`mods_order`), a global toggle (`mods_off`), and independent per-game toggles (`mods_violet_off`, `mods_scarlet_off`). A Brazilian Portuguese translation by [PKG Traduções](https://pkgtraducoes.com.br/) installs this way (not included: get it from them).
+- **Global Settings & Automatic Updates**: Graphics, audio, controls, performance, and interface settings apply globally; async update checker supports SHA-256 verified updates on Linux AppImage and Windows ZIP.
 
-### Performance
-- **30 or 60 fps target** (option). See the known issues above for where it stands today.
-- **Internal resolution scale**, with optional dynamic resolution.
-- **Multi-threaded texture unpacking**, scaled to the number of CPU threads.
-
-### Graphics
-- **Upscalers**: bilinear, AMD FSR 1, Intel XeSS; AMD FSR 2 (temporal) and SMAA anti-aliasing.
-- **Lighting options**: ambient occlusion (XeGTAO), indirect light, water reflections, shadow resolution and sharpness.
-- **HDR output** (option).
-- **HD texture packs**: an *Original / HD* switch in the menu loads replacement textures from `textures/hd/`.
-- **Mods**: `mods/<name>/romfs` provides a shared mod library layered over game files, with deterministic load
-  order (`mods_order`), a global on/off toggle (`mods_off`), and independent per-game toggles (`mods_violet_off`,
-  `mods_scarlet_off` in `larecomp.ini`) in the start screen's Mods tab. A Brazilian Portuguese translation by
-  [PKG Traduções](https://pkgtraducoes.com.br/) installs this way (not included: get it from them). The Mods tab
-  links their download and credits them.
-- **Independent Saves**: the Saves tab has its own **Pokémon Violet** / **Pokémon Scarlet** selector independent
-  of the active Play selection. Violet saves live in `save/save_0` and Scarlet saves in `save/scarlet/save_0`, each
-  with its own backups (`save/backups/` or `save/scarlet/backups/`), import, export, and folder access.
-- **Global Settings & Independent Files**: graphics, audio, controls, performance, and interface settings in the
-  Settings tab apply globally to both games, while the **Files** tab manages per-game extraction directories, build
-  caches, DLC status, and the shared game font independently.
-
-### Controls
-- Gamepads through SDL3 (Xbox, DualShock 4, DualSense, Switch Pro Controller, Steam Deck).
-- Keyboard and mouse, with a mouse-driven camera and rebindable keys.
+### Performance & Graphics (F1 Menu)
+- **Performance**: 30 or 60 fps target, internal resolution scale with optional dynamic resolution, and multi-threaded texture unpacking scaled to CPU thread count.
+- **Graphics**: Bilinear, AMD FSR 1, Intel XeSS, AMD FSR 2 (temporal), SMAA, ambient occlusion (XeGTAO), indirect light, water reflections (SSPR & planar), shadow controls, HDR output, and HD texture pack (`textures/hd/`) toggle.
+- **Controls**: Gamepads via SDL3 (Xbox, DualShock 4, DualSense, Switch Pro Controller, Steam Deck) plus keyboard and mouse with rebindable keys.
 
 ---
 
