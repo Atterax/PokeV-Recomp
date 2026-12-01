@@ -834,12 +834,17 @@ void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t re
         for (int i = 0; i < ntop && ng < 4; i++)
             if (kernel_thread_label(top[i].tid, lab_store[ng], sizeof lab_store[ng])) tids[ng] = top[i].tid, labs[ng] = lab_store[ng], ng++;
         bool want = on && t >= 40 && ng && ((!ref_taken && at_target) || (slow && slow_taken < 3 && t - last >= 60));
+        static int at = -2;  // (LARECOMP_PC_PROFILE_AT=<s>: one more at that second, whatever the fps - a scripted run's
+        static bool at_taken;  //  steady state, past the automatic ones)
+        if (at == -2) at = getenv("LARECOMP_PC_PROFILE_AT") ? atoi(getenv("LARECOMP_PC_PROFILE_AT")) : -1;
+        bool forced = at >= 0 && !at_taken && t >= at && ng;
+        if (forced) want = true, at_taken = true;
         if (want) {
             char path[160];
             SDL_CreateDirectory("logs/perfiles");
             snprintf(path, sizeof path, "logs/perfiles/juego-%s-t%04.0f%s.txt", stamp, t, slow ? "" : "-ref");
             if (plat_profile_threads(8.0, tids, labs, ng, path)) {
-                if (slow) slow_taken++, last = t; else ref_taken = true;
+                if (forced) {} else if (slow) slow_taken++, last = t; else ref_taken = true;
                 LOG("[pc] game profile for 8 s from t=%.0f (%.1f fps, median %.1f ms, %d threads: %s%s%s%s%s%s%s, camera %s) -> %s\n", t, fps,
                     median, ng, labs[0], ng > 1 ? ", " : "", ng > 1 ? labs[1] : "", ng > 2 ? ", " : "", ng > 2 ? labs[2] : "",
                     ng > 3 ? ", " : "", ng > 3 ? labs[3] : "", cam + 7, path);
