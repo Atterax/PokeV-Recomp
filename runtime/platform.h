@@ -36,6 +36,9 @@ void plat_sample_focus(void);
 // (the "[pc]" log line) the focus thread's call stacks for dur seconds into path (stacks.txt's format), on a thread
 // of its own. false: none (another still running, no focus thread yet, or not Windows)
 bool plat_profile_focus(double dur, const char *path);
+// (the "[pc]" log line) the call stacks of these threads (up to 8) for dur seconds into path, with the game code's
+// function names; on a thread of its own. false: none (another still running, or not Windows)
+bool plat_profile_threads(double dur, const uint32_t *tids, const char *const *labels, int n, const char *path);
 #ifdef __linux__
 void plat_write_tracking_off(const char *why);  // tracking off from now on (unless LARECOMP_WRITE_TRACKING=1)
 #endif

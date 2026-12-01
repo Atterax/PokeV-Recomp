@@ -683,6 +683,113 @@ bool plat_profile_focus(double dur, const char *path) {
     CloseHandle(t);
     return true;
 }
+// (platform.h plat_profile_threads) the "[pc]" line's game profile: the call stacks of a few of the game's threads
+// (MainThread, its job threads...) for dur s into path, ~1 kHz each, on a thread of its own. Lines: "M <base> <size>
+// <module>", "T <tid> <label>", "S <tid> <rip> <caller> ..." (innermost first; a thread waiting in the system has its
+// system frames first), and "F <address> <game function>+<offset>" for each address in the game code (rt_host_fn_name:
+// the guest function, f_<its address>) - read by pokev-trabajo/juego/perfil.py. false while one runs.
+static volatile LONG g_gprof_busy;
+typedef struct { double dur; int n; DWORD tid[8]; char label[8][48]; char path[260]; } GProfJob;
+static DWORD WINAPI gprof_main(void *arg) {
+    GProfJob *j = arg;
+    HANDLE hs[8];
+    DWORD ids[8];
+    char labels[8][48];
+    int nh = 0;
+    for (int i = 0; i < j->n && nh < 8; i++)
+        if ((hs[nh] = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, j->tid[i]))) {
+            ids[nh] = j->tid[i];
+            memcpy(labels[nh], j->label[i], sizeof labels[nh]);
+            nh++;
+        }
+    size_t cap = (size_t)(j->dur * 1100) * (size_t)(nh ? nh : 1) + 64, n = 0;
+    uint64_t (*stk)[STK_DEPTH] = calloc(cap, sizeof *stk);
+    uint32_t *who = calloc(cap, sizeof *who);
+    ULONGLONG end = GetTickCount64() + (ULONGLONG)(j->dur * 1000);
+    while (stk && who && nh && GetTickCount64() < end && n < cap) {
+        for (int t = 0; t < nh && n < cap; t++) {
+            CONTEXT c = {.ContextFlags = CONTEXT_FULL};
+            if (SuspendThread(hs[t]) == (DWORD)-1) continue;
+            if (GetThreadContext(hs[t], &c)) {  // (unwound while it is suspended: its stack can't change)
+                for (int d = 0; d < STK_DEPTH && c.Rip; d++) {
+                    stk[n][d] = c.Rip;
+                    DWORD64 base;
+                    PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(c.Rip, &base, NULL);
+                    if (!fe) {  // (a leaf has no frame: its return address is on top; deeper, no unwind data - stop)
+                        if (d) break;
+                        c.Rip = *(const DWORD64 *)(uintptr_t)c.Rsp; c.Rsp += 8;
+                        continue;
+                    }
+                    void *hd;
+                    DWORD64 ef;
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, fe, &c, &hd, &ef, NULL);
+                }
+                who[n++] = ids[t];
+            }
+            ResumeThread(hs[t]);
+        }
+        Sleep(1);
+    }
+    for (int t = 0; t < nh; t++) CloseHandle(hs[t]);
+    FILE *f = stk && who ? fopen(j->path, "w") : NULL;
+    if (f) {
+        HMODULE mods[512];
+        DWORD need = 0;
+        uint64_t glo = 0, ghi = 0;
+        if (K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &need))
+            for (DWORD i = 0; i < need / sizeof *mods && i < 512; i++) {
+                MODULEINFO mi;
+                char path[MAX_PATH];
+                if (K32GetModuleInformation(GetCurrentProcess(), mods[i], &mi, sizeof mi) && GetModuleFileNameA(mods[i], path, sizeof path)) {
+                    fprintf(f, "M %llx %lx %s\n", (unsigned long long)(uintptr_t)mi.lpBaseOfDll, mi.SizeOfImage, path);
+                    const char *b = strrchr(path, 0x5C);  // (the file name after the last backslash)
+                    if (b && !_stricmp(b + 1, "lasgame.dll")) glo = (uint64_t)(uintptr_t)mi.lpBaseOfDll, ghi = glo + mi.SizeOfImage;
+                }
+            }
+        for (int t = 0; t < nh; t++) fprintf(f, "T %lu %s\n", ids[t], labels[t]);
+        for (size_t i = 0; i < n; i++) {
+            fprintf(f, "S %u", who[i]);
+            for (int d = 0; d < STK_DEPTH && stk[i][d]; d++) fprintf(f, " %llx", (unsigned long long)stk[i][d]);
+            fputc('\n', f);
+        }
+        // the game code's addresses by name (sorted and deduplicated through a small open table)
+        size_t tcap = 1 << 16;
+        uint64_t *seen = calloc(tcap, sizeof *seen);
+        extern const char *rt_host_fn_name(uint64_t pc, uint64_t *offset);
+        for (size_t i = 0; seen && i < n; i++)
+            for (int d = 0; d < STK_DEPTH && stk[i][d]; d++) {
+                uint64_t a = stk[i][d];
+                if (a < glo || a >= ghi) continue;
+                size_t h = (size_t)((a * 0x9E3779B97F4A7C15ull) >> 48) & (tcap - 1);
+                while (seen[h] && seen[h] != a) h = (h + 1) & (tcap - 1);
+                if (seen[h]) continue;
+                seen[h] = a;
+                uint64_t off = 0;
+                const char *g = rt_host_fn_name(a, &off);
+                if (g) fprintf(f, "F %llx %s+%llx\n", (unsigned long long)a, g, (unsigned long long)off);
+            }
+        free(seen);
+        fclose(f);
+    }
+    fprintf(stderr, "[pc] game profile: %llu stacks of %d game threads -> %s\n", (unsigned long long)n, nh, j->path);
+    free(stk);
+    free(who);
+    free(j);
+    InterlockedExchange(&g_gprof_busy, 0);
+    return 0;
+}
+bool plat_profile_threads(double dur, const uint32_t *tids, const char *const *labels, int n, const char *path) {
+    if (n <= 0 || InterlockedCompareExchange(&g_gprof_busy, 1, 0)) return false;
+    GProfJob *j = calloc(1, sizeof *j);
+    if (!j) { InterlockedExchange(&g_gprof_busy, 0); return false; }
+    j->dur = dur;
+    for (int i = 0; i < n && i < 8; i++) j->tid[j->n] = tids[i], snprintf(j->label[j->n], sizeof j->label[0], "%s", labels[i]), j->n++;
+    snprintf(j->path, sizeof j->path, "%s", path);
+    HANDLE t = CreateThread(NULL, 0, gprof_main, j, 0, NULL);
+    if (!t) { free(j); InterlockedExchange(&g_gprof_busy, 0); return false; }
+    CloseHandle(t);
+    return true;
+}
 static size_t stack_sampler_to(double dur, bool all, const char *path) {
     HANDLE hs[256];
     int nh = 0;
