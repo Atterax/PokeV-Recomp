@@ -73,8 +73,9 @@ typedef struct {
     int ssgi_strength;   // its strength, percent (50-300; 100 one physical bounce)
     bool water_ssr;      // water reflections (vulkan/exec.c water_apply)
     int npc_shown;       // Scarlet / Violet: town people shown at once; 0 the game's (12) (hle/npc_shown.c)
-    int world_detail;    // Scarlet / Violet: every model's LOD distances times this; 0/1 the game's (hle/npc_detail.c)
-    int world_parts[4];  // its parts, each its own level (0: World detail's): far objects, land, models, trees (hle/npc_detail.c)
+    int world_parts[4];  // Scarlet / Violet's World detail, its four parts' levels (1: the game's): far objects, land,
+                         // models, trees (hle/npc_detail.c rt_sv_world_part)
+    int world_detail;    // (not a setting of its own) the highest part's level: the game's memory is sized for it at start
     int npc_detail;      // Scarlet / Violet: town people's model detail distances times this; 0/1 the game's (hle/npc_detail.c)
     int pokemon_detail;  // Scarlet / Violet: Pokémon's model detail distances times this; 0/1 the game's (hle/npc_detail.c)
     int water_mode;      // how they are found: 0 screen search, 1 mirrored picture (SSPR), 2 mirrored scene (planar)
@@ -174,6 +175,7 @@ static inline bool settings_mod_enabled_for(const Settings *s, const char *name,
 extern Settings g_settings;
 
 void settings_load(void);
+void settings_world_sync(void);  // (World detail's parts changed: world_detail, their highest, follows)
 void settings_save(void);
 // At device init: the defaults that depend on the GPU. integrated (Vulkan: an integrated GPU; never on macOS): plain
 // bilinear upscaling instead of the sharp upscaler, whose pass at the window's size costs as much as the game's frame

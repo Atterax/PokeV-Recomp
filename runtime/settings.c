@@ -252,12 +252,25 @@ bool settings_video_matches_recommended(void) {
            g_settings.fps60_lock == r->fps60 && g_settings.aniso16 == r->aniso16;
 }
 
+// World detail is four settings, its parts (world_detail_far_objects / _land / _models / _trees; 2026-12-01 - they cost
+// very differently, and one level for all of them was all or nothing). A part not set (0: a file from before them, or
+// from 6c9199a's "As World detail") takes world_detail's level; world_detail then follows the highest part: the level
+// the game's memory is sized for at start (hle/npc_detail.c rt_sv_world_detail_boot, hle/heaps.c, kernel.c).
+void settings_world_sync(void) {
+    int legacy = g_settings.world_detail < 1 ? 1 : g_settings.world_detail, top = 1;
+    for (int i = 0; i < 4; i++) {
+        if (g_settings.world_parts[i] < 1) g_settings.world_parts[i] = legacy;
+        if (g_settings.world_parts[i] > top) top = g_settings.world_parts[i];
+    }
+    g_settings.world_detail = top;
+}
+
 void settings_load(void) {
     static bool loaded;
     if (loaded) return;
     loaded = true;
     FILE *f = fopen(SETTINGS_FILE, "r");
-    if (!f) return;
+    if (!f) { settings_world_sync(); return; }
     char line[1200];
     bool tip_key = false, aspect_key = false, video_key = false;
     while (fgets(line, sizeof line, f)) {
@@ -316,7 +329,7 @@ void settings_load(void) {
         else if (!strcmp(key, "water_reflections")) g_settings.water_ssr = atoi(val) != 0;
         else if (!strcmp(key, "npc_shown")) { int v = atoi(val); g_settings.npc_shown = v < 0 ? 0 : v > 128 ? 128 : v; }
         else if (!strcmp(key, "world_detail")) { int v = atoi(val); g_settings.world_detail = v < 1 ? 1 : v > 16 ? 16 : v; }
-        else if (!strncmp(key, "world_detail_", 13)) {  // (its parts: 0 = World detail's level)
+        else if (!strncmp(key, "world_detail_", 13)) {  // (its parts; 0, as a file from 6c9199a may hold: world_detail's)
             static const char *const parts[4] = {"far_objects", "land", "models", "trees"};
             for (int i = 0; i < 4; i++)
                 if (!strcmp(key + 13, parts[i])) { int v = atoi(val); g_settings.world_parts[i] = v < 0 ? 0 : v > 16 ? 16 : v; }
@@ -417,6 +430,7 @@ void settings_load(void) {
         else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
     }
     fclose(f);
+    settings_world_sync();  // (a file from before the parts: world_detail is every part's level)
     if (!tip_key) g_settings.menu_tip_seen = true;  // (a settings file from before the note: not a first launch)
     if (!aspect_key) g_settings.aspect_asked = true;  // (likewise: the aspect ratio was chosen already)
     if (!video_key) g_settings.video_rec = VREC_ASK;  // (a file from before the recommendation: offered once, not imposed)
@@ -462,7 +476,8 @@ void settings_save(void) {
     fprintf(f, "indirect_light_strength = %d\n", g_settings.ssgi_strength);
     fprintf(f, "water_reflections = %d\n", g_settings.water_ssr);
     fprintf(f, "npc_shown = %d\n", g_settings.npc_shown);
-    fprintf(f, "world_detail = %d\n", g_settings.world_detail < 1 ? 1 : g_settings.world_detail);
+    settings_world_sync();
+    fprintf(f, "world_detail = %d\n", g_settings.world_detail);  // (the highest part: what an older version reads)
     fprintf(f, "world_detail_far_objects = %d\n", g_settings.world_parts[0]);
     fprintf(f, "world_detail_land = %d\n", g_settings.world_parts[1]);
     fprintf(f, "world_detail_models = %d\n", g_settings.world_parts[2]);
