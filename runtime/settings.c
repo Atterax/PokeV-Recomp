@@ -316,6 +316,11 @@ void settings_load(void) {
         else if (!strcmp(key, "water_reflections")) g_settings.water_ssr = atoi(val) != 0;
         else if (!strcmp(key, "npc_shown")) { int v = atoi(val); g_settings.npc_shown = v < 0 ? 0 : v > 128 ? 128 : v; }
         else if (!strcmp(key, "world_detail")) { int v = atoi(val); g_settings.world_detail = v < 1 ? 1 : v > 16 ? 16 : v; }
+        else if (!strncmp(key, "world_detail_", 13)) {  // (its parts: 0 = World detail's level)
+            static const char *const parts[4] = {"far_objects", "land", "models", "trees"};
+            for (int i = 0; i < 4; i++)
+                if (!strcmp(key + 13, parts[i])) { int v = atoi(val); g_settings.world_parts[i] = v < 0 ? 0 : v > 16 ? 16 : v; }
+        }
         else if (!strcmp(key, "npc_detail")) { int v = atoi(val); g_settings.npc_detail = v < 1 ? 1 : v > 16 ? 16 : v; }
         else if (!strcmp(key, "pokemon_detail")) { int v = atoi(val); g_settings.pokemon_detail = v < 1 ? 1 : v > 16 ? 16 : v; }
         else if (!strcmp(key, "water_reflection_method")) { int v = atoi(val); g_settings.water_mode = v < 0 ? 0 : v > 2 ? 2 : v; }
@@ -458,6 +463,10 @@ void settings_save(void) {
     fprintf(f, "water_reflections = %d\n", g_settings.water_ssr);
     fprintf(f, "npc_shown = %d\n", g_settings.npc_shown);
     fprintf(f, "world_detail = %d\n", g_settings.world_detail < 1 ? 1 : g_settings.world_detail);
+    fprintf(f, "world_detail_far_objects = %d\n", g_settings.world_parts[0]);
+    fprintf(f, "world_detail_land = %d\n", g_settings.world_parts[1]);
+    fprintf(f, "world_detail_models = %d\n", g_settings.world_parts[2]);
+    fprintf(f, "world_detail_trees = %d\n", g_settings.world_parts[3]);
     fprintf(f, "npc_detail = %d\n", g_settings.npc_detail < 1 ? 1 : g_settings.npc_detail);
     fprintf(f, "pokemon_detail = %d\n", g_settings.pokemon_detail < 1 ? 1 : g_settings.pokemon_detail);
     fprintf(f, "water_reflection_method = %d\n", g_settings.water_mode);

@@ -74,6 +74,7 @@ typedef struct {
     bool water_ssr;      // water reflections (vulkan/exec.c water_apply)
     int npc_shown;       // Scarlet / Violet: town people shown at once; 0 the game's (12) (hle/npc_shown.c)
     int world_detail;    // Scarlet / Violet: every model's LOD distances times this; 0/1 the game's (hle/npc_detail.c)
+    int world_parts[4];  // its parts, each its own level (0: World detail's): far objects, land, models, trees (hle/npc_detail.c)
     int npc_detail;      // Scarlet / Violet: town people's model detail distances times this; 0/1 the game's (hle/npc_detail.c)
     int pokemon_detail;  // Scarlet / Violet: Pokémon's model detail distances times this; 0/1 the game's (hle/npc_detail.c)
     int water_mode;      // how they are found: 0 screen search, 1 mirrored picture (SSPR), 2 mirrored scene (planar)

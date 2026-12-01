@@ -90,15 +90,21 @@ int rt_sv_world_detail_boot(void) {
     if (!boot) boot = rt_sv_world_detail();
     return boot;
 }
-// World detail's factor for one of its parts, at most the boot level - LARECOMP_WORLD_<part>=0 leaves that one at the
-// game's (to bisect a visual problem): LOD (models' LOD distances), INSTANCED (trees, bushes, rocks: exec.c), TERRAIN
-// (the detailed land's streaming distance), STANDINS (the far land stand-ins and the groups streaming their pieces in:
-// clod_thread).
+// World detail's factor for one of its parts, at most the boot level: LOD (models' LOD distances), INSTANCED (trees,
+// bushes, rocks: exec.c), TERRAIN (the detailed land's streaming distance), STANDINS (the far land stand-ins and the
+// objects and groups streaming their pieces in: clod_thread). Each part has a level of its own in F1 (settings
+// world_detail_far_objects / _land / _models / _trees; 0: World detail's): they cost very differently - on the game's
+// threads at 3x in a town, the far objects ~4 ms a frame of their CPU, the land ~2.5, the models ~0.9, the trees next
+// to nothing (2026-12-01) - and World detail at 3x was what kept a player's tour under 60 fps. LARECOMP_WORLD_<part>=0
+// leaves that one at the game's (to bisect a visual problem).
 int rt_sv_world_part(const char *part) {
     char name[48];
     snprintf(name, sizeof name, "LARECOMP_WORLD_%s", part);
     const char *e = getenv(name);
-    int n = rt_sv_world_detail(), boot = rt_sv_world_detail_boot();
+    static const char *const parts[4] = {"STANDINS", "TERRAIN", "LOD", "INSTANCED"};
+    int own = 0;
+    for (int i = 0; i < 4; i++) if (!strcmp(part, parts[i])) own = g_settings.world_parts[i];
+    int n = own > 0 ? (own > 16 ? 16 : own) : rt_sv_world_detail(), boot = rt_sv_world_detail_boot();
     return e && atoi(e) == 0 ? 1 : n < boot ? n : boot;
 }
 

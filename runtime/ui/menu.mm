@@ -854,6 +854,46 @@ static void tab_display(bool in_game) {
                           "próximo início; um menor, na hora (árvores, arbustos e pedras a partir do próximo início).")))
             g_settings.world_detail = wv[wi];
     }
+    {   // World detail's parts, each its own level (hle/npc_detail.c rt_sv_world_part; 0: World detail's). At most the level
+        // World detail had at start: the game's memory was sized for that.
+        const char *ps[] = {TR("As World detail", "Como Detalhe do mundo"), TR("Game's", "Do jogo"), "2x", "3x", "4x"};
+        static const int pv[] = {0, 1, 2, 3, 4};
+        struct { const char *name, *tip; } rows[4] = {
+            {TR("  Far objects", "  Objetos distantes"),
+             TR("World detail for the far view's objects and land stand-ins: buildings, rocks and cliffs seen from far "
+                "away drawn from their real pieces, and the far land's groups streamed in farther. The costliest part: in "
+                "a town at 3x it takes the game's own threads about 4 ms of each frame (the most of World detail's cost). "
+                "Applies within a few seconds.",
+                "Detalhe do mundo para os objetos da vista distante e os substitutos do terreno: prédios, pedras e "
+                "penhascos vistos de longe desenhados com as peças reais, e os grupos do terreno distante carregados mais "
+                "longe. A parte mais cara: numa cidade em 3x ela toma uns 4 ms de cada quadro das threads do próprio jogo "
+                "(a maior parte do custo do Detalhe do mundo). Vale em poucos segundos.")},
+            {TR("  Detailed land", "  Terreno detalhado"),
+             TR("World detail for how far the land's detailed pieces stream in (the game's: 800 m): hills and cliffs keep "
+                "their real shape farther before turning into their simplified stand-ins. In a town at 3x about 2.5 ms "
+                "of the game's threads a frame. Applies to the land streamed in from then on.",
+                "Detalhe do mundo para a distância até onde as peças detalhadas do terreno são carregadas (a do jogo: 800 "
+                "m): colinas e penhascos mantêm a forma real mais longe antes de virarem substitutos simplificados. Numa "
+                "cidade em 3x, uns 2,5 ms das threads do jogo por quadro. Vale para o terreno carregado dali em diante.")},
+            {TR("  Model detail", "  Detalhe dos modelos"),
+             TR("World detail for every model's detail distances: buildings, props and the land keep their detailed "
+                "models farther before swapping to simpler ones. In a town at 3x about 1 ms of the game's threads a frame. "
+                "Applies at once.",
+                "Detalhe do mundo para as distâncias de detalhe de todo modelo: prédios, objetos e o terreno mantêm os "
+                "modelos detalhados mais longe antes de trocar para os simples. Numa cidade em 3x, uns 1 ms das threads do "
+                "jogo por quadro. Vale na hora.")},
+            {TR("  Trees, bushes, rocks", "  Árvores, arbustos, pedras"),
+             TR("World detail for the trees, bushes and rocks drawn in batches: they keep their detailed models farther. "
+                "Next to no CPU time; some GPU time. Applies from the next start.",
+                "Detalhe do mundo para as árvores, arbustos e pedras desenhados em lote: mantêm os modelos detalhados mais "
+                "longe. Quase nada de tempo da CPU; um pouco da GPU. Vale a partir do próximo início.")},
+        };
+        for (int r = 0; r < 4; r++) {
+            int pi = 0;
+            for (int i = 0; i < 5; i++) if (pv[i] == g_settings.world_parts[r]) pi = i;
+            if (opt_choice(rows[r].name, &pi, ps, 5, 0, rows[r].tip)) g_settings.world_parts[r] = pv[pi];
+        }
+    }
 #ifndef __APPLE__
     if (!la) {  // (runtime/nvn/vulkan/exec.c fsr2_copy: applies at once)
         int t = g_settings.taa >= TAA_GAME && g_settings.taa <= TAA_DLAA ? g_settings.taa : TAA_GAME;
