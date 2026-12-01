@@ -6117,7 +6117,7 @@ static uint64_t vc_budget(void) {
 static _Atomic uint64_t vc_st_new, vc_st_drop, vc_st_slow, vc_st_scan;
 // sq: odd while the lock's holder changes the entry (vc_quick reads it without the lock); used_seq is claimed for the
 // submission by compare-and-swap (~0: being dropped); vc_npend grows atomically
-typedef struct { uint64_t lo, hi, used_seq; uint32_t gen, epoch, gpu_until; VkBuffer buf; VmaAllocation mem; bool gpu; _Atomic uint32_t sq; } VcEnt;
+typedef struct { uint64_t lo, hi, used_seq; uint32_t gen, epoch, gpu_until, used_frame; VkBuffer buf; VmaAllocation mem; bool gpu; _Atomic uint32_t sq; } VcEnt;  // (used_frame: vc_claim, for vc_expire)
 static VcEnt vc_tab[VC_TAB];
 static uint32_t vc_pend[VC_TAB];  // entries the pending submission draws from (vc_flush brings them up to date)
 static _Atomic int vc_npend;
@@ -6125,8 +6125,11 @@ static inline void vc_wbegin(VcEnt *e) { atomic_fetch_add_explicit(&e->sq, 1, me
 static inline void vc_wend(VcEnt *e) { atomic_fetch_add_explicit(&e->sq, 1, memory_order_release); }
 static inline void vc_claim(VcEnt *e, uint64_t pend) {  // (first use in the submission: vc_flush brings it up to date)
     uint64_t u = __atomic_load_n(&e->used_seq, __ATOMIC_ACQUIRE);
-    if (u != pend && u != ~0ull && __atomic_compare_exchange_n(&e->used_seq, &u, pend, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    if (u != pend && u != ~0ull && __atomic_compare_exchange_n(&e->used_seq, &u, pend, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         vc_pend[atomic_fetch_add_explicit(&vc_npend, 1, memory_order_relaxed)] = (uint32_t)(e - vc_tab);
+        extern uint64_t vk_frame_counter(void);
+        e->used_frame = (uint32_t)vk_frame_counter();
+    }
 }
 static uint32_t *vc_page_gen;  // per heap page: the generation of its last CPU write seen (vc_gen when observed)
 static uint32_t *vc_page_gpu;  // per heap page: the frame the GPU last wrote it (+1; 0: never)
@@ -6305,6 +6308,28 @@ static void vc_mark_sbufs(int stage) {
     }
 }
 
+// Ranges not drawn for VC_IDLE_FRAMES go, a slice of the table a frame (when a new range is made: under the workers'
+// lock like the rest of vcache_lookup). Nothing dropped a range but a full table or the budget, so the ranges of every
+// place passed piled up - a player's tour filled 32768 in under 3 minutes (565 MB, under the budget), and standing still
+// at the end ~117 ranges a frame drawn every frame were dropped and made again (each a new buffer copied whole), the
+// workers' lookups going the locked way: a draw 2.8 -> 3.3 us at a Pokemon Center against the same spot just loaded.
+// LARECOMP_VK_VC_IDLE=<frames>: the age (1800: 30 s at 60 fps - a place looked at again soon keeps its ranges; at
+// ~200 new ranges a second on a tour that is ~6000 live, a fifth of the table); 0: never, as before.
+#define VC_SWEEP 2048
+static void vc_expire(uint64_t pend) {
+    static long idle = -1;
+    if (idle < 0) idle = getenv("LARECOMP_VK_VC_IDLE") ? atol(getenv("LARECOMP_VK_VC_IDLE")) : 1800;
+    static uint32_t last_frame, cursor;
+    uint32_t f = (uint32_t)vk_frame_counter();
+    if (!idle || f == last_frame || f < (uint32_t)idle) return;
+    last_frame = f;
+    uint32_t n = vc_mask() + 1;
+    int dropped = 0;
+    for (uint32_t k = 0; k < VC_SWEEP && k < n && dropped < 256; k++, cursor = (cursor + 1) & (n - 1)) {
+        VcEnt *c = &vc_tab[cursor];
+        if (c->buf && c->used_seq < pend && f - c->used_frame > (uint32_t)idle && vc_drop(c)) dropped++;
+    }
+}
 static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
     if (vc_on < 0) {
         const char *e = ENV("LARECOMP_VK_VCACHE");
@@ -6336,6 +6361,7 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     if (!e) {  // a new range: its own device-local buffer (gen 0: copied whole at the submission)
         if (vc_npend == VC_TAB) return false;
         if (vc_ndead) vc_free_dead(false);
+        vc_expire(pend);
         if (free_slot == ~0u) {
             if (old_slot == ~0u || !vc_drop(&vc_tab[old_slot])) return false;
             free_slot = old_slot;
