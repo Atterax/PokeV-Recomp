@@ -252,14 +252,15 @@ bool settings_video_matches_recommended(void) {
            g_settings.fps60_lock == r->fps60 && g_settings.aniso16 == r->aniso16;
 }
 
-// World detail is four settings, its parts (world_detail_far_objects / _land / _models / _trees; 2026-12-01 - they cost
-// very differently, and one level for all of them was all or nothing). A part not set (0: a file from before them, or
-// from 6c9199a's "As World detail") takes world_detail's level; world_detail then follows the highest part: the level
-// the game's memory is sized for at start (hle/npc_detail.c rt_sv_world_detail_boot, hle/heaps.c, kernel.c).
+// World detail is five settings, its parts (world_detail_far_objects / _land / _models / _trees / _buildings; 2026-12-01 -
+// they cost very differently, and one level for all of them was all or nothing). A part not set (0: a file from before
+// them, or from 6c9199a's "As World detail") takes world_detail's level - the far buildings, split from the far objects
+// later the same day, the far objects' - and world_detail then follows the highest part: the level the game's memory
+// is sized for at start (hle/npc_detail.c rt_sv_world_detail_boot, hle/heaps.c, kernel.c).
 void settings_world_sync(void) {
     int legacy = g_settings.world_detail < 1 ? 1 : g_settings.world_detail, top = 1;
-    for (int i = 0; i < 4; i++) {
-        if (g_settings.world_parts[i] < 1) g_settings.world_parts[i] = legacy;
+    for (int i = 0; i < 5; i++) {
+        if (g_settings.world_parts[i] < 1) g_settings.world_parts[i] = i == 4 ? g_settings.world_parts[0] : legacy;
         if (g_settings.world_parts[i] > top) top = g_settings.world_parts[i];
     }
     g_settings.world_detail = top;
@@ -330,8 +331,8 @@ void settings_load(void) {
         else if (!strcmp(key, "npc_shown")) { int v = atoi(val); g_settings.npc_shown = v < 0 ? 0 : v > 128 ? 128 : v; }
         else if (!strcmp(key, "world_detail")) { int v = atoi(val); g_settings.world_detail = v < 1 ? 1 : v > 16 ? 16 : v; }
         else if (!strncmp(key, "world_detail_", 13)) {  // (its parts; 0, as a file from 6c9199a may hold: world_detail's)
-            static const char *const parts[4] = {"far_objects", "land", "models", "trees"};
-            for (int i = 0; i < 4; i++)
+            static const char *const parts[5] = {"far_objects", "land", "models", "trees", "buildings"};
+            for (int i = 0; i < 5; i++)
                 if (!strcmp(key + 13, parts[i])) { int v = atoi(val); g_settings.world_parts[i] = v < 0 ? 0 : v > 16 ? 16 : v; }
         }
         else if (!strcmp(key, "npc_detail")) { int v = atoi(val); g_settings.npc_detail = v < 1 ? 1 : v > 16 ? 16 : v; }
@@ -482,6 +483,7 @@ void settings_save(void) {
     fprintf(f, "world_detail_land = %d\n", g_settings.world_parts[1]);
     fprintf(f, "world_detail_models = %d\n", g_settings.world_parts[2]);
     fprintf(f, "world_detail_trees = %d\n", g_settings.world_parts[3]);
+    fprintf(f, "world_detail_buildings = %d\n", g_settings.world_parts[4]);
     fprintf(f, "npc_detail = %d\n", g_settings.npc_detail < 1 ? 1 : g_settings.npc_detail);
     fprintf(f, "pokemon_detail = %d\n", g_settings.pokemon_detail < 1 ? 1 : g_settings.pokemon_detail);
     fprintf(f, "water_reflection_method = %d\n", g_settings.water_mode);

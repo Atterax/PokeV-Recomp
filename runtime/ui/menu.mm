@@ -844,43 +844,53 @@ static void tab_display(bool in_game) {
                               "the memory for it when it starts); a lower one at once.",
                               " Um nível acima do maior no início vale a partir do próximo início (o jogo recebe a memória "
                               "para ele ao iniciar); um menor, na hora.");
-        struct { const char *name, *tip; } rows[4] = {
+        struct { const char *name, *tip; int part; } rows[5] = {
             {TR("World detail: far objects", "Detalhe do mundo: objetos distantes"),
-             TR("How far away buildings, rocks and cliffs are drawn from their real pieces instead of their simplified "
-                "stand-ins, and how far the far land's groups stream in. The costliest part: in a town at 3x it takes the "
-                "game's own threads about 4 ms of each frame - the most of what keeps 60 fps out of reach there.",
-                "A que distância prédios, pedras e penhascos são desenhados com as peças reais em vez dos substitutos "
-                "simplificados, e até onde os grupos do terreno distante são carregados. A parte mais cara: numa cidade em "
-                "3x ela toma uns 4 ms de cada quadro das threads do próprio jogo - a maior parte do que impede os 60 fps ali.")},
+             TR("How far away rocks, cliffs, plants and the land's objects are drawn from their real pieces instead of "
+                "their simplified stand-ins, and how far the far land's groups stream in (buildings: the next row). With "
+                "the far buildings, the costliest part: at a lookout over a city at 4x each takes the game's own threads "
+                "about 4-5 ms of each frame; either alone held 59-60 fps there, both together 53-59.",
+                "A que distância pedras, penhascos, plantas e os objetos do terreno são desenhados com as peças reais em "
+                "vez dos substitutos simplificados, e até onde os grupos do terreno distante são carregados (prédios: a "
+                "próxima linha). Com os prédios distantes, a parte mais cara: num mirante sobre uma cidade em 4x cada uma "
+                "toma uns 4-5 ms de cada quadro das threads do próprio jogo; qualquer uma sozinha manteve 59-60 fps ali, as "
+                "duas juntas 53-59."), 0},
+            {TR("World detail: far buildings", "Detalhe do mundo: prédios distantes"),
+             TR("How far away towns' and cities' buildings and structures (houses, towers, the academy, shops, ruins, "
+                "fences, their lit windows) are drawn from their real pieces. At a lookout over a city at 4x about 4 ms "
+                "of the game's own threads a frame.",
+                "A que distância os prédios e estruturas das vilas e cidades (casas, torres, a academia, lojas, ruínas, "
+                "cercas, as janelas acesas) são desenhados com as peças reais. Num mirante sobre uma cidade em 4x, uns "
+                "4 ms das threads do próprio jogo por quadro."), 4},
             {TR("World detail: detailed land", "Detalhe do mundo: terreno detalhado"),
              TR("How far the land's detailed pieces stream in (the game's: 800 m): hills and cliffs keep their real shape "
                 "farther before turning into their simplified stand-ins. In a town at 3x about 2.5 ms of the game's threads "
                 "a frame; applies to the land streamed in from then on.",
                 "Até onde as peças detalhadas do terreno são carregadas (a do jogo: 800 m): colinas e penhascos mantêm a "
                 "forma real mais longe antes de virarem substitutos simplificados. Numa cidade em 3x, uns 2,5 ms das threads "
-                "do jogo por quadro; vale para o terreno carregado dali em diante.")},
+                "do jogo por quadro; vale para o terreno carregado dali em diante."), 1},
             {TR("World detail: models", "Detalhe do mundo: modelos"),
              TR("How far every model (buildings, props, the land) keeps its detailed version before swapping to a simpler "
                 "one. In a town at 3x about 1 ms of the game's threads a frame.",
                 "Até onde todo modelo (prédios, objetos, o terreno) mantém a versão detalhada antes de trocar para uma mais "
-                "simples. Numa cidade em 3x, uns 1 ms das threads do jogo por quadro.")},
+                "simples. Numa cidade em 3x, uns 1 ms das threads do jogo por quadro."), 2},
             {TR("World detail: trees, bushes, rocks", "Detalhe do mundo: árvores, arbustos, pedras"),
              TR("How far the trees, bushes and rocks drawn in batches keep their detailed models. Next to no CPU time; some "
                 "GPU time. A change applies from the next start.",
                 "Até onde as árvores, arbustos e pedras desenhados em lote mantêm os modelos detalhados. Quase nada de "
-                "tempo da CPU; um pouco da GPU. Uma mudança vale a partir do próximo início.")},
+                "tempo da CPU; um pouco da GPU. Uma mudança vale a partir do próximo início."), 3},
         };
         bool later = false;
-        for (int r = 0; r < 4; r++) {
-            int pi = 0;
-            for (int i = 0; i < 4; i++) if (pv[i] == g_settings.world_parts[r]) pi = i;
-            char tip[1200];
-            snprintf(tip, sizeof tip, "%s%s", rows[r].tip, r < 3 ? note : "");
+        for (int r = 0; r < 5; r++) {
+            int *v = &g_settings.world_parts[rows[r].part], pi = 0;
+            for (int i = 0; i < 4; i++) if (pv[i] == *v) pi = i;
+            char tip[1400];
+            snprintf(tip, sizeof tip, "%s%s", rows[r].tip, rows[r].part != 3 ? note : "");
             if (opt_choice(rows[r].name, &pi, ps, 4, 0, tip)) {
-                g_settings.world_parts[r] = pv[pi];
+                *v = pv[pi];
                 settings_world_sync();
             }
-            later |= g_settings.world_parts[r] > rt_sv_world_detail_boot();
+            later |= *v > rt_sv_world_detail_boot();
         }
         if (later)
             ImGui::TextColored(ImVec4(0.95f, 0.71f, 0.27f, 1), "%s",

@@ -92,18 +92,19 @@ int rt_sv_world_detail_boot(void) {
 }
 // A World detail part's level, at most the boot level (the memory the game got): LOD (models' LOD distances),
 // INSTANCED (trees, bushes, rocks: exec.c), TERRAIN (the detailed land's streaming distance), STANDINS (the far land
-// stand-ins and the objects and groups streaming their pieces in: clod_thread). Each part is a setting of its own (F1,
-// world_detail_far_objects / _land / _models / _trees): they cost very differently - on the game's threads at 3x in a
-// town, the far objects ~4 ms a frame of their CPU, the land ~2.5, the models ~0.9, the trees next to nothing
-// (2026-12-01) - and all four at 3x were what kept a player's tour under 60 fps. LARECOMP_WORLD_DETAIL=<n>: every part
-// at n; LARECOMP_WORLD_<part>=0: that one at the game's (to bisect a visual problem).
+// stand-ins and the objects and groups streaming their pieces in: clod_thread), BUILDINGS (the far view's buildings
+// among those objects: clod_thread far_object). Each part is a setting of its own (F1, world_detail_far_objects /
+// _land / _models / _trees / _buildings): they cost very differently - on the game's threads at 3x in a town, the far
+// objects (buildings then included) ~4 ms a frame of their CPU, the land ~2.5, the models ~0.9, the trees next to
+// nothing (2026-12-01) - and all four at 3x were what kept a player's tour under 60 fps. LARECOMP_WORLD_DETAIL=<n>:
+// every part at n; LARECOMP_WORLD_<part>=0: that one at the game's (to bisect a visual problem).
 int rt_sv_world_part(const char *part) {
     char name[48];
     snprintf(name, sizeof name, "LARECOMP_WORLD_%s", part);
     const char *e = getenv(name);
-    static const char *const parts[4] = {"STANDINS", "TERRAIN", "LOD", "INSTANCED"};
+    static const char *const parts[5] = {"STANDINS", "TERRAIN", "LOD", "INSTANCED", "BUILDINGS"};
     int own = 1;
-    for (int i = 0; i < 4; i++) if (!strcmp(part, parts[i])) own = g_settings.world_parts[i];
+    for (int i = 0; i < 5; i++) if (!strcmp(part, parts[i])) own = g_settings.world_parts[i];
     if (getenv("LARECOMP_WORLD_DETAIL")) own = rt_sv_world_detail();
     int n = own < 1 ? 1 : own > 16 ? 16 : own, boot = rt_sv_world_detail_boot();
     return e && atoi(e) == 0 ? 1 : n < boot ? n : boot;
@@ -343,36 +344,111 @@ static float pieces_load(uint64_t entity) {
 
 // The far view's objects (see above): what is seen of an object whose block pointer is at `f` - its kind, a known vtable
 // at a fixed distance before the pointer (model components keep two pointers, at +0x38 / +0x30 from their vtable).
-static const struct { uint32_t vt, off; } far_kinds[] = {
-    {0x44a0340, 0xf0},                      // the field's scene objects (with their position)
-    {0x44a1f38, 0x38}, {0x44a1f38, 0x30},  // model components: buildings, land, rocks, plants...
-    {0x44a2ba0, 0x38}, {0x44a2ba0, 0x30},  // the field's scenes: terrain tiles, the far land plates, towns, cities
-    {0x44a1058, 0x310},                     // their streaming records
-    {0x44a1fd8, 0x38}, {0x44a1fd8, 0x30},  // field environment lights (env/fel: a city's lit windows)
+// `cls`: whose level it takes (far_object, below) - FAR_BY_NAME the name's (far_building), FAR_BUILDING a city's lit
+// windows whatever their name, FAR_SCENE the scenes and their streaming records: they hold land and buildings alike, and
+// a scene kept nearer than its pieces hid the farther ones with it (a city's land, the far buildings of a terrain tile),
+// so they go as far as the farther of the two.
+enum { FAR_NO, FAR_LAND, FAR_BUILDING, FAR_SCENE, FAR_BY_NAME };
+static const struct { uint32_t vt, off; int cls; } far_kinds[] = {
+    {0x44a0340, 0xf0, FAR_BY_NAME},                                 // the field's scene objects (with their position)
+    {0x44a1f38, 0x38, FAR_BY_NAME}, {0x44a1f38, 0x30, FAR_BY_NAME},  // model components: buildings, land, rocks, plants...
+    {0x44a2ba0, 0x38, FAR_SCENE}, {0x44a2ba0, 0x30, FAR_SCENE},      // the field's scenes: terrain tiles, the far land
+                                                                     // plates, towns, cities
+    {0x44a1058, 0x310, FAR_SCENE},                                   // their streaming records
+    {0x44a1fd8, 0x38, FAR_BUILDING}, {0x44a1fd8, 0x30, FAR_BUILDING}, // field environment lights (env/fel: lit windows)
 };
-static bool far_object_read(uint64_t f, const uint64_t *w) {  // (w: the 0x390 bytes before f, read at once)
+// Its name: the components' at f-0x28 (their second block pointer's at f-0x20), the scene objects' at f-0x388, the
+// streaming records' at f-0x2b8 - the first of them that reads as one ("" if none: unnamed ones, a few in a hundred).
+static void far_name(uint64_t f, char *t, size_t n) {
+    static const int at[4] = {0x28, 0x20, 0x388, 0x2b8};
+    for (int k = 0; k < 4; k++) {
+        uint64_t p = 0;
+        memset(t, 0, n);
+        if (!rpm(f - at[k], &p, 8) || (p >> 36) != 7 || !rpm(p, t, n - 1)) continue;
+        for (size_t j = 0; j < n && t[j]; j++) if (t[j] < 32 || t[j] > 126) { t[j] = 0; break; }
+        if (t[0] >= 'A' && t[0] <= 'z' && strlen(t) >= 3) return;
+    }
+    t[0] = 0;
+}
+// A name a building's (World detail: far buildings, a setting of its own). At a lookout over Mesagoza (2026-12-01) the
+// far view's ~7500 objects named themselves plainly: man-made ones "objects_un_..." (houses, c01newcity1building..,
+// tallbuilding, academy, gym, shops, fences, pots, street lights), the land "ground_un_region.._cliff.." /
+// "ground_un_rock..", plants "plants_un_..". With the land stay the rocks and cliffs named as objects
+// ("objects_un_nushi_a_w09_rock_large01", "objects_un_a_w23_world_cliff01") and the ruins out in the wild
+// ("objects_un_ruin01_tower02_area21", "objects_un_plan_ruin01_..": the terrain tiles' stand-ins stand in for them).
+// The stand-ins' pieces are named so too, after a prefix ("ins_clod_far001_objects_un_t04house01_shop_000_X00_Z00",
+// "SceneObject_objects_un_gym01_01"). The two halves cost about the same there at 4x (the game's threads 4.0 / 4.8 ms
+// a frame), and each alone held 59-60 fps, both 53-59.
+static bool name_building(const char *n) {
+    const char *o = strstr(n, "objects_");
+    if (!o || strstr(n, "ground_") == n) return false;
+    return !strstr(o, "_a_w") && !strstr(o, "_nushi_") && !strstr(o, "cliff") && !strstr(o, "_rock") && !strstr(o, "ruin");
+}
+// A far-view object's class by its name: the buildings', the land's (its families: "ground_", "plants_", the ruins,
+// rocks and cliffs) or, for anything else, the higher of the two: the groups' parents among the scene objects are named
+// "SceneObject", "t07"... (Mesagoza's academy gone with buildings 4x and the rest at the game's while its parent was
+// taken for land: 2026-12-01), the rest waterfalls, signs, effects, event spots, unnamed ones (~1 in 8 of that view).
+static int name_class(const char *n) {
+    if (!n[0]) return FAR_SCENE;
+    if (name_building(n)) return FAR_BUILDING;
+    if (strstr(n, "ground_") || strstr(n, "plants_") || strstr(n, "ruin") || strstr(n, "cliff") || strstr(n, "_rock") ||
+        strstr(n, "_a_w") || strstr(n, "_nushi_"))
+        return FAR_LAND;
+    return FAR_SCENE;
+}
+// (what far_object says: FAR_NO not the far view's, else whose level: the far objects', the buildings', both's higher)
+static int far_object_read(uint64_t f, const uint64_t *w) {  // (w: the 0x390 bytes before f, read at once)
     uint64_t base = g_modules[0].base;
     for (size_t i = 0; i < sizeof far_kinds / sizeof far_kinds[0]; i++)
-        if (w[(0x390 - far_kinds[i].off) / 8] == base + far_kinds[i].vt) return true;
-    (void)f;
-    return false;
+        if (w[(0x390 - far_kinds[i].off) / 8] == base + far_kinds[i].vt) {
+            if (far_kinds[i].cls != FAR_BY_NAME) return far_kinds[i].cls;
+            char t[96];
+            far_name(f, t, sizeof t);
+            return name_class(t);
+        }
+    return FAR_NO;
 }
-// Decided before, by the object's address and the words its kind hangs on (a new object there decides again): most of
-// a pass's objects are the same as the last pass's.
-static struct { uint64_t f, k1, k2; bool is_far; } far_seen[65536];
-static bool far_object(uint64_t f) {
-    uint64_t w[0x390 / 8];
-    if (f < 0x390 || !rpm(f - 0x390, w, sizeof w)) return false;
-    uint64_t k1 = w[(0x390 - 0x38) / 8] ^ w[(0x390 - 0xf0) / 8] ^ w[(0x390 - 0x310) / 8], k2 = w[(0x390 - 0x30) / 8];
-    uint32_t h = (uint32_t)((f >> 3) * 0x9E3779B1u) >> 16;
-    if (far_seen[h].f == f && far_seen[h].k1 == k1 && far_seen[h].k2 == k2) return far_seen[h].is_far;
-    bool r = far_object_read(f, w);
-    far_seen[h].f = f, far_seen[h].k1 = k1, far_seen[h].k2 = k2, far_seen[h].is_far = r;
+// A land stand-in's (CLOD entity at e) pieces' class: its piece list (+0x880 / +0x888, 0x28 a piece, the name's pointer
+// at +0x10) - a terrain tile's are the land ("ground_un_region01_cliff52_03"; in 3 of 184 there, a gym or a house), a
+// town's or a city's buildings (6 of 48 cliffs). A stand-in switched past its pieces' reach left a hole there - Mesagoza
+// gone with the buildings at the game's and the rest at 4x, a tile's cliffs with the opposite (2026-12-01) - so it
+// switches at its pieces' level, at the lower of the two if they are both or unnamed. Decided once per entity.
+static int clod_class(uint64_t e) {
+    static struct { uint64_t e, list; int cls; } seen[1024];
+    uint64_t b = 0, en = 0;
+    if (!rpm(e + 0x880, &b, 8) || !rpm(e + 0x888, &en, 8)) return FAR_NO;
+    uint32_t h = (uint32_t)((e >> 4) * 0x9E3779B1u) >> 22;
+    if (seen[h].e == e && seen[h].list == b) return seen[h].cls;
+    int land = 0, bld = 0;
+    for (uint64_t p = b; gptr(b) && p < en && p < b + 0x28 * 512; p += 0x28) {
+        uint64_t np = 0;
+        char t[96] = {0};
+        if (!rpm(p + 0x10, &np, 8) || (np >> 36) != 7 || !rpm(np, t, sizeof t - 1)) continue;
+        for (size_t j = 0; j < sizeof t && t[j]; j++) if (t[j] < 32 || t[j] > 126) { t[j] = 0; break; }
+        if (strlen(t) < 3) continue;
+        if (name_building(t)) bld++; else land++;
+    }
+    int r = bld && !land ? FAR_BUILDING : land && !bld ? FAR_LAND : FAR_NO;  // (FAR_NO here: the lower level)
+    seen[h].e = e, seen[h].list = b, seen[h].cls = r;
     return r;
 }
-// The private copies of the small and medium groups' blocks (by the block's address and its game values), and which
-// object blocks pointed at a copy (by address: they are put back at "Game's").
-typedef struct { uint64_t orig, copy; float game[4]; } FarCopy;
+// Decided before, by the object's address and the words its kind hangs on (a new object there decides again): most of
+// a pass's objects are the same as the last pass's (and the name is read only on a new one).
+static struct { uint64_t f, k1, k2; int cls; } far_seen[65536];
+static int far_object(uint64_t f) {
+    uint64_t w[0x390 / 8];
+    if (f < 0x390 || !rpm(f - 0x390, w, sizeof w)) return FAR_NO;
+    uint64_t k1 = w[(0x390 - 0x38) / 8] ^ w[(0x390 - 0xf0) / 8] ^ w[(0x390 - 0x310) / 8], k2 = w[(0x390 - 0x30) / 8];
+    uint32_t h = (uint32_t)((f >> 3) * 0x9E3779B1u) >> 16;
+    if (far_seen[h].f == f && far_seen[h].k1 == k1 && far_seen[h].k2 == k2) return far_seen[h].cls;
+    int r = far_object_read(f, w);
+    far_seen[h].f = f, far_seen[h].k1 = k1, far_seen[h].k2 = k2, far_seen[h].cls = r;
+    return r;
+}
+// The private copies of the small and medium groups' blocks (by the block's address, its game values and whose: the far
+// objects' or the buildings', each at its own level), and which object blocks pointed at a copy (by address: they are
+// put back at "Game's").
+typedef struct { uint64_t orig, copy; float game[4]; int cls; } FarCopy;
 static FarCopy far_copy[256];
 static int far_ncopy;
 static uint64_t copy_key[512];
@@ -382,14 +458,14 @@ static int copy_find(uint64_t a) {
         if (copy_key[h] == a) return copy_val[h];
     return 0;
 }
-static FarCopy *copy_of(const SetSeen *s, int n) {
+static FarCopy *copy_of(const SetSeen *s, int n, int cls) {
     for (int k = 0; k < far_ncopy; k++)
-        if (far_copy[k].orig == s->at && !memcmp(far_copy[k].game, s->game, 16)) return &far_copy[k];
+        if (far_copy[k].orig == s->at && far_copy[k].cls == cls && !memcmp(far_copy[k].game, s->game, 16)) return &far_copy[k];
     if (far_ncopy >= 256) return NULL;
     uint8_t *mem = hle_alloc(0x80);
     if (!rpm(s->at - 0x20, mem, 0x80)) return NULL;  // (the copy stays allocated: hle_alloc's are never freed)
     FarCopy *c = &far_copy[far_ncopy++];
-    c->orig = s->at, c->copy = (uint64_t)(uintptr_t)(mem + 0x20);
+    c->orig = s->at, c->copy = (uint64_t)(uintptr_t)(mem + 0x20), c->cls = cls;
     memcpy(c->game, s->game, 16);
     for (int i = 0; i < 4; i++) ((float *)(mem + 0x20))[i] = s->game[i] * (float)n;
     uint32_t h = (uint32_t)((c->copy >> 4) * 0x9E3779B1u) & 511;
@@ -460,7 +536,11 @@ static void *clod_thread(void *unused) {
         if (clod_hurry) { clod_hurry = false; fast_until = clod_ms() + 20000; fresh = 2; }
         if (fresh > 0) fresh--;
         uint64_t pass_t0 = clod_ms();
-        int world = rt_sv_world_part("STANDINS"), nr = kernel_data_regions(ra, rs, 1024), nc = 0, ng = 0, ns = 0, no = 0, n = 0;
+        // The far objects' level and the far buildings' (by FAR_* class): each far-view object and land stand-in at its
+        // own; what both rely on (the field's groups, the large settings blocks, the scenes) at the higher.
+        int lv[4] = {1, rt_sv_world_part("STANDINS"), rt_sv_world_part("BUILDINGS"), 1};
+        lv[FAR_SCENE] = lv[FAR_LAND] > lv[FAR_BUILDING] ? lv[FAR_LAND] : lv[FAR_BUILDING];
+        int world = lv[FAR_SCENE], nr = kernel_data_regions(ra, rs, 1024), nc = 0, ng = 0, ns = 0, no = 0, n = 0;
         int nco = 0;
         static int all = -1;  // (LARECOMP_WORLD_OBJECTS=all: every object of the field farther, as before)
         if (all < 0) all = getenv("LARECOMP_WORLD_OBJECTS") && !strcmp(getenv("LARECOMP_WORLD_OBJECTS"), "all");
@@ -516,17 +596,18 @@ static void *clod_thread(void *unused) {
             sn++;
         }
         int on = 0;
-        int nfar = 0;
+        int nfar = 0, nbld = 0;
         for (int i = 0; i < no; i++) {
             SetSeen *ss = &set_seen[obj[i].set];
             uint64_t f = obj[i].at - 0x34;
             int k = world;
             if (!all && ss->game[3] < 1000) {  // (a small or medium group's: only the far view's objects, on a copy)
                 FarCopy *cp;
+                int cl = world > 1 ? far_object(f) : FAR_NO;
                 k = 1;
-                if (world > 1 && far_object(f) && (cp = copy_of(ss, world)) &&
+                if (cl != FAR_NO && lv[cl] > 1 && (cp = copy_of(ss, lv[cl], cl)) &&
                     __sync_bool_compare_and_swap((volatile uint64_t *)(uintptr_t)f, ss->at, cp->copy))
-                    k = world, nfar++;
+                    k = lv[cl], nfar++, nbld += cl == FAR_BUILDING;
             }
             on += object_reach(obj[i].at, obj[i].v, ss, k);
         }
@@ -535,13 +616,17 @@ static void *clod_thread(void *unused) {
             uint64_t f = cobj[i].at - 0x34;
             SetSeen g = {cp->orig, {0}, {0}};
             memcpy(g.game, cp->game, 16);
-            if (world > 1 && !all) { on += object_reach(cobj[i].at, cobj[i].v, &g, world); nfar++; continue; }
+            if (lv[cp->cls] > 1 && !all) {
+                on += object_reach(cobj[i].at, cobj[i].v, &g, lv[cp->cls]);
+                nfar++, nbld += cp->cls == FAR_BUILDING;
+                continue;
+            }
             if (__sync_bool_compare_and_swap((volatile uint64_t *)(uintptr_t)f, cp->copy, cp->orig))
                 object_reach(cobj[i].at, cobj[i].v, &g, 1);
         }
-        for (int k = 0; k < far_ncopy; k++) {  // (the copies follow World detail)
+        for (int k = 0; k < far_ncopy; k++) {  // (the copies follow World detail: the far objects', the buildings')
             volatile float *d = (volatile float *)(uintptr_t)far_copy[k].copy;
-            float m = world > 1 ? (float)world : 1.0f;
+            float m = (float)lv[far_copy[k].cls];
             if (d[3] != far_copy[k].game[3] * m) {
                 if (far_copy[k].game[3] * m >= d[3]) for (int j = 3; j >= 0; j--) d[j] = far_copy[k].game[j] * m;
                 else for (int j = 0; j < 4; j++) d[j] = far_copy[k].game[j] * m;
@@ -552,17 +637,21 @@ static void *clod_thread(void *unused) {
         for (int i = 0; i < nc; i++) {
             ClodSeen *s = cand[i].load > 0 ? pair_game(cand[i].at, cand[i].pair, clod_ok) : NULL;
             if (!s) continue;
-            float g[2], cap = cand[i].load * (float)world - 160, k = (float)world * (float)world;
+            int cl = clod_class(cand[i].at - CLOD_DIST);
+            int sw = cl != FAR_NO ? lv[cl] : lv[FAR_LAND] < lv[FAR_BUILDING] ? lv[FAR_LAND] : lv[FAR_BUILDING];
+            float g[2], cap = cand[i].load * (float)sw - 160, k = (float)sw * (float)sw;
             memcpy(g, &s->game, 8);
-            if (g[0] * k > cap * cap) k = cap * cap > g[0] ? cap * cap / g[0] : 1.0f;
+            if (sw <= 1) k = 1.0f;  // (at the game's: its own, the cap never under it)
+            else if (g[0] * k > cap * cap) k = cap * cap > g[0] ? cap * cap / g[0] : 1.0f;
             pair_write(s, cand[i].pair, k);
             n += k > 1.0f;
         }
-        if ((logged != world || (n != last_n && (n == 0 || last_n <= 0 || n > last_n + last_n / 4 || n < last_n - last_n / 4))) &&
+        if ((logged != world * 32 + lv[1] || (n != last_n && (n == 0 || last_n <= 0 || n > last_n + last_n / 4 || n < last_n - last_n / 4))) &&
             nlog++ < 40)
             LOG("[npc] world detail: %d of %d far land stand-ins switch farther (up to x%d), with %d field streaming groups "
-                "and %d object streaming settings (%d objects, %d of the far view)\n", n, nc, world, gn, sn, on, nfar);
-        logged = world, last_n = n;
+                "and %d object streaming settings (%d objects, %d of the far view: %d buildings' at x%d, the rest x%d)\n",
+                n, nc, world, gn, sn, on, nfar, nbld, lv[2], lv[1]);
+        logged = world * 32 + lv[1], last_n = n;
     }
     return 0;
 }
@@ -583,7 +672,7 @@ void rt_sv_npc_detail(void) {
             last_used = used;
         }
     }
-    if (!clod_started && m->base && rt_sv_world_part("STANDINS") > 1) {  // (started once anything is to change)
+    if (!clod_started && m->base && (rt_sv_world_part("STANDINS") > 1 || rt_sv_world_part("BUILDINGS") > 1)) {  // (started once anything is to change)
         clod_started = true;
         pthread_t th;
         if (!pthread_create(&th, NULL, clod_thread, NULL)) pthread_detach(th);
