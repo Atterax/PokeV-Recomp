@@ -656,6 +656,74 @@ static void samp_add(uint64_t rip, uint32_t tid) {
 static volatile DWORD g_focus_tid;
 void plat_sample_focus(void) { if (!g_focus_tid) g_focus_tid = GetCurrentThreadId(); }
 #define STK_DEPTH 24
+// (the samplers) a suspended thread's call stack from its context into out (at most max frames): RtlVirtualUnwind,
+// each step only while the stack pointer stays inside that thread's own stack (its TEB's DeallocationStack..StackBase)
+// and moves up it - a frame whose unwind data doesn't fit the code it stopped in (the game's generated code between
+// two instructions, a driver's) gave a stack pointer outside it, and the next step read there: the game profile
+// stopped the game with an access violation in RtlVirtualUnwind (2026-12-01, 0x4cd24004f8). Returns the frames written.
+typedef LONG(NTAPI *NtQIT_t)(HANDLE, int, PVOID, ULONG, PULONG);
+static bool thread_stack_bounds(HANDLE h, uint64_t *lo, uint64_t *hi) {
+    static NtQIT_t qit;
+    if (!qit) qit = (NtQIT_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+    struct { LONG status; PVOID teb; PVOID pid, tid; ULONG_PTR affinity; LONG prio, base; } bi;
+    if (!qit || qit(h, 0 /* ThreadBasicInformation */, &bi, sizeof bi, NULL) < 0 || !bi.teb) return false;
+    const uint8_t *teb = bi.teb;  // (this process's: readable)
+    *hi = *(const uint64_t *)(teb + 0x08);    // NT_TIB.StackBase
+    *lo = *(const uint64_t *)(teb + 0x1478);  // DeallocationStack: the reservation's bottom
+    if (!*lo) *lo = *(const uint64_t *)(teb + 0x10);  // (NT_TIB.StackLimit)
+    return *lo && *hi > *lo;
+}
+// Bounds aren't enough either: a frame unwound through its frame register (RBP) reads where that register points, and
+// a thread stopped where it doesn't hold the frame yet (or a frame of code whose unwind data doesn't match it) sent
+// RtlVirtualUnwind to an address inside no memory (a stress test of every thread: 0x3b50800a58). So the sampler thread
+// arms unw_veh around each walk: an access violation there goes back to the walk's start (the context taken there by
+// RtlCaptureContext) and the walk ends - that sample keeps the frames found before. Only the sampler thread, only while
+// it walks: every other fault goes on to the crash handler as before.
+static __thread volatile int unw_armed, unw_faulted;
+static __thread CONTEXT *unw_ctx;
+static LONG CALLBACK unw_veh(PEXCEPTION_POINTERS ep) {
+    if (!unw_armed || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    unw_armed = 0;
+    unw_faulted = 1;
+    *ep->ContextRecord = *unw_ctx;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static INIT_ONCE unw_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK unw_init(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o, (void)p, (void)c;
+    AddVectoredExceptionHandler(1, unw_veh);  // (first: before the crash handler sees it)
+    return TRUE;
+}
+static int unwind_stack(CONTEXT *c, uint64_t lo, uint64_t hi, uint64_t *out, int max) {
+    InitOnceExecuteOnce(&unw_once, unw_init, NULL, NULL);
+    static __thread volatile int depth;
+    static __thread CONTEXT back;  // (16-byte aligned, as CONTEXT is declared)
+    depth = 0;
+    unw_faulted = 0;
+    RtlCaptureContext(&back);
+    if (unw_faulted) { unw_faulted = 0; return depth; }  // (came back here from unw_veh: the walk is over)
+    unw_ctx = &back;
+    unw_armed = 1;
+    while (depth < max && c->Rip) {
+        out[depth] = c->Rip;
+        depth = depth + 1;
+        if (c->Rsp < lo || c->Rsp + 8 > hi) break;
+        DWORD64 base, sp0 = c->Rsp;
+        PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(c->Rip, &base, NULL);
+        if (!fe) {  // (a leaf has no frame: its return address is on top; deeper, no unwind data - stop)
+            if (depth > 1) break;
+            c->Rip = *(const DWORD64 *)(uintptr_t)c->Rsp;
+            c->Rsp += 8;
+            continue;
+        }
+        void *hd;
+        DWORD64 ef;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c->Rip, fe, c, &hd, &ef, NULL);
+        if (c->Rsp <= sp0 || c->Rsp > hi) break;  // (a step must go up the stack, and stay in it)
+    }
+    unw_armed = 0;
+    return depth;
+}
 static size_t stack_sampler_to(double dur, bool all, const char *path);
 static DWORD WINAPI stack_sampler(double dur) {
     size_t n = stack_sampler_to(dur, !strcmp(getenv("LARECOMP_SAMPLE_EXEC"), "all"), "build/stacks.txt");
@@ -695,9 +763,11 @@ static DWORD WINAPI gprof_main(void *arg) {
     HANDLE hs[8];
     DWORD ids[8];
     char labels[8][48];
+    uint64_t slo[8], shi[8];
     int nh = 0;
     for (int i = 0; i < j->n && nh < 8; i++)
         if ((hs[nh] = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, j->tid[i]))) {
+            if (!thread_stack_bounds(hs[nh], &slo[nh], &shi[nh])) { CloseHandle(hs[nh]); continue; }  // (no bounds: not sampled)
             ids[nh] = j->tid[i];
             memcpy(labels[nh], j->label[i], sizeof labels[nh]);
             nh++;
@@ -711,19 +781,7 @@ static DWORD WINAPI gprof_main(void *arg) {
             CONTEXT c = {.ContextFlags = CONTEXT_FULL};
             if (SuspendThread(hs[t]) == (DWORD)-1) continue;
             if (GetThreadContext(hs[t], &c)) {  // (unwound while it is suspended: its stack can't change)
-                for (int d = 0; d < STK_DEPTH && c.Rip; d++) {
-                    stk[n][d] = c.Rip;
-                    DWORD64 base;
-                    PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(c.Rip, &base, NULL);
-                    if (!fe) {  // (a leaf has no frame: its return address is on top; deeper, no unwind data - stop)
-                        if (d) break;
-                        c.Rip = *(const DWORD64 *)(uintptr_t)c.Rsp; c.Rsp += 8;
-                        continue;
-                    }
-                    void *hd;
-                    DWORD64 ef;
-                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, fe, &c, &hd, &ef, NULL);
-                }
+                unwind_stack(&c, slo[t], shi[t], stk[n], STK_DEPTH);
                 who[n++] = ids[t];
             }
             ResumeThread(hs[t]);
@@ -824,15 +882,9 @@ static size_t stack_sampler_to(double dur, bool all, const char *path) {
             bool waiting = false;
             if (GetThreadContext(h, &c)) {  // (unwound while it is suspended: its stack can't change)
                 for (int i = 0; all && i < 3; i++) waiting |= c.Rip >= wait_lo[i] && c.Rip < wait_hi[i];
-                for (int d = 0; !waiting && d < STK_DEPTH && c.Rip; d++) {
-                    stk[n][d] = c.Rip;
-                    DWORD64 base;
-                    PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(c.Rip, &base, NULL);
-                    if (!fe) { c.Rip = *(const DWORD64 *)(uintptr_t)c.Rsp; c.Rsp += 8; continue; }  // (a leaf: no frame)
-                    void *hd;
-                    DWORD64 ef;
-                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, fe, &c, &hd, &ef, NULL);
-                }
+                uint64_t lo, hi;
+                if (!waiting && thread_stack_bounds(h, &lo, &hi)) unwind_stack(&c, lo, hi, stk[n], STK_DEPTH);
+                else waiting = true;  // (no stack bounds: not unwound, not counted)
                 if (!waiting) n++;
             }
             ResumeThread(h);
