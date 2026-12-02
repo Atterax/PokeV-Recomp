@@ -79,6 +79,27 @@ fi
 USERPROFILE="$(cygpath -w ~)" build/prompts-venv/Scripts/python.exe -m PyInstaller --noconfirm --clean --log-level WARN \
     --distpath build/helper --workpath build/pyinstaller-prompts tools/zaprompts.spec
 build/helper/zaprompts/zaprompts.exe --xbox-attack-layout-version  # refuse a ZIP with an older/incomplete helper
+# 2c. the HD texture pack maker (zahd: Files > HD textures) with its own copy of ooz, its native helper, and the two
+# programs it runs, from their official releases (cached in build/hdtools): Real-ESRGAN ncnn Vulkan (the upscaler, on
+# the GPU) and texconv (BC7 encoding)
+mkdir -p build/hdnative build/hdtools
+gcc -O2 -shared -static -o build/hdnative/hd_native.dll tools/za/hd_native.c
+if [ ! -f build/hdtools/.ok ]; then
+    rm -rf build/hdtools/realesrgan && mkdir -p build/hdtools/realesrgan
+    curl -fsSL --retry 5 -o build/hdtools/realesrgan.zip \
+        https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip
+    $PY_CMD -c "import zipfile; z = zipfile.ZipFile('build/hdtools/realesrgan.zip'); [z.extract(n, 'build/hdtools/realesrgan')
+for n in z.namelist() if n in ('realesrgan-ncnn-vulkan.exe', 'vcomp140.dll') or n.startswith('models/realesrgan-x4plus.')]"
+    curl -fsSL --retry 5 -o build/hdtools/realesrgan/LICENSE.txt https://raw.githubusercontent.com/xinntao/Real-ESRGAN/v0.2.5.0/LICENSE
+    curl -fsSL --retry 5 -o build/hdtools/texconv.exe https://github.com/microsoft/DirectXTex/releases/download/may2026/texconv.exe
+    curl -fsSL --retry 5 -o build/hdtools/texconv-LICENSE.txt https://raw.githubusercontent.com/microsoft/DirectXTex/may2026/LICENSE
+    touch build/hdtools/.ok
+fi
+USERPROFILE="$(cygpath -w ~)" build/prompts-venv/Scripts/python.exe -m PyInstaller --noconfirm --clean --log-level WARN \
+    --distpath build/helper --workpath build/pyinstaller-hd tools/zahd.spec
+rm -rf build/helper/zahd/tools && mkdir -p build/helper/zahd/tools
+cp -R build/hdtools/realesrgan build/hdtools/texconv.exe build/hdtools/texconv-LICENSE.txt build/helper/zahd/tools/
+cp third_party/ooz/COPYING build/helper/zahd/COPYING-GPLv3.txt
 # 3. the LGPL FFmpeg, the exe (release: no console, log in lasrecomp.log) and zig with its runtime built ahead of time
 SRC_FF=build/deps-win/src/ffmpeg-9.0.2.tar.xz
 if [ ! -f build/deps-win/lib/libavcodec.dll.a ] && [ ! -f "$SRC_FF" ]; then
@@ -111,6 +132,7 @@ cp -R build/helper/lasgen "$D/"
 cp -R build/helper/zaprompts "$D/"
 cp third_party/ooz/COPYING "$D/zaprompts/COPYING-GPLv3.txt"
 cp third_party/ooz/README.ZARecomp.md "$D/zaprompts/README-ooz.md"
+cp -R build/helper/zahd "$D/"
 cp -R build/zig-slim "$D/zig"
 cp build/zaimport/zaimport.exe "$D/zaimport/"
 cp runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/gamelib.h tools/gamelib_entry.c runtime/hle/hle_symbols.txt \

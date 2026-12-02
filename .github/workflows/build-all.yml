@@ -194,6 +194,8 @@ jobs:
                   "PokeV-Recomp/za-default.ini",
                   "PokeV-Recomp/lasgen/lasgen.exe",
                   "PokeV-Recomp/zaprompts/zaprompts.exe",
+                  "PokeV-Recomp/zahd/zahd.exe",
+                  "PokeV-Recomp/zahd/tools/realesrgan/realesrgan-ncnn-vulkan.exe",
                   "PokeV-Recomp/gamelib-src/gamelib_entry.c",
               ]
               for req in required:
