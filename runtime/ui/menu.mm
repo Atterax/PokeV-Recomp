@@ -578,9 +578,9 @@ static void tab_display(bool in_game) {
         const char *tex[] = {TR("Original", "Originais"), "HD"};
         if (opt_choice(TR("Textures", "Texturas"), &tx, tex, 2, 1,
                        TR("Original: the game's own. HD: the HD texture pack (textures/hd), where it has a texture - "
-                          "sharper, more GPU memory.",
+                          "sharper, more GPU memory. Create it on the start screen: Files > HD Textures.",
                           "Originais: as do próprio jogo. HD: o pacote de texturas HD (textures/hd), onde ele tiver a "
-                          "textura - mais nítido, usa mais memória da GPU.")))
+                          "textura - mais nítido, usa mais memória da GPU. Crie na tela inicial: Arquivos > Texturas HD.")))
             g_settings.tex_hd = tx == 1;
     }
 

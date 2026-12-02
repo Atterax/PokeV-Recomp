@@ -30,12 +30,34 @@ class FB:  # flatbuffers, just what the tables here need
         return s.u32(v), v + 4
 
 
+def open_trpfs(path):
+    """arc/data.trpfs as a memoryview: the file itself, a romfs folder (extracted/romfs), or straight out of a RomFS
+    image (extracted/romfs.bin, Pokémon Scarlet / Violet's only copy: no multi-GB copy of the pack file; the layout as
+    in romfs_extract.py and prompt_textures.py open_game)"""
+    if os.path.isdir(path):
+        path = os.path.join(path, 'arc', 'data.trpfs')
+    with open(path, 'rb') as f:
+        img = memoryview(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ))
+    if bytes(img[:8]) == b'ONEPACK\0':
+        return img
+    h = struct.unpack_from('<10Q', img, 0)
+    dm, fm, data = img[h[3]:h[3] + h[4]], img[h[7]:h[7] + h[8]], h[9]
+    o = 0
+    while o + 0x20 <= len(fm):
+        parent, _, off, size, _, nl = struct.unpack_from('<IIQQII', fm, o)
+        if bytes(fm[o + 0x20:o + 0x20 + nl]) == b'data.trpfs':
+            pl, = struct.unpack_from('<I', dm, parent + 0x14)
+            if bytes(dm[parent + 0x18:parent + 0x18 + pl]) == b'arc':
+                return img[data + off:data + off + size]
+        o += 0x20 + ((nl + 3) & ~3)
+    raise SystemExit(f'error: {path}: no arc/data.trpfs in it')
+
+
 def pack_files(path, oodle, max_size=64 << 20):
-    """every file in data.trpfs, decompressed: yields (pack index, file hash, bytes)"""
-    f = open(path, 'rb')
-    m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    """every file in data.trpfs (path: as open_trpfs takes it), decompressed: yields (pack index, file hash, bytes)"""
+    m = open_trpfs(path)
     fb = FB(m)
-    assert m[:8] == b'ONEPACK\0', 'not a ONEPACK file'
+    assert bytes(m[:8]) == b'ONEPACK\0', 'not a ONEPACK file'
     root = fb.u64(8)
     n, op = fb.vec(fb.table(root + fb.u32(root))[1])
     for i in range(n):
@@ -96,7 +118,7 @@ def bntx_textures(d):
 def all_textures(romfs, oodle, mods=None):
     """every texture of the game (packs: standalone BNTX files and the UI's SARC archives), then the mods' UI archives
     and BNTX files: yields (where, Tex)"""
-    for pi, fh, d in pack_files(os.path.join(romfs, 'arc', 'data.trpfs'), oodle):
+    for pi, fh, d in pack_files(romfs, oodle):
         if d[:4] == b'BNTX':
             for t in bntx_textures(d): yield 'pack%d' % pi, t
         elif d[:4] == b'SARC':

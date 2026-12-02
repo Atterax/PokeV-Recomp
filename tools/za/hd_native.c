@@ -2,6 +2,7 @@
 // hash (runtime/nvn/vulkan/textures.c hash_full) and the Tegra block-linear -> linear deswizzle, at C speed.
 #include <stdint.h>
 #include <string.h>
+#include "../../runtime/nvn/tex_hash.h"
 
 #ifdef _WIN32
 #define EXPORT __declspec(dllexport)
@@ -24,6 +25,9 @@ EXPORT uint64_t hash_full(const uint8_t *p, uint64_t n) {
     for (; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
     return h ^ (h >> 31);
 }
+
+// the runtime's default texture hash (tex_hash.h; hash_full above is LARECOMP_TEX_FASTHASH=0's)
+EXPORT uint64_t tex_hash(const uint8_t *p, uint64_t n) { return tex_hash_full(p, n); }
 
 // rows of `row` bytes, hb of them, from GOBs (64 bytes x 8 rows) stacked 2^bh_log2 high
 EXPORT void deswizzle(const uint8_t *src, uint64_t src_len, uint8_t *dst, uint32_t row, uint32_t hb, uint32_t bh_log2) {
