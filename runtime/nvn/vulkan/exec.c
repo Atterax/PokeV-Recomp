@@ -10841,6 +10841,11 @@ static bool planar_inputs(VkImageView *lit, VkImageView *depth, float *y);  // (
 static bool sspr_run(VkImageView dpre, VkImageView cpre, const float *wpc, VkImageView *out, float *y);  // (and SSPR)
 static void water_apply_pending(void) {
     if (!water.pending || st.rt.color[0] == water.target) return;  // (still drawing onto the lit image: later)
+    // (the frame's later water draws may be an async run's, still being made by the workers: water_surface_cube writes
+    // water_cube under SWL there. Their jobs done first - every water draw before this point in list order has then
+    // picked its cube, and the workers' writes are seen: each job's done is a release, sw_async_sync's wait for
+    // sw_aj_out an acquire. On a worker sw_async_sync returns at once: its part stays in one pass, never applying)
+    if (sw_ainflight) sw_async_sync();
     water.pending = false;
     TexBackend *tb = water.target ? water.target->backend : NULL, *db = water.depth ? water.depth->backend : NULL;
     if (!tb || !db || !tb->image || !db->image) return;
