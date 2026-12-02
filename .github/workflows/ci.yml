@@ -269,6 +269,7 @@ jobs:
           fi
           tests=(
             tools/test_build_cache.py
+            tools/test_clock.py
             tools/test_data_move.py
             tools/test_delete_guard.py
             tools/test_dynres.py

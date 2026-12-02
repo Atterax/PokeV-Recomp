@@ -5,6 +5,7 @@
 
 #include "../hle.h"
 #include "../ipc.h"
+#include "clock_env.h"
 
 static const uint8_t clock_uuid[16] = {0x4c, 0x41, 0x52, 0x65, 0x63, 0x6f, 0x6d, 0x70, 1, 2, 3, 4, 5, 6, 7, 8};
 
@@ -12,23 +13,21 @@ static int64_t steady_seconds(void) { return (int64_t)(rt_ticks() / 19200000ull)
 // (test) LARECOMP_CLOCK=HH:MM: the clock starts at that local time today and runs on from there. Scarlet / Violet's
 // day and night run on a fast cycle (about 72 minutes) worked out from the clock, so a scripted run from the same save
 // shows another sky every few minutes: a night scene turned to dawn halfway through the hair investigation. With the
-// same HH:MM, runs taken hours apart see the same sky and the same lights.
+// same HH:MM, runs taken hours apart see the same sky and the same lights. "YYYY-MM-DD HH:MM": that day too (the Tera
+// raid crystals change by the day). Parsed strictly (clock_env.h): a value it rejects leaves the host clock, and the
+// [time] line says why.
 static int64_t unix_now(void) {
-    static int64_t offset = -1;
-    if (offset == -1) {
+    static int64_t offset;
+    static bool done;  // (not offset == -1: one second behind is a real offset)
+    if (!done) {
         int64_t off = 0;
         const char *v = getenv("LARECOMP_CLOCK");
-        int h, m, Y = 0, M = 0, D = 0;  // ("YYYY-MM-DD HH:MM": that day too - the Tera raid crystals change by the day)
-        if (v && (sscanf(v, "%d-%d-%d %d:%d", &Y, &M, &D, &h, &m) == 5 || (Y = 0, sscanf(v, "%d:%d", &h, &m) == 2))) {
-            time_t now = time(NULL);
-            struct tm tm;
-            localtime_r(&now, &tm);
-            if (Y) tm.tm_year = Y - 1900, tm.tm_mon = M - 1, tm.tm_mday = D;
-            tm.tm_hour = h, tm.tm_min = m, tm.tm_sec = 0, tm.tm_isdst = -1;
-            off = (int64_t)mktime(&tm) - (int64_t)now;
-            LOG("[time] LARECOMP_CLOCK: the clock starts at %02d:%02d\n", h, m);
+        char msg[160];
+        if (v && *v) {
+            if (clock_env_parse(v, time(NULL), &off, msg, sizeof msg)) LOG("[time] LARECOMP_CLOCK=\"%s\": %s\n", v, msg);
+            else off = 0, LOG("[time] LARECOMP_CLOCK=\"%s\" ignored (%s): the host clock\n", v, msg);
         }
-        offset = off == -1 ? 0 : off;
+        offset = off, done = true;
     }
     return (int64_t)time(NULL) + offset;
 }
