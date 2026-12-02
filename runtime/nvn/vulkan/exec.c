@@ -6486,6 +6486,10 @@ void vk_vcache_stats(char *out, size_t n, int frames) {
              atomic_exchange(&vc_st_new, 0) / f, atomic_exchange(&vc_st_drop, 0) / f, atomic_exchange(&vc_st_scan, 0) / f,
              atomic_exchange(&vc_st_slow, 0) / f);
 }
+__attribute__((constructor)) static void vk_vcache_stats_register(void) {  // (perfmon.c's "[pc]" line)
+    extern void (*perfmon_vcache_stats)(char *out, size_t n, int frames);
+    perfmon_vcache_stats = vk_vcache_stats;
+}
 
 static int vc_pend_cmp(const void *a, const void *b) {
     uint64_t x = vc_tab[*(const uint32_t *)a].lo, y = vc_tab[*(const uint32_t *)b].lo;
