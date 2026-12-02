@@ -1,7 +1,8 @@
 """The vertex cache's table (runtime/nvn/vulkan/exec.c) against stubbed Vulkan, tools/test_vcache.c: lookups past slots
 emptied by drops and by expiry (locked and vc_quick, no duplicates), expiry never taking a range the pending submission
-draws from, buffers freed only after the submissions that read them, a dead list that grows instead of waiting for the
-GPU, and batch eviction under the budget. exec.c's own code is pasted in (no copy to drift). No GPU, no game files."""
+draws from and its age in seconds whatever the frame rate, buffers freed only after the submissions that read them, a
+dead list that grows instead of waiting for the GPU, and batch eviction under the budget. exec.c's own code is pasted
+in (no copy to drift). No GPU, no game files."""
 import os
 from pathlib import Path
 import shlex
@@ -20,12 +21,14 @@ def cut(start, end):
 
 # the table, its entries, the dead list, vc_drop; then vc_expire, vcache_lookup, vc_quick
 code = (cut('#define VC_PAGE 4096ull', '// The page tables (vc_page_gen / vc_page_gpu) exist') +
-        cut('// Ranges not drawn for VC_IDLE_FRAMES go', '// (the "[pc]" log line) the vertex cache since the last call'))
+        cut('// Ranges not drawn for a while go', '// (the "[pc]" log line) the vertex cache since the last call'))
 harness = (ROOT / 'tools/test_vcache.c').read_text(encoding='utf-8').replace('// @@exec.c@@', code)
 
 MODES = (  # (mode, its environment: the variables exec.c reads once)
-    ('probe', {'LARECOMP_VK_VC_TAB': '64', 'LARECOMP_VK_VC_IDLE': '100'}),
-    ('expire', {'LARECOMP_VK_VC_TAB': '256', 'LARECOMP_VK_VC_IDLE': '100'}),
+    ('probe', {'LARECOMP_VK_VC_TAB': '64', 'LARECOMP_VK_VC_IDLE_FRAMES': '100'}),
+    ('expire', {'LARECOMP_VK_VC_TAB': '256', 'LARECOMP_VK_VC_IDLE_FRAMES': '100'}),
+    ('seconds30', {'LARECOMP_VK_VC_TAB': '1024', 'LARECOMP_VK_VC_IDLE': '2'}),
+    ('seconds60', {'LARECOMP_VK_VC_TAB': '1024', 'LARECOMP_VK_VC_IDLE': '2'}),
     ('lifetime', {'LARECOMP_VK_VC_TAB': '8192', 'LARECOMP_VK_VC_IDLE': '0'}),
     ('evict', {'LARECOMP_VK_VC_BUDGET_MB': '64', 'LARECOMP_VK_VC_IDLE': '0'}),
 )

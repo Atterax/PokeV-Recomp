@@ -3,6 +3,8 @@
 //   probe     a range placed past a slot emptied - by a drop, by expiry - is still found, locked and by vc_quick, and no
 //             range is ever in the table twice
 //   expire    entries claimed for the pending submission never expire; idle ones do, within the configured age
+//   seconds   the age is in seconds (LARECOMP_VK_VC_IDLE): the same at 30 fps as at 60 (a fixed frame count was twice
+//             as long at 30)
 //   lifetime  buffers are freed only once the submissions that may read them are done; a long dead list (past the old
 //             fixed 1024) grows instead of waiting for the GPU (vk_wait_seq isn't defined here: a call wouldn't link)
 //   evict     batch eviction keeps the cache under its budget, and past that drops at most VC_EVICT_MAX a scan
@@ -38,6 +40,8 @@ static uint64_t pend_seq = 1, done_seq = 0, frame_no = 0;
 uint64_t vk_pending_seq(void) { return pend_seq; }
 uint64_t vk_completed_seq(void) { return done_seq; }
 uint64_t vk_frame_counter(void) { return frame_no; }
+static uint64_t clock_ns = 1, frame_ns = 1000000000ull / 60;  // (the frame clock: submit() moves it a frame on)
+uint64_t plat_now_ns(void) { return clock_ns; }
 static int failed, n_created, n_freed, n_early;
 static VkResult vmaCreateBuffer(VmaAllocator a, const VkBufferCreateInfo *bi, const VmaAllocationCreateInfo *ai, VkBuffer *b, VmaAllocation *m, void *x) {
     (void)a, (void)ai, (void)x;
@@ -93,7 +97,7 @@ static VkBuffer draw(uint64_t i, bool quick) {
     if (b->last_used < pend_seq) b->last_used = pend_seq;
     return b;
 }
-static void submit(void) { pend_seq++, frame_no++, vc_npend = 0; }  // (vc_flush's reset of the claims)
+static void submit(void) { pend_seq++, frame_no++, clock_ns += frame_ns, vc_npend = 0; }  // (vc_flush's reset of the claims)
 static void gpu_done(uint64_t s) { done_seq = s; }
 static int copies(uint64_t i) {  // entries holding range i
     int n = 0;
@@ -130,7 +134,7 @@ static int mode_probe(void) {
     expect(copies(b) == 1, "the second in the table once");
     VkBuffer ba2 = draw(a, false);  // (made again: in the hole, the first free slot)
     expect(ba2 && ba2 != ba && copies(a) == 1 && copies(b) == 1, "the first made again, each range once");
-    // expiry makes the hole: LARECOMP_VK_VC_IDLE=100 (the test's); only the first left idle
+    // expiry makes the hole: LARECOMP_VK_VC_IDLE_FRAMES=100 (the test's); only the first left idle
     submit();
     for (int k = 0; k < 120; k++) { draw(b, true), submit(); }
     frame_no += 5;
@@ -141,7 +145,7 @@ static int mode_probe(void) {
 }
 
 static int mode_expire(void) {
-    // LARECOMP_VK_VC_IDLE=100: 20 ranges; 0-9 claimed by the pending submission, 10-19 idle; 20-29 drawn lately
+    // LARECOMP_VK_VC_IDLE_FRAMES=100: 20 ranges; 0-9 claimed by the pending submission, 10-19 idle; 20-29 drawn lately
     for (uint64_t i = 0; i < 30; i++) draw(100 + i, false);
     submit();
     for (int k = 0; k < 110; k++) {
@@ -172,6 +176,22 @@ static int mode_expire(void) {
     frame_no += 2;
     draw(602, false);
     expect(!slot_of(600), "... and dropped once idle 102");
+    return failed;
+}
+
+static int mode_seconds(int fps) {
+    // LARECOMP_VK_VC_IDLE=2 (seconds), at fps frames a second: a range drawn once, new ranges every frame (the sweep)
+    frame_ns = 1000000000ull / (uint64_t)fps;
+    uint64_t next = 5000;
+    for (int k = 0; k < 130; k++) draw(next++, false), submit();  // (the frame rate measured: 60 frames or more)
+    draw(1, false), submit();
+    for (int k = 0; k < fps * 3 / 2; k++) draw(next++, false), submit();
+    char what[96];
+    snprintf(what, sizeof what, "%d fps: a range idle 1.5 s (age 2 s) kept", fps);
+    expect(slot_of(1) != NULL, what);
+    for (int k = 0; k < fps; k++) draw(next++, false), submit();
+    snprintf(what, sizeof what, "%d fps: ... and dropped by 2.5 s", fps);
+    expect(slot_of(1) == NULL, what);
     return failed;
 }
 
@@ -235,6 +255,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vc_on = 1, pt_init();  // (vcache_lookup's first-call checks, done)
     int r = !strcmp(m, "probe") ? mode_probe() : !strcmp(m, "expire") ? mode_expire() : !strcmp(m, "lifetime") ? mode_lifetime()
+          : !strcmp(m, "seconds30") ? mode_seconds(30) : !strcmp(m, "seconds60") ? mode_seconds(60)
           : !strcmp(m, "evict") ? mode_evict() : (printf("mode?\n"), 1);
     printf("%s: %s\n", m, r ? "FAILED" : "all checks passed");
     return r != 0;

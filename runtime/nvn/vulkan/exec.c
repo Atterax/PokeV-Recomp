@@ -6318,26 +6318,42 @@ static void vc_mark_sbufs(int stage) {
     }
 }
 
-// Ranges not drawn for VC_IDLE_FRAMES go, a slice of the table a frame (when a new range is made: under the workers'
-// lock like the rest of vcache_lookup). Nothing dropped a range but a full table or the budget, so the ranges of every
-// place passed piled up - a player's tour filled 32768 in under 3 minutes (565 MB, under the budget), and standing still
-// at the end ~117 ranges a frame drawn every frame were dropped and made again (each a new buffer copied whole), the
-// workers' lookups going the locked way: a draw 2.8 -> 3.3 us at a Pokemon Center against the same spot just loaded.
-// LARECOMP_VK_VC_IDLE=<frames>: the age (1800: 30 s at 60 fps - a place looked at again soon keeps its ranges; at
-// ~200 new ranges a second on a tour that is ~6000 live, a fifth of the table); 0: never, as before.
+// Ranges not drawn for a while go (LARECOMP_VK_VC_IDLE=<s>, 30), a slice of the table a frame (when a new range is
+// made: under the workers' lock like the rest of vcache_lookup). Nothing dropped a range but a full table or the
+// budget, so the ranges of every place passed piled up - a player's tour filled 32768 in under 3 minutes (565 MB, under
+// the budget), and standing still at the end ~117 ranges a frame drawn every frame were dropped and made again (each a
+// new buffer copied whole), the workers' lookups going the locked way: a draw 2.8 -> 3.3 us at a Pokemon Center
+// against the same spot just loaded. 30 s: a place looked at again soon keeps its ranges; at ~200 new ranges a second
+// on a tour that is ~6000 live, a fifth of the table. The entries keep the frame they were drawn in (vc_claim: no clock
+// read per draw), so the age is turned into frames at the frame rate measured here - 30 s at 30 fps as at 60, not the
+// 60 s a fixed 1800 frames was at 30. LARECOMP_VK_VC_IDLE_FRAMES=<n>: the age in frames instead (tests); either 0: never.
 #define VC_SWEEP 2048
 static void vc_expire(uint64_t pend) {
-    static long idle = -1;
-    if (idle < 0) idle = getenv("LARECOMP_VK_VC_IDLE") ? atol(getenv("LARECOMP_VK_VC_IDLE")) : 1800;
-    static uint32_t last_frame, cursor;
+    static long idle = -2;  // (frames; -1: from the seconds)
+    static double idle_s, spf = 1.0 / 60;  // (seconds a frame: measured over 60 frames or more)
+    if (idle == -2) {
+        idle_s = getenv("LARECOMP_VK_VC_IDLE") ? atof(getenv("LARECOMP_VK_VC_IDLE")) : 30.0;
+        idle = getenv("LARECOMP_VK_VC_IDLE_FRAMES") ? atol(getenv("LARECOMP_VK_VC_IDLE_FRAMES")) : idle_s > 0 ? -1 : 0;
+    }
+    static uint32_t last_frame, cursor, f0;
+    static uint64_t t0;
     uint32_t f = (uint32_t)vk_frame_counter();
-    if (!idle || f == last_frame || f < (uint32_t)idle) return;
+    if (!idle || f == last_frame) return;
     last_frame = f;
+    uint32_t age = (uint32_t)idle;
+    if (idle < 0) {
+        uint64_t t = plat_now_ns();
+        if (!t0) t0 = t, f0 = f;
+        else if (f - f0 >= 60) spf = (double)(t - t0) / 1e9 / (f - f0), t0 = t, f0 = f;
+        double a = idle_s / spf;
+        age = a < 1 ? 1 : a > 1e9 ? 1000000000u : (uint32_t)a;
+    }
+    if (f < age) return;
     uint32_t n = vc_mask() + 1;
     int dropped = 0;
     for (uint32_t k = 0; k < VC_SWEEP && k < n && dropped < 256; k++, cursor = (cursor + 1) & (n - 1)) {
         VcEnt *c = &vc_tab[cursor];
-        if (c->buf && c->used_seq < pend && f - c->used_frame > (uint32_t)idle && vc_drop(c)) dropped++;
+        if (c->buf && c->used_seq < pend && f - c->used_frame > age && vc_drop(c)) dropped++;
     }
 }
 static int cmp_age(const void *a, const void *b) {  // (vcache_lookup's batch eviction: oldest first)
