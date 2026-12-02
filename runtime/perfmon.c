@@ -533,7 +533,7 @@ void perfmon_snapshot(PerfStats *out) {
 // find where it lost frames: the fps with its 1% low and worst frame, the time per frame the GPU, the render thread and
 // the game's presenting thread spent (which one held the frame back), the machine (CPU / RAM / GPU load, heat, power,
 // clocks, video memory: the overlay's sampler, kept running at a 5 s pace for this) and where the camera was (the
-// lighting pass's camera position, world units; perfmon_set_camera). Read by pokev-trabajo/monitor/resumen.py.
+// lighting pass's camera position, world units; perfmon_set_camera).
 static float g_cam[3];
 static uint64_t g_cam_frame;
 void perfmon_set_camera(const float *pos, uint64_t frame) {
@@ -551,9 +551,12 @@ static int cmp_float_desc(const void *a, const void *b) {
 enum { FT_MAX = 64 };
 static struct { void *h; uint64_t prev; char label[48]; } g_ft[FT_MAX];
 static int g_ft_n;
+// (the set is rebuilt on the "perf line" thread while the frame's thread samples it: g_ft_mu around both)
+static pthread_mutex_t g_ft_mu = PTHREAD_MUTEX_INITIALIZER;
 void perfmon_slow_threads(char *out, size_t n) {
     struct { int i; double ms; } top[4];
     int nt = 0;
+    pthread_mutex_lock(&g_ft_mu);
     for (int i = 0; i < g_ft_n; i++) {
         uint64_t c = plat_thread_open_cpu_ns(g_ft[i].h);
         double ms = c >= g_ft[i].prev ? (c - g_ft[i].prev) / 1e6 : 0;
@@ -566,13 +569,14 @@ void perfmon_slow_threads(char *out, size_t n) {
         memmove(&top[at + 1], &top[at], (size_t)(nt - 1 - at) * sizeof *top);
         top[at].i = i, top[at].ms = ms;
     }
-    if (!out) return;
+    if (!out) { pthread_mutex_unlock(&g_ft_mu); return; }
     out[0] = 0;
     size_t len = 0;
     for (int k = 0; k < nt && len < n; k++) {
         int w = snprintf(out + len, n - len, "%s%s %.0f", k ? ", " : "", g_ft[top[k].i].label, top[k].ms);
         if (w > 0) len += (size_t)w;
     }
+    pthread_mutex_unlock(&g_ft_mu);
 }
 
 // a game thread's waits per frame as " +wait 4.8 (address 3.1, render queue 1.2)": the total and its two longest kinds
@@ -589,41 +593,29 @@ static void wait_text(char *buf, size_t sz, double wait, const double *wk) {
     else snprintf(buf, sz, " +wait %.1f (%s)", wait, kw_name[k1]);
 }
 
-void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t render_ns, uint64_t game_ns) {
-    static double iv;
-    if (g_log_on < 0) {
-        const char *e = getenv("LARECOMP_PC_LOG");
-        iv = e ? atof(e) : 10.0;
-        g_log_on = iv > 0;
-        if (g_log_on) {
-            pthread_mutex_lock(&g_lock);
-            g_smp.want = 1;
-            if (!g_smp.alive) {
-                machine_clear(&g_stats);
-                g_smp.alive = (pthread_create(&g_smp.thread, NULL, sampler_thread, NULL) == 0);
-                if (g_smp.alive) pthread_detach(g_smp.thread);
-            }
-            pthread_mutex_unlock(&g_lock);
-        }
-    }
-    if (!g_log_on) return;
-    enum { MAXF = 4096 };
-    static float ft[MAXF];
-    static int nf;
-    static uint64_t t0, prev, gpu0, ren0, game0, cam_seen;
+// The "[pc]" line's own work, on a thread of its own ("perf line"): every 10 s it snapshots every thread of the system
+// (plat_threads_cpu: CreateToolhelp32Snapshot, then each of the game's ~150 opened), reads the game's thread labels
+// and waits, may start a profile, and writes the line. On the frame's own thread (vk_frame_end) that cost a frame its
+// vsync every 10 s: at 30 fps on a 60 Hz display, an image shown for 50 ms and the next for 17 - a still character's
+// frame-time graph never flat (2026-12-01; gone with LARECOMP_PC_LOG=0). The frame's thread now only notes its frame
+// times and hands them over (a line still being written when the next is due: that one is left out).
+typedef struct {
+    double t, target_fps, span;
+    uint64_t gpu_ns, render_ns, game_ns, now, gpu0, ren0, game0;
+    int nf;
+    float ft[4096];
+} PcJob;
+static void pc_line(PcJob *J) {
+    double t = J->t, target_fps = J->target_fps, span = J->span;
+    uint64_t gpu_ns = J->gpu_ns, render_ns = J->render_ns, game_ns = J->game_ns, now = J->now;
+    uint64_t gpu0 = J->gpu0, ren0 = J->ren0, game0 = J->game0;
+    int nf = J->nf;
+    float *ft = J->ft;
+    (void)now;
+    static uint64_t cam_seen;
 #ifdef _WIN32
     static uint64_t idle0, kern0, user0, proc0;
 #endif
-    uint64_t now = now_ns();
-    if (!t0) {
-        t0 = prev = now, gpu0 = gpu_ns, ren0 = render_ns, game0 = game_ns;
-        return;
-    }
-    if (nf < MAXF) ft[nf++] = (float)((now - prev) / 1e6);
-    prev = now;
-    double span = (now - t0) / 1e9;
-    if (span < iv || !nf) return;
-
     double frame_ms = span * 1000.0 / nf;
     qsort(ft, (size_t)nf, sizeof *ft, cmp_float_desc);
     float worst = ft[0], p99 = ft[nf / 100];  // (the 1% low: the frame time 1% of frames were slower than)
@@ -691,6 +683,7 @@ void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t re
     }
     // the threads the "[slow]" line samples every frame (perfmon_slow_threads): the game's, ours that have a name, and
     // any other that worked since the last line - kept open until the next line
+    pthread_mutex_lock(&g_ft_mu);
     for (int i = 0; i < g_ft_n; i++) plat_thread_close(g_ft[i].h);
     g_ft_n = 0;
     for (int i = 0; i < ntcur && g_ft_n < FT_MAX; i++) {
@@ -701,13 +694,14 @@ void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t re
         bool game = kernel_thread_label(tcur[i].tid, lab, sizeof lab);
         if (!game && !tcur[i].name[0] && d < 0.2) continue;
         if (!game) snprintf(lab, sizeof lab, "%s", tcur[i].name[0] ? tcur[i].name : "other");
-        if (!strcmp(lab, "perf sampler")) continue;
+        if (!strcmp(lab, "perf sampler") || !strcmp(lab, "perf line")) continue;
         void *h = plat_thread_open(tcur[i].tid);
         if (!h) continue;
         g_ft[g_ft_n].h = h, g_ft[g_ft_n].prev = plat_thread_open_cpu_ns(h);
         snprintf(g_ft[g_ft_n].label, sizeof g_ft[g_ft_n].label, "%s", lab);
         g_ft_n++;
     }
+    pthread_mutex_unlock(&g_ft_mu);
     memcpy(tprev, tcur, (size_t)ntcur * sizeof *tcur);
     ntprev = ntcur;
     // what held the frame back, from the median frame (a few hitches don't move it: they are counted apart): none when
@@ -770,15 +764,16 @@ void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t re
     // the render profile: while the render thread works 12 ms a frame or more (a town; the "[pc]" line's own render
     // figure), its call stacks for 8 s into logs/perfiles/render-<session start>-t<seconds>.txt, at most 4 a session,
     // 45 s apart - the same spot early and late in a session shows what got dearer per draw after a tour (2026-11-27:
-    // 2.8 us a draw at a Pokémon Center just loaded, 3.4 after a tour through the map). tools: pokev-trabajo/render.
-    // LARECOMP_PC_PROFILE=0: off. The last 40 profiles are kept.
+    // 2.8 us a draw at a Pokémon Center just loaded, 3.4 after a tour through the map). Off unless
+    // LARECOMP_PC_PROFILE=1 (with the game's, below): sampling stops and resumes the threads thousands of times in
+    // those 8 s, and the files grow (~3 MB each). The last 40 profiles are kept.
     {
         static int on = -1, taken;
         static double last = -1e9;
         static char stamp[32];
         if (on < 0) {
             const char *e = getenv("LARECOMP_PC_PROFILE");
-            on = !e || atoi(e) != 0;
+            on = e && atoi(e) != 0;
             time_t now0 = time(NULL);
             struct tm tm0;
             if (localtime_r(&now0, &tm0)) strftime(stamp, sizeof stamp, "%Y-%m-%d_%H-%M-%S", &tm0);
@@ -812,7 +807,7 @@ void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t re
     // logs/perfiles/juego-<session start>-t<seconds>[-ref].txt - once at 60 fps as the reference, and on slow
     // stretches (the median frame over the target: steady, not hitches) up to 3 a session, 60 s apart. A player's
     // tour at 51 fps in a town had the render thread waiting for work 8 % of the frame: the game's own chain set the
-    // frame time (2026-11-30). tools: pokev-trabajo/juego/perfil.py. LARECOMP_PC_PROFILE=0: off (with the render's).
+    // frame time (2026-11-30). Off unless LARECOMP_PC_PROFILE=1 (with the render's).
     {
         static int on = -1, slow_taken;
         static bool ref_taken;
@@ -820,7 +815,7 @@ void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t re
         static char stamp[32];
         if (on < 0) {
             const char *e = getenv("LARECOMP_PC_PROFILE");
-            on = !e || atoi(e) != 0;
+            on = e && atoi(e) != 0;
             time_t now0 = time(NULL);
             struct tm tm0;
             if (localtime_r(&now0, &tm0)) strftime(stamp, sizeof stamp, "%Y-%m-%d_%H-%M-%S", &tm0);
@@ -854,6 +849,73 @@ void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t re
     LOG("[pc] t=%.0f %.1f fps (median %.1f ms, 1%% low %.1f, worst %.0f ms, %d hitches) | per frame %.1f ms: GPU %.1f, render %.1f,"
         " present thread %.1f -> limit: %s | threads ms/frame: %s | %s | %s\n", t, fps, median, p99 > 0 ? 1000.0 / p99 : 0, worst,
         hitches, frame_ms, g, r, m, lim, thr[0] ? thr : "-", mach, cam);
+}
+static PcJob pc_job;
+static pthread_mutex_t pc_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pc_cv = PTHREAD_COND_INITIALIZER;
+static int pc_pending, pc_started;
+static void *pc_thread(void *unused) {
+    (void)unused;
+    { extern void plat_thread_name(const char *); plat_thread_name("perf line"); }
+    pthread_mutex_lock(&pc_mu);
+    for (;;) {
+        while (!pc_pending) pthread_cond_wait(&pc_cv, &pc_mu);
+        pthread_mutex_unlock(&pc_mu);
+        pc_line(&pc_job);
+        pthread_mutex_lock(&pc_mu);
+        pc_pending = 0;
+    }
+    return NULL;
+}
+
+void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t render_ns, uint64_t game_ns) {
+    static double iv;
+    if (g_log_on < 0) {
+        const char *e = getenv("LARECOMP_PC_LOG");
+        iv = e ? atof(e) : 10.0;
+        g_log_on = iv > 0;
+        if (g_log_on) {
+            pthread_mutex_lock(&g_lock);
+            g_smp.want = 1;
+            if (!g_smp.alive) {
+                machine_clear(&g_stats);
+                g_smp.alive = (pthread_create(&g_smp.thread, NULL, sampler_thread, NULL) == 0);
+                if (g_smp.alive) pthread_detach(g_smp.thread);
+            }
+            pthread_mutex_unlock(&g_lock);
+        }
+    }
+    if (!g_log_on) return;
+    enum { MAXF = 4096 };
+    static float ft[MAXF];
+    static int nf;
+    static uint64_t t0, prev, gpu0, ren0, game0;
+    uint64_t now = now_ns();
+    if (!t0) {
+        t0 = prev = now, gpu0 = gpu_ns, ren0 = render_ns, game0 = game_ns;
+        return;
+    }
+    if (nf < MAXF) ft[nf++] = (float)((now - prev) / 1e6);
+    prev = now;
+    double span = (now - t0) / 1e9;
+    if (span < iv || !nf) return;
+
+    pthread_mutex_lock(&pc_mu);
+    if (!pc_started) {
+        pthread_t th;
+        pc_started = pthread_create(&th, NULL, pc_thread, NULL) == 0 ? 1 : -1;
+        if (pc_started > 0) pthread_detach(th);
+    }
+    if (pc_started > 0 && !pc_pending) {
+        PcJob *J = &pc_job;
+        J->t = t, J->target_fps = target_fps, J->span = span, J->now = now;
+        J->gpu_ns = gpu_ns, J->render_ns = render_ns, J->game_ns = game_ns, J->gpu0 = gpu0, J->ren0 = ren0, J->game0 = game0;
+        J->nf = nf < 4096 ? nf : 4096;
+        memcpy(J->ft, ft, (size_t)J->nf * sizeof *ft);
+        pc_pending = 1;
+        pthread_cond_signal(&pc_cv);
+    }
+    pthread_mutex_unlock(&pc_mu);
     nf = 0;
     t0 = now, gpu0 = gpu_ns, ren0 = render_ns, game0 = game_ns;
 }

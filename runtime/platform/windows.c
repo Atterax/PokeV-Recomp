@@ -755,7 +755,7 @@ bool plat_profile_focus(double dur, const char *path) {
 // (MainThread, its job threads...) for dur s into path, ~1 kHz each, on a thread of its own. Lines: "M <base> <size>
 // <module>", "T <tid> <label>", "S <tid> <rip> <caller> ..." (innermost first; a thread waiting in the system has its
 // system frames first), and "F <address> <game function>+<offset>" for each address in the game code (rt_host_fn_name:
-// the guest function, f_<its address>) - read by pokev-trabajo/juego/perfil.py. false while one runs.
+// the guest function, f_<its address>). false while one runs.
 static volatile LONG g_gprof_busy;
 typedef struct { double dur; int n; DWORD tid[8]; char label[8][48]; char path[260]; } GProfJob;
 static DWORD WINAPI gprof_main(void *arg) {
