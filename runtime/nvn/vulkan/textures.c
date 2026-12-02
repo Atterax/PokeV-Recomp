@@ -321,6 +321,7 @@ void vk_collect_dead(void) {
     for (int i = 0; i < ndead; i++) {
         if (dead[i].seq > done) { dead[k++] = dead[i]; continue; }
         if (dead[i].view) vkDestroyImageView(g_vk.dev, dead[i].view, NULL);
+        else if (dead[i].buf && !dead[i].bmem) vmaDestroyBuffer(g_vk.vma, dead[i].buf, dead[i].mem);  // (VMA: HD uploads)
         else if (dead[i].buf) { vkDestroyBuffer(g_vk.dev, dead[i].buf, NULL); vkFreeMemory(g_vk.dev, dead[i].bmem, NULL); }
         else vmaDestroyImage(g_vk.vma, dead[i].img, dead[i].mem);
     }
@@ -747,69 +748,87 @@ static bool hd_replace(NvnTexture *t, TexBackend *b, uint64_t h) {
 
 // A .dds pack texture: block-compressed, every mip level in the file (DX10 header: BC7 / BC1 / BC3, sRGB or not; or
 // the legacy DXT1 / DXT5 codes)
-static bool hd_load_dds(NvnTexture *t, TexBackend *b, uint64_t h, const char *path) {
+// the file's bytes (malloc'd; NULL: none / unreadable): on the render thread or a pack reader (below)
+static uint8_t *hd_read_file(const char *path, long *len_out) {
     FILE *f = fopen(path, "rb");
-    if (!f) return false;
+    if (!f) return NULL;
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
     fseek(f, 0, SEEK_SET);
     uint8_t *d = len > 148 ? malloc(len) : NULL;
-    bool ok = d && fread(d, 1, len, f) == (size_t)len && !memcmp(d, "DDS ", 4);
+    bool ok = d && fread(d, 1, len, f) == (size_t)len;
     fclose(f);
-    if (!ok) { free(d); LOG("[tex] %s: not a DDS file\n", path); return false; }
-    uint32_t hh, w, levels, fourcc, dxgi = 0;
-    memcpy(&hh, d + 12, 4);
-    memcpy(&w, d + 16, 4);
-    memcpy(&levels, d + 28, 4);
+    if (!ok) { free(d); return NULL; }
+    *len_out = len;
+    return d;
+}
+
+static bool hd_dds_upload(NvnTexture *t, TexBackend *b, uint64_t h, const char *path, uint8_t *d, long len);
+static bool hd_load_dds(NvnTexture *t, TexBackend *b, uint64_t h, const char *path) {
+    long len = 0;
+    uint8_t *d = hd_read_file(path, &len);
+    return d && hd_dds_upload(t, b, h, path, d, len);
+}
+
+// A .dds pack texture's layout (its header: the first 148 bytes, len the file's)
+typedef struct { VkFormat vf; uint32_t w, h, levels, bpb; uint64_t off, total; } HdDds;
+static bool hd_dds_parse(const uint8_t *d, long len, HdDds *o, const char *path) {
+    if (len <= 148 || memcmp(d, "DDS ", 4)) { LOG("[tex] %s: not a DDS file\n", path); return false; }
+    uint32_t fourcc, dxgi = 0;
+    memcpy(&o->h, d + 12, 4);
+    memcpy(&o->w, d + 16, 4);
+    memcpy(&o->levels, d + 28, 4);
     memcpy(&fourcc, d + 84, 4);
-    size_t off = 128;
-    if (!memcmp(&fourcc, "DX10", 4)) { memcpy(&dxgi, d + 128, 4); off = 148; }
+    o->off = 128, o->bpb = 16;
+    if (!memcmp(&fourcc, "DX10", 4)) { memcpy(&dxgi, d + 128, 4); o->off = 148; }
     else if (!memcmp(&fourcc, "DXT1", 4)) dxgi = 71;
     else if (!memcmp(&fourcc, "DXT5", 4)) dxgi = 77;
-    VkFormat vf;
-    uint32_t bpb = 16;
     switch (dxgi) {
-    case 98: vf = VK_FORMAT_BC7_UNORM_BLOCK; break;
-    case 99: vf = VK_FORMAT_BC7_SRGB_BLOCK; break;
-    case 71: vf = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; bpb = 8; break;
-    case 72: vf = VK_FORMAT_BC1_RGBA_SRGB_BLOCK; bpb = 8; break;
-    case 77: vf = VK_FORMAT_BC3_UNORM_BLOCK; break;
-    case 78: vf = VK_FORMAT_BC3_SRGB_BLOCK; break;
-    default: free(d); LOG("[tex] %s: unsupported DDS format %u\n", path, dxgi); return false;
+    case 98: o->vf = VK_FORMAT_BC7_UNORM_BLOCK; break;
+    case 99: o->vf = VK_FORMAT_BC7_SRGB_BLOCK; break;
+    case 71: o->vf = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; o->bpb = 8; break;
+    case 72: o->vf = VK_FORMAT_BC1_RGBA_SRGB_BLOCK; o->bpb = 8; break;
+    case 77: o->vf = VK_FORMAT_BC3_UNORM_BLOCK; break;
+    case 78: o->vf = VK_FORMAT_BC3_SRGB_BLOCK; break;
+    default: LOG("[tex] %s: unsupported DDS format %u\n", path, dxgi); return false;
     }
-    if (!levels) levels = 1;
-    uint64_t total = 0;
-    for (uint32_t lv = 0; lv < levels; lv++) {
-        uint32_t lw = w >> lv ? w >> lv : 1, lh = hh >> lv ? hh >> lv : 1;
-        total += (uint64_t)((lw + 3) / 4) * ((lh + 3) / 4) * bpb;
+    if (!o->levels) o->levels = 1;
+    o->total = 0;
+    for (uint32_t lv = 0; lv < o->levels; lv++) {
+        uint32_t lw = o->w >> lv ? o->w >> lv : 1, lh = o->h >> lv ? o->h >> lv : 1;
+        o->total += (uint64_t)((lw + 3) / 4) * ((lh + 3) / 4) * o->bpb;
     }
-    if (off + total > (uint64_t)len) { free(d); LOG("[tex] %s: truncated\n", path); return false; }
+    if (o->off + o->total > (uint64_t)len) { LOG("[tex] %s: truncated\n", path); return false; }
+    return true;
+}
+
+static bool hd_dds_image(const HdDds *o, VkImage *img, VmaAllocation *mem) {  // (any thread: VMA is thread-safe here)
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
-                            .imageType = VK_IMAGE_TYPE_2D, .format = vf, .extent = {w, hh, 1}, .mipLevels = levels,
+                            .imageType = VK_IMAGE_TYPE_2D, .format = o->vf, .extent = {o->w, o->h, 1}, .mipLevels = o->levels,
                             .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    VkImage img;
-    VmaAllocation mem;
-    if (vmaCreateImage(g_vk.vma, &ci, &ai, &img, &mem, NULL) != VK_SUCCESS) { free(d); return false; }
+    return vmaCreateImage(g_vk.vma, &ci, &ai, img, mem, NULL) == VK_SUCCESS;
+}
+
+// The texture's image becomes img (its levels copied from src at src_off, as the file holds them): render thread
+static void hd_dds_install(NvnTexture *t, TexBackend *b, uint64_t h, const HdDds *o, VkImage img, VmaAllocation mem,
+                           VkBuffer src, uint64_t src_off) {
     destroy_image(b);
-    b->image = img, b->mem = mem, b->format = vf;
-    b->width = w, b->height = hh, b->depth = 1, b->layers = 1, b->levels = levels, b->samples = 1;
+    b->image = img, b->mem = mem, b->format = o->vf;
+    b->width = o->w, b->height = o->h, b->depth = 1, b->layers = 1, b->levels = o->levels, b->samples = 1;
     b->aspect = VK_IMAGE_ASPECT_COLOR_BIT, b->base_type = VK_IMAGE_VIEW_TYPE_2D, b->astc_bw = b->astc_bh = 0;
-    b->hd = true, b->sx = (float)w / (float)t->width, b->sy = (float)hh / (float)t->height;
+    b->hd = true, b->sx = (float)o->w / (float)t->width, b->sy = (float)o->h / (float)t->height;
     VkCommandBuffer cb = vk_upload_cmd();
     vk_image_init_layout(cb, img, VK_IMAGE_ASPECT_COLOR_BIT);
-    VkSpan sp = vk_transient(total, 16);
-    memcpy(sp.ptr, d + off, total);
-    free(d);
     uint64_t at = 0;
-    for (uint32_t lv = 0; lv < levels; lv++) {
-        uint32_t lw = w >> lv ? w >> lv : 1, lh = hh >> lv ? hh >> lv : 1;
-        VkBufferImageCopy rg = {.bufferOffset = sp.off + at, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, 0, 1},
+    for (uint32_t lv = 0; lv < o->levels; lv++) {
+        uint32_t lw = o->w >> lv ? o->w >> lv : 1, lh = o->h >> lv ? o->h >> lv : 1;
+        VkBufferImageCopy rg = {.bufferOffset = src_off + at, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, 0, 1},
                                 .imageExtent = {lw, lh, 1}};
-        rec_CmdCopyBufferToImage(cb, sp.buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
-        at += (uint64_t)((lw + 3) / 4) * ((lh + 3) / 4) * bpb;
+        rec_CmdCopyBufferToImage(cb, src, img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+        at += (uint64_t)((lw + 3) / 4) * ((lh + 3) / 4) * o->bpb;
     }
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -817,8 +836,203 @@ static bool hd_load_dds(NvnTexture *t, TexBackend *b, uint64_t h, const char *pa
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
     rec_CmdPipelineBarrier2(cb, &di);
     static int n;
-    if (n++ < 20) LOG("[tex] HD %016llx: %ux%u (%u levels) for %ux%u\n", (unsigned long long)h, w, hh, levels, t->width, t->height);
+    if (n++ < 20)
+        LOG("[tex] HD %016llx: %ux%u (%u levels) for %ux%u\n", (unsigned long long)h, o->w, o->h, o->levels, t->width, t->height);
+}
+
+// d: the file's bytes (taken: freed here). On the spot: LARECOMP_TEX_HD_ASYNC=0, and the readers' fallbacks.
+static bool hd_dds_upload(NvnTexture *t, TexBackend *b, uint64_t h, const char *path, uint8_t *d, long len) {
+    HdDds o;
+    VkImage img;
+    VmaAllocation mem;
+    if (!hd_dds_parse(d, len, &o, path) || !hd_dds_image(&o, &img, &mem)) { free(d); return false; }
+    VkSpan sp = vk_transient(o.total, 16);
+    memcpy(sp.ptr, d + o.off, o.total);
+    free(d);
+    hd_dds_install(t, b, h, &o, img, mem, sp.buf, sp.off);
     return true;
+}
+
+// ---- pack files read ahead on threads of their own ("hd reader")
+// A pack texture was read from disk (a 2048 x 2048 BC7 with its mips: 5.6 MB), copied twice and its image made on
+// the render thread as the game uploaded the texture: a player's tour with the whole game's pack had the render
+// thread at 42 ms on average in its slow frames, 16 without the pack (the HD textures of a load: ~1.4 s of it). Now
+// the upload asks for the file and uploads the game's own image as if there were no pack; two readers read the file
+// straight into an upload buffer of its own and make its image, and between frames (hd_frame, from the present) the
+// textures waiting for it get that image and its copy, at most HD_FRAME_BYTES of them a frame (and at most
+// HD_AHEAD_BYTES read ahead: host memory). A texture can so show the game's image for a frame or a few. A file
+// already read (another texture with the same contents asked for it) is used on the spot.
+// LARECOMP_TEX_HD_ASYNC=0: read on the render thread as before.
+enum { HD_READERS = 2, HD_FRAME_BYTES = 48 << 20, HD_AHEAD_BYTES = 256 << 20 };
+typedef struct HdRead {
+    uint64_t h;
+    char path[80];
+    HdDds o;
+    VkBuffer buf;  // (the file's levels, as the file holds them; destroyed once the copies that read it are done)
+    VmaAllocation buf_mem;
+    VkImage img;  // (made by the reader for the first texture; another one makes its own)
+    VmaAllocation img_mem;
+    bool copied;  // (a copy was recorded from buf)
+    int state, refs;  // (state 0 queued, 1 being read, 2 read, 3 failed; refs: the textures waiting for it)
+    struct HdRead *next;
+} HdRead;
+static pthread_mutex_t hdr_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t hdr_cv = PTHREAD_COND_INITIALIZER;
+static HdRead *hdr_list;  // (every read asked for and not yet done with)
+static uint64_t hdr_ahead;  // (bytes read and not yet given to their textures)
+typedef struct { NvnTexture *t; HdRead *r; } HdWait;  // (render thread only)
+static HdWait *hd_wait;
+static int hd_wait_n, hd_wait_cap, hd_async = -1;
+static uint64_t hd_async_n, hd_async_bytes;  // (stats: HD images given between frames)
+static uint64_t hd_rt_ns, hd_rt_n;  // (stats: the render thread's time on HD images, either way: "[tex] HD ..." lines)
+
+// the file into an upload buffer and its image made (no hdr_mu held)
+static bool hd_read_dds(HdRead *r) {
+    FILE *f = fopen(r->path, "rb");
+    if (!f) return false;
+    uint8_t hdr[148];
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    bool ok = len > 148 && fread(hdr, 1, sizeof hdr, f) == sizeof hdr && hd_dds_parse(hdr, len, &r->o, r->path);
+    if (ok) {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = r->o.total,
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO,
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                               VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info;
+        ok = vmaCreateBuffer(g_vk.vma, &bi, &ai, &r->buf, &r->buf_mem, &info) == VK_SUCCESS;
+        if (ok) {
+            ok = fseek(f, (long)r->o.off, SEEK_SET) == 0 && fread(info.pMappedData, 1, r->o.total, f) == r->o.total;
+            if (ok) vmaFlushAllocation(g_vk.vma, r->buf_mem, 0, VK_WHOLE_SIZE);
+            ok = ok && hd_dds_image(&r->o, &r->img, &r->img_mem);
+            if (!ok) vmaDestroyBuffer(g_vk.vma, r->buf, r->buf_mem), r->buf = VK_NULL_HANDLE;
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+static void *hd_reader(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&hdr_mu);
+    for (;;) {
+        HdRead *r = hdr_list;
+        while (r && r->state != 0) r = r->next;
+        if (!r || hdr_ahead >= HD_AHEAD_BYTES) { pthread_cond_wait(&hdr_cv, &hdr_mu); continue; }
+        r->state = 1;
+        pthread_mutex_unlock(&hdr_mu);
+        bool ok = hd_read_dds(r);
+        pthread_mutex_lock(&hdr_mu);
+        r->state = ok ? 2 : 3;
+        if (ok) hdr_ahead += r->o.total;
+    }
+    return NULL;
+}
+
+static bool hd_async_on(void) {
+    if (hd_async < 0) {
+        const char *e = ENV("LARECOMP_TEX_HD_ASYNC");
+        hd_async = !e || atoi(e) != 0;
+        for (int i = 0; hd_async && i < HD_READERS; i++) {
+            pthread_t th;
+            if (pthread_create(&th, NULL, hd_reader, NULL)) { hd_async = 0; break; }
+            pthread_detach(th);
+        }
+    }
+    return hd_async;
+}
+
+// (hdr_mu held; render thread) a read done with: its image (unused) and buffer go, after the copies from it
+static void hd_read_free(HdRead *r) {
+    for (HdRead **p = &hdr_list; *p; p = &(*p)->next)
+        if (*p == r) { *p = r->next; break; }
+    if (r->state == 2) hdr_ahead -= r->o.total;
+    if (r->img) vmaDestroyImage(g_vk.vma, r->img, r->img_mem);
+    if (r->buf && r->copied) defer((Dead){.buf = r->buf, .mem = r->buf_mem});
+    else if (r->buf) vmaDestroyBuffer(g_vk.vma, r->buf, r->buf_mem);
+    free(r);
+    pthread_cond_broadcast(&hdr_cv);  // (room read ahead again)
+}
+
+// (hdr_mu held; render thread) the texture's image from a read file
+static bool hd_read_install(NvnTexture *t, TexBackend *b, HdRead *r) {
+    VkImage img = r->img;
+    VmaAllocation mem = r->img_mem;
+    if (img) r->img = VK_NULL_HANDLE;
+    else if (!hd_dds_image(&r->o, &img, &mem)) return false;
+    hd_dds_install(t, b, r->h, &r->o, img, mem, r->buf, 0);
+    r->copied = true;
+    return true;
+}
+
+// The upload found the texture in the pack: true if it got its HD image now (the file already read for another
+// texture), false if it's to upload the game's own image for now (asked for: hd_frame gives it the HD one when read).
+static bool hd_replace_async(NvnTexture *t, TexBackend *b, uint64_t h) {
+    pthread_mutex_lock(&hdr_mu);
+    HdRead *r = hdr_list;
+    while (r && r->h != h) r = r->next;
+    if (r && r->state == 2) {
+        bool ok = hd_read_install(t, b, r);
+        if (r->refs <= 0) hd_read_free(r);
+        pthread_mutex_unlock(&hdr_mu);
+        return ok;
+    }
+    if (r && r->state == 3) { pthread_mutex_unlock(&hdr_mu); return hd_replace(t, b, h); }  // (no .dds: a .png)
+    for (int i = 0; i < hd_wait_n; i++)
+        if (hd_wait[i].t == t && hd_wait[i].r->h == h) { pthread_mutex_unlock(&hdr_mu); return false; }
+    if (!r) {
+        r = calloc(1, sizeof *r);
+        if (!r) { pthread_mutex_unlock(&hdr_mu); return hd_replace(t, b, h); }
+        r->h = h;
+        snprintf(r->path, sizeof r->path, "%s/%016llx.dds", hd_find(h)->dir, (unsigned long long)h);
+        r->next = hdr_list, hdr_list = r;
+        pthread_cond_signal(&hdr_cv);
+    }
+    r->refs++;
+    if (hd_wait_n == hd_wait_cap) {
+        hd_wait_cap = hd_wait_cap ? hd_wait_cap * 2 : 256;
+        hd_wait = realloc(hd_wait, hd_wait_cap * sizeof *hd_wait);
+    }
+    hd_wait[hd_wait_n++] = (HdWait){t, r};
+    pthread_mutex_unlock(&hdr_mu);
+    return false;
+}
+
+// Between frames (device.c backend_present_now, through vk_texdump_process): the textures whose files are read get
+// their HD image, if they still hold those contents (not rewritten by the game, not switched to Original meanwhile).
+static void hd_frame(void) {
+    if (!hd_wait_n) return;
+    uint64_t bytes = 0;
+    int k = 0;
+    pthread_mutex_lock(&hdr_mu);
+    for (int i = 0; i < hd_wait_n; i++) {
+        HdWait w = hd_wait[i];
+        HdRead *r = w.r;
+        if (r->state < 2 || (r->state == 2 && bytes >= HD_FRAME_BYTES)) { hd_wait[k++] = w; continue; }
+        TexBackend *b = w.t ? w.t->backend : NULL;
+        bool want = b && hd_on > 0 && !b->hd && !b->dynamic && b->data_hash == r->h && hd_candidate(w.t, b);
+        r->refs--;
+        if (want && r->state == 2) {
+            uint64_t t0 = SDL_GetTicksNS();
+            if (hd_read_install(w.t, b, r)) hd_async_n++, hd_async_bytes += r->o.total, bytes += r->o.total;
+            hd_rt_ns += SDL_GetTicksNS() - t0, hd_rt_n++;
+        } else if (want && r->state == 3) {
+            pthread_mutex_unlock(&hdr_mu);
+            hd_replace(w.t, b, r->h);  // (no .dds: the .png, on the spot)
+            pthread_mutex_lock(&hdr_mu);
+        }
+        if (r->refs <= 0) hd_read_free(r);
+    }
+    hd_wait_n = k;
+    pthread_mutex_unlock(&hdr_mu);
+    static uint64_t logged;
+    if (hd_async_n >= logged + 1000) {
+        logged = hd_async_n - hd_async_n % 1000;
+        LOG("[tex] HD images given between frames: %llu (%.0f MB read on the hd readers)\n",
+            (unsigned long long)hd_async_n, hd_async_bytes / 1e6);
+    }
 }
 
 // F1 > Textures (setting tex_hd) changed: between frames, every live texture goes back to the game's image or is
@@ -870,11 +1084,20 @@ static void hd_queue_dump(NvnTexture *t, uint64_t h) {
 
 static void hd_forget(NvnTexture *t) {
     for (int i = 0; i < hd_qn; i++) if (hd_q[i].t == t) hd_q[i].t = NULL;
+    for (int i = 0; i < hd_wait_n; i++) if (hd_wait[i].t == t) hd_wait[i].t = NULL;  // (hd_frame drops it)
 }
 
 void renderer_save_texture_tex(TexBackend *b, const char *path);
 void vk_texdump_process(void) {
     hd_switch();
+    hd_frame();
+    static uint64_t logged_n, logged_at;  // (every ~10 s that saw any: the render thread's time on the pack)
+    uint64_t now = SDL_GetTicksNS();
+    if (hd_rt_n != logged_n && now - logged_at > 10000000000ull) {
+        LOG("[tex] HD on the render thread: %.0f ms in all, %llu textures (%s)\n", hd_rt_ns / 1e6,
+            (unsigned long long)hd_rt_n, hd_async > 0 ? "files read on the hd readers" : "files read here");
+        logged_n = hd_rt_n, logged_at = now;
+    }
     if (!hd_qn) return;
     int done = 0, k = 0;
     for (int i = 0; i < hd_qn; i++) {
@@ -1120,7 +1343,13 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
         return;
     }
     if (hd_candidate(t, b)) {
-        if (hd_has(h) && hd_replace(t, b, h)) return;
+        // (the pack's .dds read ahead on the hd readers; the button prompts' set and .png: on the spot, as before)
+        if (hd_has(h)) {
+            uint64_t t0 = SDL_GetTicksNS();
+            bool got = hd_find(h) == &hd_sets[1] && hd_async_on() ? hd_replace_async(t, b, h) : hd_replace(t, b, h);
+            hd_rt_ns += SDL_GetTicksNS() - t0, hd_rt_n++;
+            if (got) return;
+        }
         if (hd_dump) hd_queue_dump(t, h);
     }
     if (b->format != mf.vf && !b->astc_bw) return;  // unsupported format: nothing sensible to copy
