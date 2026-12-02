@@ -675,7 +675,11 @@ static void present_run(const void *p) {
     }
     __atomic_fetch_add(&g_vk_frame_waits[3], 1, __ATOMIC_RELAXED);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) atomic_store_explicit(&present_recreate, 1, memory_order_release);
-    else if (r == VK_SUCCESS) { if (a->id) vk_present_watch(a->id); }
+    else if (r == VK_SUCCESS) {
+        if (a->id) vk_present_watch(a->id);
+        extern void vk_present_shown(uint64_t id);  // (device.c: the 30 fps mode's display times)
+        vk_present_shown(a->id);
+    }
     else {
         static int n;
         if (n++ < 10) LOG("[vk] present failed: %d\n", r);
