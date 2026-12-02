@@ -6168,11 +6168,17 @@ static inline bool vc_dirty(uint64_t p, uint32_t since) {
 // session - the vertices read across PCIe grew to ~10 GB per 2 s after half an hour (GPU time +25%, 60 fps lost)
 #define VC_GPU_HOLD 120u
 #define VC_SLACK (96ull << 20)  // (a full cache drops its oldest down to this under the budget at once)
+#define VC_EVICT_MAX 512        // (... but past the budget, at most this many ranges a scan: each is a buffer to free)
 static bool vc_gpu_expired;  // (an entry turned cacheable again: vc_flush orders its copy after the GPU's writes)
 static uint64_t vc_bytes;
-#define VC_DEAD 1024
-static struct { VkBuffer b; VmaAllocation m; uint64_t seq; } vc_dead[VC_DEAD];
-static int vc_ndead;
+// Dropped ranges' buffers, each freed once the submissions that may read it are done (textures.c defer's pattern): a
+// list that grows. It was 1024 long, and a full one waited for the GPU (vk_wait_seq) - in vcache_lookup, which runs on
+// the shadow workers under their spin lock (SWL), the others spinning through that wait; batch eviction drops down to
+// VC_SLACK under the budget, many at once. Only touched by whoever may change vc_tab: the render thread alone, or under
+// SWL (shadow workers, or the render thread while they run), and vk_exec_reset (GPU idle, the render thread drained).
+typedef struct { VkBuffer b; VmaAllocation m; uint64_t seq; } VcDead;
+static VcDead *vc_dead;
+static int vc_ndead, vc_cap_dead;
 static int vc_on = -1;
 // (profiler: draws served / read in place, bytes refreshed, write tracking queries, written pages seen, query time)
 
@@ -6187,8 +6193,12 @@ static void vc_free_dead(bool all) {
 }
 
 static bool vc_drop(VcEnt *e) {  // (freed once the submissions that may read it are done)
-    if (vc_ndead == VC_DEAD) { vk_wait_seq(vk_pending_seq() - 1); vc_free_dead(false); }
-    if (vc_ndead == VC_DEAD) return false;  // (all read by the pending submission: keep it)
+    if (vc_ndead == vc_cap_dead) {  // (room first, before the entry is claimed: a failed grow keeps it, unchanged)
+        int cap = vc_cap_dead ? vc_cap_dead * 2 : 1024;
+        VcDead *d = realloc(vc_dead, (size_t)cap * sizeof *d);
+        if (!d) return false;
+        vc_dead = d, vc_cap_dead = cap;
+    }
     uint64_t u = __atomic_load_n(&e->used_seq, __ATOMIC_ACQUIRE);  // (not if vc_quick claimed it for the submission meanwhile)
     if (u >= vk_pending_seq() || !__atomic_compare_exchange_n(&e->used_seq, &u, ~0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return false;
@@ -6330,6 +6340,10 @@ static void vc_expire(uint64_t pend) {
         if (c->buf && c->used_seq < pend && f - c->used_frame > (uint32_t)idle && vc_drop(c)) dropped++;
     }
 }
+static int cmp_age(const void *a, const void *b) {  // (vcache_lookup's batch eviction: oldest first)
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
 static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
     if (vc_on < 0) {
         const char *e = ENV("LARECOMP_VK_VCACHE");
@@ -6379,12 +6393,13 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
             atomic_fetch_add_explicit(&vc_st_scan, 1, memory_order_relaxed);
             for (int i = 0; i < VC_TAB; i++)
                 if (vc_tab[i].buf && vc_tab[i].used_seq < pend) age[na].seq = vc_tab[i].used_seq, age[na++].i = (uint32_t)i;
-            int cmp_age(const void *a, const void *b);
             qsort(age, (size_t)na, sizeof age[0], cmp_age);
             uint64_t want = VC_BUDGET > VC_SLACK * 2 ? VC_BUDGET - VC_SLACK : VC_BUDGET / 2;
-            for (int k = 0; k < na && vc_bytes + (hi - lo) > want; k++) {
+            // (under the budget is a must; the slack below it at most VC_EVICT_MAX drops a call - the rest at the next scan)
+            for (int k = 0, nd = 0; k < na && vc_bytes + (hi - lo) > want; k++) {
                 if (&vc_tab[age[k].i] == &vc_tab[free_slot]) continue;
-                vc_drop(&vc_tab[age[k].i]);
+                if (nd >= VC_EVICT_MAX && vc_bytes + (hi - lo) <= VC_BUDGET) break;
+                nd += vc_drop(&vc_tab[age[k].i]);
             }
         }
         while (vc_bytes + (hi - lo) > VC_BUDGET) {  // (one at a time: the batch freed too little, or it's off)
@@ -6470,10 +6485,6 @@ static int vc_quick(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *o
     }
     atomic_fetch_add_explicit(&vc_st_slow, 1, memory_order_relaxed);
     return -1;
-}
-int cmp_age(const void *a, const void *b) {  // (vcache_lookup's batch eviction: oldest first)
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return x < y ? -1 : x > y;
 }
 // (the "[pc]" log line) the vertex cache since the last call: its size, ranges made / dropped / full scans, and the
 // workers' lookups sent the locked way, per frame
