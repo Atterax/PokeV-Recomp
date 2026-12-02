@@ -846,22 +846,26 @@ static void tab_display(bool in_game) {
                               "para ele ao iniciar); um menor, na hora.");
         struct { const char *name, *tip; int part; } rows[5] = {
             {TR("World detail: far objects", "Detalhe do mundo: objetos distantes"),
-             TR("How far away rocks, cliffs, plants and the land's objects are drawn from their real pieces instead of "
-                "their simplified stand-ins, and how far the far land's groups stream in (buildings: the next row). With "
-                "the far buildings, the costliest part: at a lookout over a city at 4x each takes the game's own threads "
-                "about 4-5 ms of each frame; either alone held 59-60 fps there, both together 53-59.",
-                "A que distância pedras, penhascos, plantas e os objetos do terreno são desenhados com as peças reais em "
-                "vez dos substitutos simplificados, e até onde os grupos do terreno distante são carregados (prédios: a "
-                "próxima linha). Com os prédios distantes, a parte mais cara: num mirante sobre uma cidade em 4x cada uma "
-                "toma uns 4-5 ms de cada quadro das threads do próprio jogo; qualquer uma sozinha manteve 59-60 fps ali, as "
-                "duas juntas 53-59."), 0},
+             TR("How far away rocks, cliffs, plants, the ruins out in the wild and the land's other objects are drawn "
+                "from their real pieces instead of their simplified stand-ins (the towns' and cities' buildings: the next "
+                "row). The field's groups and scenes, which hold both, load as far as the higher of the two rows. With the "
+                "far buildings, the costliest part: at a lookout over a city at 4x each takes the game's own threads about "
+                "4-5 ms of each frame; either alone held 59-60 fps there, both together 53-59.",
+                "A que distância pedras, penhascos, plantas, as ruínas no campo e os outros objetos do terreno são "
+                "desenhados com as peças reais em vez dos substitutos simplificados (os prédios das vilas e cidades: a "
+                "próxima linha). Os grupos e cenas do campo, que têm os dois, são carregados até o maior nível das duas "
+                "linhas. Com os prédios distantes, a parte mais cara: num mirante sobre uma cidade em 4x cada uma toma uns "
+                "4-5 ms de cada quadro das threads do próprio jogo; qualquer uma sozinha manteve 59-60 fps ali, as duas "
+                "juntas 53-59."), 0},
             {TR("World detail: far buildings", "Detalhe do mundo: prédios distantes"),
-             TR("How far away towns' and cities' buildings and structures (houses, towers, the academy, shops, ruins, "
-                "fences, their lit windows) are drawn from their real pieces. At a lookout over a city at 4x about 4 ms "
-                "of the game's own threads a frame.",
-                "A que distância os prédios e estruturas das vilas e cidades (casas, torres, a academia, lojas, ruínas, "
-                "cercas, as janelas acesas) são desenhados com as peças reais. Num mirante sobre uma cidade em 4x, uns "
-                "4 ms das threads do próprio jogo por quadro."), 4},
+             TR("How far away towns' and cities' buildings and structures (houses, towers, the academy, shops, gyms, "
+                "fences, their lit windows) are drawn from their real pieces instead of their simplified stand-ins (the "
+                "ruins out in the wild: the row above). At a lookout over a city at 4x about 4 ms of the game's own threads "
+                "a frame.",
+                "A que distância os prédios e estruturas das vilas e cidades (casas, torres, a academia, lojas, ginásios, "
+                "cercas, as janelas acesas) são desenhados com as peças reais em vez dos substitutos simplificados (as "
+                "ruínas no campo: a linha acima). Num mirante sobre uma cidade em 4x, uns 4 ms das threads do próprio jogo "
+                "por quadro."), 4},
             {TR("World detail: detailed land", "Detalhe do mundo: terreno detalhado"),
              TR("How far the land's detailed pieces stream in (the game's: 800 m): hills and cliffs keep their real shape "
                 "farther before turning into their simplified stand-ins. In a town at 3x about 2.5 ms of the game's threads "
@@ -870,10 +874,12 @@ static void tab_display(bool in_game) {
                 "forma real mais longe antes de virarem substitutos simplificados. Numa cidade em 3x, uns 2,5 ms das threads "
                 "do jogo por quadro; vale para o terreno carregado dali em diante."), 1},
             {TR("World detail: models", "Detalhe do mundo: modelos"),
-             TR("How far every model (buildings, props, the land) keeps its detailed version before swapping to a simpler "
-                "one. In a town at 3x about 1 ms of the game's threads a frame.",
-                "Até onde todo modelo (prédios, objetos, o terreno) mantém a versão detalhada antes de trocar para uma mais "
-                "simples. Numa cidade em 3x, uns 1 ms das threads do jogo por quadro."), 2},
+             TR("How far every model but people and Pokémon (their own rows above) - buildings, props, the land - keeps "
+                "its detailed version before swapping to a simpler one. In a town at 3x about 1 ms of the game's threads "
+                "a frame.",
+                "Até onde todo modelo exceto pessoas e Pokémon (as linhas próprias acima) - prédios, objetos, o terreno - "
+                "mantém a versão detalhada antes de trocar para uma mais simples. Numa cidade em 3x, uns 1 ms das threads "
+                "do jogo por quadro."), 2},
             {TR("World detail: trees, bushes, rocks", "Detalhe do mundo: árvores, arbustos, pedras"),
              TR("How far the trees, bushes and rocks drawn in batches keep their detailed models. Next to no CPU time; some "
                 "GPU time. A change applies from the next start.",
@@ -892,10 +898,12 @@ static void tab_display(bool in_game) {
             }
             later |= *v > rt_sv_world_detail_boot();
         }
-        if (later)
-            ImGui::TextColored(ImVec4(0.95f, 0.71f, 0.27f, 1), "%s",
-                               TR("A World detail level above the one the game started with applies from the next start.",
-                                  "Um nível de Detalhe do mundo acima do que o jogo usou ao iniciar vale a partir do próximo início."));
+        if (later) {  // (wrapped: one line ran past the menu's edge)
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.71f, 0.27f, 1));
+            ImGui::TextWrapped("%s", TR("A World detail level above the one the game started with applies from the next start.",
+                                        "Um nível de Detalhe do mundo acima do que o jogo usou ao iniciar vale a partir do próximo início."));
+            ImGui::PopStyleColor();
+        }
     }
 #ifndef __APPLE__
     if (!la) {  // (runtime/nvn/vulkan/exec.c fsr2_copy: applies at once)
@@ -912,12 +920,14 @@ static void tab_display(bool in_game) {
                           "necessário. DLAA: GPUs NVIDIA RTX, com o nvngx_dlss.dll ao lado do PokeV-Recomp.exe; vale a "
                           "partir do próximo início.")))
             g_settings.taa = t;
-        if (g_settings.taa == TAA_DLAA && !vk_dlaa_available())
-            ImGui::TextColored(ImVec4(0.95f, 0.71f, 0.27f, 1), "%s",
-                               vk_dlaa_wanted() ? TR("DLAA isn't available: an NVIDIA RTX GPU and nvngx_dlss.dll are needed.",
-                                                     "O DLAA não está disponível: são necessários uma GPU NVIDIA RTX e o nvngx_dlss.dll.")
-                                                : TR("DLAA starts with the next start of the game.",
-                                                     "O DLAA começa no próximo início do jogo."));
+        if (g_settings.taa == TAA_DLAA && !vk_dlaa_available()) {  // (wrapped, as World detail's note)
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.71f, 0.27f, 1));
+            ImGui::TextWrapped("%s", vk_dlaa_wanted() ? TR("DLAA isn't available: an NVIDIA RTX GPU and nvngx_dlss.dll are needed.",
+                                                           "O DLAA não está disponível: são necessários uma GPU NVIDIA RTX e o nvngx_dlss.dll.")
+                                                      : TR("DLAA starts with the next start of the game.",
+                                                           "O DLAA começa no próximo início do jogo."));
+            ImGui::PopStyleColor();
+        }
     }
 #endif
 #ifndef __APPLE__
