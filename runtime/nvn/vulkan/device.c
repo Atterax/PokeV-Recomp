@@ -1424,7 +1424,7 @@ static int screen_watch(void *arg) {
 // synchronised with the presents), up to 50 ms: at 30 fps the recorder has the rest of the frame to itself. Only while
 // the window is shown (a hidden or minimised one shows nothing: every wait would run out); a wait that runs out
 // turns this off for 2 s. LARECOMP_PRESENT_LOCK=0: off.
-_Atomic uint64_t g_present_shown_ns, g_present_shown_seq, g_present_margin_ns;  // (margin: from the present to its vsync)
+extern _Atomic uint64_t g_present_shown_ns, g_present_shown_seq, g_present_margin_ns;  // (objects.c; margin: from the present to its vsync)
 void vk_present_shown(uint64_t id) {
     static int on = -1;
     static uint64_t off_until;

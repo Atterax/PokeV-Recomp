@@ -1024,7 +1024,7 @@ NVN(nvnQueueAcquireTexture) {
 // between the timer and the display is followed too. Images shown a vsync late (over 16 ms) don't steer. Without
 // those times (a hidden window, no VK_KHR_present_wait, LARECOMP_PRESENT_LOCK=0) the timer as before.
 // LARECOMP_PRESENT_LOG=1: every 300 images, how many came a vsync off and the time from present to vsync.
-extern _Atomic uint64_t g_present_margin_ns, g_present_shown_ns, g_present_shown_seq;
+_Atomic uint64_t g_present_margin_ns, g_present_shown_ns, g_present_shown_seq;  // (set by the Vulkan backend: device.c vk_present_shown; on Metal never, so the timer as before)
 static int64_t present_lock(void) {
     static uint64_t last_seq, last_shown;
     static int log_on = -1, n, off;
