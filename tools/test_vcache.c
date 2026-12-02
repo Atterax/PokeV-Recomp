@@ -201,17 +201,30 @@ static int mode_lifetime(void) {
     for (uint64_t i = 0; i < 3000; i++) made += draw(i, false) != NULL;  // (a few may find no slot in 16 probes)
     submit(), submit();
     int dropped = 0;
+    uint64_t at_drop = pend_seq;  // (submission 3 pending: freed after it, and the margin)
     for (uint64_t i = 0; i < 3000; i++) { VcEnt *e = slot_of(i); if (e) dropped += vc_drop(e); }
     printf("     %d ranges made, %d dropped\n", made, dropped);
     expect(dropped == made && made > 2048 && vc_ndead == made, "all dropped with nothing complete: the dead list grew past 1024, no wait");
     vc_free_dead(false);
     expect(n_freed == 0, "none freed while the submission that read them may run");
-    gpu_done(1);
+    gpu_done(at_drop + VK_DEAD_MARGIN - 1);
     vc_free_dead(false);
-    expect(n_freed == 0, "none freed at their own submission's end (the margin)");
-    gpu_done(1 + VK_DEAD_MARGIN);
+    expect(n_freed == 0, "none freed before the submission pending at the drop, and the margin, are done");
+    gpu_done(at_drop + VK_DEAD_MARGIN);
     vc_free_dead(false);
-    expect(n_freed == made && vc_ndead == 0, "all freed once past the margin");
+    expect(n_freed == made && vc_ndead == 0, "all freed once past it");
+    // DLAA's per-object motion (objmv_replay): a range drawn in a submission is bound again, unclaimed, 4 submissions
+    // later in the same frame. Dropped after the drawing submission and freed at its end + the margin, it was gone first
+    VkBuffer rb = draw(9100, false);
+    for (int k = 0; k < 4; k++) pend_seq++, vc_npend = 0;  // (more submissions, the same frame)
+    rb->last_used = pend_seq;  // (the replay's bind)
+    expect(!vc_drop(slot_of(9100)), "a range drawn this frame isn't dropped (the frame's replay may bind it again)");
+    submit();
+    expect(!vc_drop(slot_of(9100)), "... nor the next frame");
+    submit();
+    expect(vc_drop(slot_of(9100)), "... then it is");
+    for (uint64_t d = done_seq; d <= pend_seq + VK_DEAD_MARGIN; d++) gpu_done(d), vc_free_dead(false);
+    expect(rb->freed && n_early == 0, "and freed only after the replay's submission is done");
     // drawn then dropped in a steady stream, the GPU 3 submissions behind
     int streamed = 0;
     for (int s = 0; s < 200; s++) {

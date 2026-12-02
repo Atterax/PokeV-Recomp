@@ -6192,7 +6192,15 @@ static void vc_free_dead(bool all) {
     vc_ndead = k;
 }
 
-static bool vc_drop(VcEnt *e) {  // (freed once the submissions that may read it are done)
+// (freed once the submissions that may read it are done.) Not only the ones that claimed it: DLAA's per-object motion
+// (objmv_replay) draws the frame's kept draws again after the resolve, in a later submission of the same frame, with
+// the buffers they had - unclaimed. Freed after the last claim's submission (used_seq + margin), a range dropped in
+// between was gone before that replay ran: the validation layer's "Invalid VkBuffer" in vkCmdBindVertexBuffers and a
+// crash with a 64-range cache (LARECOMP_VK_VC_TAB=64 LARECOMP_VK_VC_BUDGET_MB=32), within 30 s in a town. So a range
+// drawn this frame or the last isn't dropped (the replay's), and one dropped is freed after the submission pending
+// now (every bind recorded so far), as textures.c defer does.
+static bool vc_drop(VcEnt *e) {
+    if (e->used_frame + 1 >= (uint32_t)vk_frame_counter() && e->used_seq) return false;
     if (vc_ndead == vc_cap_dead) {  // (room first, before the entry is claimed: a failed grow keeps it, unchanged)
         int cap = vc_cap_dead ? vc_cap_dead * 2 : 1024;
         VcDead *d = realloc(vc_dead, (size_t)cap * sizeof *d);
@@ -6203,7 +6211,7 @@ static bool vc_drop(VcEnt *e) {  // (freed once the submissions that may read it
     if (u >= vk_pending_seq() || !__atomic_compare_exchange_n(&e->used_seq, &u, ~0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return false;
     vc_wbegin(e);
-    vc_dead[vc_ndead].b = e->buf; vc_dead[vc_ndead].m = e->mem; vc_dead[vc_ndead++].seq = u + VK_DEAD_MARGIN;
+    vc_dead[vc_ndead].b = e->buf; vc_dead[vc_ndead].m = e->mem; vc_dead[vc_ndead++].seq = vk_pending_seq() + VK_DEAD_MARGIN;
     vc_bytes -= e->hi - e->lo;
     atomic_fetch_add_explicit(&vc_st_drop, 1, memory_order_relaxed);
     memset(e, 0, offsetof(VcEnt, sq));
