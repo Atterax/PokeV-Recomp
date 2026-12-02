@@ -96,7 +96,7 @@ static const char *build_version(const uint8_t id[8]) { return game_identity_sup
 static bool build_is_za(const uint8_t id[8]) { return build_version(id) != NULL; }
 // The release tag this build is (also names the release files; Makefile / tools/bundle_macos.sh / make_dmg.sh read
 // it): PokeV-Recomp's v<major>.<minor>.<patch> (didslima/PokeV-Recomp releases).
-#define LARECOMP_VERSION "v0.6.1"
+#define LARECOMP_VERSION "v0.7.0"
 extern "C" const char *rt_version(void) { return LARECOMP_VERSION; }  // (runtime/main.c: the log's first line)
 extern "C" const char *larecomp_version(void) { return LARECOMP_VERSION; }  // (the shader caches' tag)
 
@@ -1482,16 +1482,41 @@ struct CheatEntry {
     bool supported;
     int qty;
     bool applied;
+    bool toggle;  // ON/OFF read from the save (zaimport --query), not a quantity; left out of "Apply all in category"
 };
 static CheatEntry g_cheats[] = {
     {"master_ball", CHEAT_CAT_ITEMS, "Master Balls", "Master Balls",
      "Set Master Ball quantity in your Balls pocket (1-999).", "Define a quantidade de Master Balls na mochila (1-999).",
      true, 99, 999, true, 99, false},
+    {"shiny_charm", CHEAT_CAT_ITEMS, "Shiny Charm", "Shiny Charm",
+     "Adds the Shiny Charm to your Key Items. Can be turned off only while the Paldea Pokédex is incomplete.",
+     "Adiciona o Shiny Charm aos Itens-chave. Só pode ser desligado enquanto a Pokédex de Paldea estiver incompleta.",
+     false, 1, 1, true, 1, false, true},
     {"gold_bottle_cap", CHEAT_CAT_ITEMS, "Golden Bottle Caps", "Tampas Douradas",
      "Set Gold Bottle Cap quantity for Hyper Training (1-999).", "Define a quantidade de Gold Bottle Caps para Hyper Training (1-999).",
      true, 99, 999, true, 99, false},
     {"rare_candy", CHEAT_CAT_TRAINING, "Rare Candies", "Rare Candies",
      "Set Rare Candy quantity in your Items pocket (1-999).", "Define a quantidade de Rare Candies na mochila (1-999).",
+     true, 99, 999, true, 99, false},
+    {"exp_candy_xs", CHEAT_CAT_TRAINING, "Exp. Candies XS", "Exp. Candies XS",
+     "Set Exp. Candy XS quantity in your Items pocket (1-999); replaces the current amount, not added to it.",
+     "Define a quantidade de Exp. Candy XS na mochila (1-999); substitui a quantidade atual, não soma.",
+     true, 99, 999, true, 99, false},
+    {"exp_candy_s", CHEAT_CAT_TRAINING, "Exp. Candies S", "Exp. Candies S",
+     "Set Exp. Candy S quantity in your Items pocket (1-999); replaces the current amount, not added to it.",
+     "Define a quantidade de Exp. Candy S na mochila (1-999); substitui a quantidade atual, não soma.",
+     true, 99, 999, true, 99, false},
+    {"exp_candy_m", CHEAT_CAT_TRAINING, "Exp. Candies M", "Exp. Candies M",
+     "Set Exp. Candy M quantity in your Items pocket (1-999); replaces the current amount, not added to it.",
+     "Define a quantidade de Exp. Candy M na mochila (1-999); substitui a quantidade atual, não soma.",
+     true, 99, 999, true, 99, false},
+    {"exp_candy_l", CHEAT_CAT_TRAINING, "Exp. Candies L", "Exp. Candies L",
+     "Set Exp. Candy L quantity in your Items pocket (1-999); replaces the current amount, not added to it.",
+     "Define a quantidade de Exp. Candy L na mochila (1-999); substitui a quantidade atual, não soma.",
+     true, 99, 999, true, 99, false},
+    {"exp_candy_xl", CHEAT_CAT_TRAINING, "Exp. Candies XL", "Exp. Candies XL",
+     "Set Exp. Candy XL quantity in your Items pocket (1-999); replaces the current amount, not added to it.",
+     "Define a quantidade de Exp. Candy XL na mochila (1-999); substitui a quantidade atual, não soma.",
      true, 99, 999, true, 99, false},
     {"ability_capsule", CHEAT_CAT_TRAINING, "Ability Capsules", "Cápsulas de Habilidade",
      "Set Ability Capsule quantity to switch standard abilities (1-999).", "Define a quantidade de Ability Capsules para trocar habilidades padrão (1-999).",
@@ -1545,9 +1570,101 @@ static bool cheat_backup_save(const std::string &slot, std::string &backup_dir) 
     return copy_save_tree(s0, backup_dir);
 }
 
-static bool cheats_apply(const char *slot, const std::vector<int> &indices) {
+// The Shiny Charm toggle's state, read from the save itself (zaimport --cheat --query shiny_charm: read-only) whenever
+// the selected game or its save file changes, and after every edit. Nothing is offered while it can't be read: no OFF
+// from a presumed state. can_remove comes from zaimport (owned, and the Paldea Pokédex known to be incomplete).
+struct CheatToggleState {
+    std::string key;  // slot | save size | save mtime: re-queried when it changes
+    bool valid, owned, dex_known, dex_complete, can_remove;
+    std::string err;
+};
+static CheatToggleState g_shiny_state;
+
+// Parses "state: owned=1 pokedex_known=1 pokedex_complete=0 can_remove=1 ..."; false unless every field is there.
+static bool cheat_parse_state(const char *line, CheatToggleState &st) {
+    if (!line || strncmp(line, "state:", 6)) return false;
+    struct { const char *name; bool *dst; } f[4] = {{"owned=", &st.owned}, {"pokedex_known=", &st.dex_known},
+                                                    {"pokedex_complete=", &st.dex_complete}, {"can_remove=", &st.can_remove}};
+    for (auto &e : f) {
+        const char *p = strstr(line, e.name);
+        if (!p) return false;
+        p += strlen(e.name);
+        if (*p != '0' && *p != '1') return false;
+        *e.dst = *p == '1';
+    }
+    // (never trust a remove the helper didn't vouch for)
+    if (st.can_remove && !(st.owned && st.dex_known && !st.dex_complete)) return false;
+    return true;
+}
+
+// Runs the save helper with args (after "--cheat --save <main> --game <slot>"); returns its exit status (-1 when it
+// couldn't start) and its last output line.
+static int cheat_run_tool(const char *slot, const std::vector<const char *> &extra, std::string &last_line) {
+    last_line.clear();
+    std::string sr = save_root_for_slot(slot), main_path = sr + "/save_0/main";
+    char tool[1100];
+    if (!rt_resource("zaimport/zaimport" PLAT_EXE_SUFFIX, "build/zaimport/zaimport" PLAT_EXE_SUFFIX, tool, sizeof tool)) {
+        last_line = "error: save editor helper (zaimport) is missing";
+        return -1;
+    }
+    std::string log = sr + "/.cheat-query.log";
+    std::vector<const char *> argv = {tool, "--cheat", "--save", main_path.c_str(), "--game", slot};
+    for (const char *a : extra) argv.push_back(a);
+    argv.push_back(NULL);
+    PlatProc p = plat_spawn(argv.data(), log.c_str(), false);
+    if (!p) {
+        last_line = "error: failed to start the save editor helper";
+        return -1;
+    }
+    int r = plat_proc_wait(p, true);
+    if (FILE *f = fopen(log.c_str(), "rb")) {
+        char buf[2048];
+        size_t k = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[k] = 0;
+        while (k && (buf[k - 1] == '\n' || buf[k - 1] == '\r')) buf[--k] = 0;
+        char *nl = strrchr(buf, '\n');
+        last_line = nl ? nl + 1 : buf;
+    }
+    remove(log.c_str());
+    return r;
+}
+
+static void cheat_refresh_shiny(const char *slot, bool force) {
+    std::string s0 = save_slot0_for_slot(slot), main_path = s0 + "/main";
+    struct stat sb;
+    std::string key = std::string(slot) + "|";
+    if (stat(main_path.c_str(), &sb) == 0) key += std::to_string((long long)sb.st_size) + "|" + std::to_string((long long)sb.st_mtime);
+    if (!force && key == g_shiny_state.key) return;
+    CheatToggleState st = {};
+    st.key = key;
+    pthread_mutex_lock(&g_lock);
+    bool job_busy = !g_job.empty();
+    pthread_mutex_unlock(&g_lock);
+    if (!file_exists(main_path)) {
+        st.err = TR("No save file found for this game yet.", "Nenhum save encontrado para este jogo ainda.");
+    } else if (game_in_play() || job_busy) {
+        st.key.clear();  // (try again once the game is closed)
+        st.err = TR("Close the game to read the save.", "Feche o jogo para ler o save.");
+    } else {
+        std::string last;
+        int r = cheat_run_tool(slot, {"--query", "shiny_charm"}, last);
+        if (r == 0 && cheat_parse_state(last.c_str(), st)) {
+            st.valid = true;
+        } else {
+            st = {};
+            st.key = key;
+            st.err = std::string(TR("Couldn't read the save: ", "Não foi possível ler o save: ")) +
+                     (!strncmp(last.c_str(), "error: ", 7) ? last.c_str() + 7 : (last.empty() ? "unknown error" : last.c_str()));
+        }
+        fprintf(stderr, "[launcher] shiny charm state (%s): %s\n", slot, last.c_str());
+    }
+    g_shiny_state = st;
+}
+
+static bool cheats_apply(const char *slot, const std::vector<int> &indices, const char *remove_id = NULL) {
     g_cheat_failed = true;
-    if (indices.empty()) {
+    if (indices.empty() && !remove_id) {
         g_cheat_msg = TR("No cheats selected in this view.", "Nenhum cheat selecionado nesta categoria.");
         return false;
     }
@@ -1579,6 +1696,7 @@ static bool cheats_apply(const char *slot, const std::vector<int> &indices) {
     }
 
     std::vector<std::string> specs;
+    if (remove_id) specs.push_back(remove_id);
     for (int idx : indices) {
         if (idx < 0 || idx >= (int)(sizeof g_cheats / sizeof *g_cheats) || !g_cheats[idx].supported) continue;
         int q = g_cheats[idx].qty;
@@ -1594,7 +1712,7 @@ static bool cheats_apply(const char *slot, const std::vector<int> &indices) {
 
     std::string log = sr + "/.cheat.log";
     std::vector<const char *> argv = {tool, "--cheat", "--save", main_path.c_str(), "--game", slot};
-    for (auto &sp : specs) argv.push_back("--apply"), argv.push_back(sp.c_str());
+    for (auto &sp : specs) argv.push_back(remove_id ? "--remove" : "--apply"), argv.push_back(sp.c_str());
     argv.push_back(NULL);
 
     PlatProc p = plat_spawn(argv.data(), log.c_str(), false);
@@ -1627,6 +1745,7 @@ static bool cheats_apply(const char *slot, const std::vector<int> &indices) {
             g_cheats[idx].applied = true;
     }
     g_save_scanned = false;
+    g_shiny_state.key.clear();  // (re-read from the edited save)
     g_cheat_failed = false;
     g_cheat_msg = std::string(TR("Applied and verified! Backup saved at: ",
                                  "Aplicado e verificado! Backup salvo em: ")) + backup_dir;
@@ -2534,7 +2653,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
     g_mods_changed = true, g_save_scanned = false;
     bool play = false;
     // LARECOMP_LAUNCHER_SHOT=<frame>[:<page>] (test): save build/launcher.png at that frame and exit; page: mods /
-    // saves / about / settings[:<tab>] / askdelete / setup / extracting / fail<1-8> / tip / aspect; :pt or :en after it
+    // saves / about / cheats / settings[:<tab>] / askdelete / setup / extracting / fail<1-8> / tip / aspect; :pt or :en after it
     // picks the language
     long shot_at = getenv("LARECOMP_LAUNCHER_SHOT") ? atol(getenv("LARECOMP_LAUNCHER_SHOT")) : 0, frame = 0;
     bool test_busy = false;
@@ -2548,6 +2667,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
         if (pg && !strncmp(pg + 1, "mods", 4)) g_tab = TAB_MODS;
         if (pg && !strncmp(pg + 1, "saves", 5)) g_tab = TAB_SAVES;
         if (pg && !strncmp(pg + 1, "about", 5)) g_tab = TAB_ABOUT;
+        if (pg && !strncmp(pg + 1, "cheats", 6)) g_tab = TAB_CHEATS, g_cheat_cat = CHEAT_CAT_ITEMS;
         if (pg && (!strncmp(pg + 1, "files", 5) || !strcmp(pg + 1, "askdelete"))) g_tab = TAB_FILES;
         if (pg && !strncmp(pg + 1, "settings", 8)) g_tab = TAB_SETTINGS, menu_tabs_focus(true);
         if (pg && !strncmp(pg + 1, "settings", 8) && pg[9] == ':' && isdigit((unsigned char)pg[10])) g_tab_request_ext = atoi(pg + 10);
@@ -2709,6 +2829,24 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
             // controller presses launcher_pad_event fed in and turns gamepad navigation off: set it again while a
             // controller is connected
             if (SDL_HasGamepad()) io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+            // LARECOMP_LAUNCHER_CLICK=<x>,<y>@<frame>[;...] (test, with LARECOMP_LAUNCHER_SHOT): a left click at that
+            // point of the 1280 x 720 layout - the pointer is there from <frame>, presses one frame later, releases the
+            // next (what a real click is to ImGui), whatever the window system does with synthetic input
+            if (const char *ck = shot_at ? getenv("LARECOMP_LAUNCHER_CLICK") : NULL) {
+                float sc = io.DisplaySize.y > 0 ? io.DisplaySize.y / 720.0f : 1;
+                for (const char *p = ck; p && *p;) {
+                    float cx = 0, cy = 0;
+                    long cf = 0;
+                    if (sscanf(p, "%f,%f@%ld", &cx, &cy, &cf) == 3) {
+                        if (frame >= cf && frame <= cf + 2) io.AddMousePosEvent(cx * sc, cy * sc);  // (held: the backend
+                        // queues the real pointer every frame)
+                        if (frame == cf + 1) io.AddMouseButtonEvent(0, true);
+                        if (frame == cf + 2) io.AddMouseButtonEvent(0, false), fprintf(stderr, "[launcher] test click %.0f,%.0f\n", cx, cy);
+                    }
+                    p = strchr(p, ';');
+                    if (p) p++;
+                }
+            }
             ImGui::NewFrame();
 
             ImVec2 ds = io.DisplaySize;
@@ -3474,7 +3612,10 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                 if (button("##apply_cat", TR("Apply all in category", "Aplicar tudo na categoria"),
                            x + w - 26 - apply_all_w, ly - 2, apply_all_w, 36, BTN_PRIMARY, has_save && !visible.empty(),
                            IC_CHECK, F_LABEL, 13, false)) {
-                    cheats_apply(cur_cheat_slot, visible);
+                    std::vector<int> batch;  // (toggles only switch one at a time, from their own row)
+                    for (int i : visible)
+                        if (!g_cheats[i].toggle) batch.push_back(i);
+                    cheats_apply(cur_cheat_slot, batch);
                 }
                 ly += 46;
 
@@ -3513,7 +3654,51 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
 
                     ImGui::PushID(idx);
                     float rx = rw - 126;
-                    if (button("##apply_one", TR("Apply", "Aplicar"), rx, 16, 112, 36, BTN_SECONDARY,
+                    if (c.toggle) {
+                        // State from the save (g_shiny_state); a failed edit leaves it as the save says.
+                        cheat_refresh_shiny(cur_cheat_slot, false);
+                        const CheatToggleState &ts = g_shiny_state;
+                        const char *st_lbl;
+                        ImU32 st_col;
+                        if (!ts.valid) st_lbl = TR("State unknown", "Estado desconhecido"), st_col = C_GOLD_HI;
+                        else if (ts.owned && !ts.can_remove)
+                            st_lbl = ts.dex_complete ? TR("ON · locked: Paldea Pokédex complete", "ON · bloqueado: Pokédex de Paldea completa")
+                                                     : TR("ON · locked: Pokédex couldn't be verified", "ON · bloqueado: Pokédex não verificada"),
+                            st_col = C_TEAL;
+                        else if (ts.owned) st_lbl = "ON", st_col = C_GREEN;
+                        else st_lbl = "OFF", st_col = C_SOFT;
+                        bool turn_off = ts.valid && ts.owned;
+                        bool enabled = has_save && c.supported && ts.valid && (!ts.owned || ts.can_remove);
+                        // The switch itself is clickable (it was only drawn until 2026-12-01: clicking what looks like
+                        // the toggle did nothing, only the button beside it acted), with the button's rules and action.
+                        float swx = rx - 16 - 52, swy = 21, sww = 52, swh = 26;
+                        ImGui::SetCursorScreenPos(P(swx, swy));
+                        ImGui::BeginDisabled(!enabled);
+                        bool sw_pressed = ui_invisible_button("##toggle_switch", S(sww, swh), ImGuiButtonFlags_EnableNav);
+                        bool sw_hot = enabled && item_hot();
+                        ImGui::EndDisabled();
+                        if (sw_hot && ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        bool on = ts.valid && ts.owned;
+                        ImU32 track = !ts.valid ? IM_COL32(255, 255, 255, 18)
+                                      : on ? (enabled ? IM_COL32(78, 203, 138, sw_hot ? 255 : 220) : IM_COL32(63, 208, 201, 120))
+                                           : IM_COL32(255, 255, 255, sw_hot ? 60 : 36);
+                        cl->AddRectFilled(P(swx, swy), P(swx + sww, swy + swh), track, swh / 2 * g_s);
+                        float kx = on ? swx + sww - swh / 2 : swx + swh / 2;
+                        cl->AddCircleFilled(P(kx, swy + swh / 2), (swh / 2 - 3) * g_s,
+                                            enabled ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 255, 255, 120));
+                        ImVec2 sts = text_size(F_SMALL, 12, st_lbl);
+                        text(cl, F_SMALL, 12, swx - 10 - sts.x, 27, st_col, st_lbl);
+                        bool bt_pressed = button("##toggle_one", turn_off ? TR("Turn off", "Desligar") : TR("Turn on", "Ligar"),
+                                                 rx, 16, 112, 36, BTN_SECONDARY, enabled, IC_CHECK, F_LABEL, 13, false);
+                        if ((sw_pressed || bt_pressed) && enabled) {
+                            fprintf(stderr, "[launcher] shiny charm toggle (%s): %s\n", cur_cheat_slot, turn_off ? "off" : "on");
+                            if (turn_off) cheats_apply(cur_cheat_slot, {}, c.id);
+                            else cheats_apply(cur_cheat_slot, {idx});
+                            c.applied = false;
+                            cheat_refresh_shiny(cur_cheat_slot, true);
+                        }
+                        if (!ts.valid && !ts.err.empty()) text(cl, F_SMALL, 11, 18, 56, C_GOLD_HI, ts.err.c_str(), rw - 160);
+                    } else if (button("##apply_one", TR("Apply", "Aplicar"), rx, 16, 112, 36, BTN_SECONDARY,
                                has_save && c.supported, IC_CHECK, F_LABEL, 13, false)) {
                         cheats_apply(cur_cheat_slot, {idx});
                     }

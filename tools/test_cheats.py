@@ -32,6 +32,16 @@ def test_launcher_cheats_wiring():
         '"master_ball"',
         '"gold_bottle_cap"',
         '"rare_candy"',
+        '"exp_candy_xs"',
+        '"exp_candy_s"',
+        '"exp_candy_m"',
+        '"exp_candy_l"',
+        '"exp_candy_xl"',
+        '"shiny_charm"',
+        'cheat_parse_state',
+        'cheat_refresh_shiny',
+        '"--query"',
+        '"##toggle_one"',
         '"ability_capsule"',
         '"ability_patch"',
         '"all_tms"',
@@ -43,6 +53,17 @@ def test_launcher_cheats_wiring():
         '"##plus"',
     ]:
         assert needle in launcher, f'missing {needle!r} in runtime/ui/launcher.mm'
+
+    # the Shiny Charm toggle never joins "Apply all in category", and removes through --remove
+    assert 'if (!g_cheats[i].toggle) batch.push_back(i);' in launcher
+    assert 'remove_id ? "--remove" : "--apply"' in launcher
+    # regression (2026-12-01): the ON/OFF switch was only drawn - clicking it did nothing. It must be a widget, gated
+    # like the button, and run the same action as the button.
+    row = launcher[launcher.index('if (c.toggle) {'):launcher.index('} else if (button("##apply_one"')]
+    assert 'ui_invisible_button("##toggle_switch"' in row, 'the Shiny Charm switch is not clickable'
+    assert row.index('ImGui::BeginDisabled(!enabled)') < row.index('"##toggle_switch"'), 'switch not gated by enabled'
+    assert 'if ((sw_pressed || bt_pressed) && enabled)' in row, 'switch and button must share the action'
+    assert 'bool enabled = has_save && c.supported && ts.valid && (!ts.owned || ts.can_remove);' in row
 
     zaimport_prog = (ROOT / 'tools/zaimport/Program.cs').read_text()
     assert '--cheat' in zaimport_prog
@@ -94,6 +115,50 @@ int main(void) {
     print('ok   cheat_parse_clamp_qty manual quantity validation & clamping')
 
 
+def test_cheat_parse_state():
+    # Extract CheatToggleState + cheat_parse_state from launcher.mm and test them with a host C++ compiler
+    launcher = (ROOT / 'runtime/ui/launcher.mm').read_text()
+    a = launcher.index('struct CheatToggleState {')
+    a_end = launcher.index('};', a) + 2
+    b = launcher.index('static bool cheat_parse_state(')
+    b_end = launcher.index('\n}', b) + 2
+    src = '#include <string>\n#include <string.h>\n#include <assert.h>\n' + launcher[a:a_end] + '\n' + launcher[b:b_end] + r'''
+int main() {
+    CheatToggleState st = {};
+    assert(cheat_parse_state("state: owned=1 pokedex_known=1 pokedex_complete=0 can_remove=1 caught=5/400", st));
+    assert(st.owned && st.dex_known && !st.dex_complete && st.can_remove);
+    st = {};
+    assert(cheat_parse_state("state: owned=1 pokedex_known=1 pokedex_complete=1 can_remove=0", st));
+    assert(st.owned && st.dex_complete && !st.can_remove);
+    st = {};
+    assert(cheat_parse_state("state: owned=0 pokedex_known=0 pokedex_complete=0 can_remove=0", st));
+    assert(!st.owned && !st.can_remove);
+    /* malformed, errors, missing fields */
+    st = {};
+    assert(!cheat_parse_state("error: save file not found", st));
+    assert(!cheat_parse_state("", st));
+    assert(!cheat_parse_state(NULL, st));
+    assert(!cheat_parse_state("state: owned=1 pokedex_known=1 pokedex_complete=0", st));
+    assert(!cheat_parse_state("state: owned=x pokedex_known=1 pokedex_complete=0 can_remove=1", st));
+    /* a remove the facts don't support is rejected */
+    assert(!cheat_parse_state("state: owned=1 pokedex_known=0 pokedex_complete=0 can_remove=1", st));
+    assert(!cheat_parse_state("state: owned=1 pokedex_known=1 pokedex_complete=1 can_remove=1", st));
+    assert(!cheat_parse_state("state: owned=0 pokedex_known=1 pokedex_complete=0 can_remove=1", st));
+    return 0;
+}
+'''
+    cxx = shutil.which('clang++') or shutil.which('g++') or shutil.which('c++')
+    if not cxx:
+        print('SKIP: no C++ compiler for cheat_parse_state')
+        return
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / 'p.cpp').write_text(src)
+        subprocess.run([cxx, '-std=c++17', str(tmp / 'p.cpp'), '-o', str(tmp / 'p')], check=True)
+        subprocess.run([str(tmp / 'p')], check=True)
+    print('ok   cheat_parse_state (Shiny Charm toggle state from zaimport --query)')
+
+
 def test_save_cheat_engine_pkhex():
     if not shutil.which('dotnet'):
         print('SKIP: dotnet not available for SaveCheatEngine PKHeX.Core tests')
@@ -133,8 +198,13 @@ static SCBlock MakeBlock(uint key, SCTypeCode type, byte[] data)
     return SCBlock.ReadFromOffset(buf, ref off);
 }
 
-static byte[] MakeValidSave(GameVersion ver, uint money)
+static byte[] MakeValidSave(GameVersion ver, uint money, bool dlc = true)
 {
+    // without DLC: no Kitakami Pokédex block (0xF5D7C0E2), no Blueberry points (0x66A33824), no DLC raid block
+    // (0x100B93DA): SAV9SV.SaveRevision 0, and Zukan9 reads the old Paldea block
+    var noDlc = new HashSet<uint> { 0xF5D7C0E2u, 0x66A33824u, 0x100B93DAu };
+    // Jacq's diploma flags as real boolean blocks: ENABLE true, EVENT false (an edit must leave both alone)
+    var bools = new Dictionary<uint, SCTypeCode> { [0xF0D246CCu] = SCTypeCode.Bool2, [0xF7900D11u] = SCTypeCode.Bool1 };
     var sizes = new Dictionary<uint, int>
     {
         [0x21C9BD44u] = 0xBB80,        // KItem
@@ -143,6 +213,8 @@ static byte[] MakeValidSave(GameVersion ver, uint money)
         [0x0D66012Cu] = 32 * 30 * 0x158, // KBox
         [0x19722C89u] = 0x600,         // KBoxLayout
         [0x4F35D0DDu] = 4,             // KMoney
+        [0x0DEAAEBDu] = 0x20 * 2048,   // KZukan (Paldea block, PokeDexEntry9Paldea.SIZE per internal species)
+        [0xF5D7C0E2u] = 0x18 * 2048,   // KZukanT1 (Kitakami block, PokeDexEntry9Kitakami.SIZE)
         [0xEDAFF794u] = 4,             // KPlayTime
         [0xCAAC8800u] = 0x20000,       // KTeraRaidPaldea
         [0x100B93DAu] = 0x20000,       // KTeraRaidDLC
@@ -155,6 +227,12 @@ static byte[] MakeValidSave(GameVersion ver, uint money)
         if (f.FieldType != typeof(uint)) continue;
         uint key = (uint)f.GetValue(null)!;
         if (!seen.Add(key)) continue;
+        if (!dlc && noDlc.Contains(key)) continue;
+        if (bools.TryGetValue(key, out var bt))
+        {
+            blocks.Add(MakeBlock(key, bt, Array.Empty<byte>()));
+            continue;
+        }
         int sz = sizes.TryGetValue(key, out int s) ? s : 0x2000;
         var data = new byte[sz];
         if (key == 0xE3E89BD1u) data[0x05] = (byte)ver;
@@ -175,6 +253,10 @@ static byte[] MakeValidSave(GameVersion ver, uint money)
     var med = pouches.First(p => p.Type == InventoryType.Medicine);
     med.Items[0].Index = 17; // Potion
     med.Items[0].Count = 5;
+    var items = pouches.First(p => p.Type == InventoryType.Items);
+    // Exp. Candy M already owned, to check SET (not add) semantics. SV pouches hold one fixed entry per permitted
+    // item (overwriting another entry's Index is dropped on write), so set the count on 1126's own entry.
+    items.Items.First(i => i.Index == 1126).Count = 3;
     sav.Inventory = pouches;
     return sav.Write();
 }
@@ -187,11 +269,18 @@ foreach (var (slot, ver) in new[] { ("violet", GameVersion.VL), ("scarlet", Game
 {
     string savePath = Path.Combine(tmp, $"{slot}_main");
     File.WriteAllBytes(savePath, MakeValidSave(ver, 123456));
+    Assert(new SAV9SV(File.ReadAllBytes(savePath)).Inventory.First(p => p.Type == InventoryType.Items)
+               .Items.First(i => i.Index == 1126).Count == 3, $"{slot} fixture must start with Exp. Candy M x3");
 
     var res = SaveCheatEngine.ApplyToFile(savePath, slot, new[]
     {
         new SaveCheatEngine.CheatSpec("master_ball", 99),
         new SaveCheatEngine.CheatSpec("rare_candy", 50),
+        new SaveCheatEngine.CheatSpec("exp_candy_xs", 1),
+        new SaveCheatEngine.CheatSpec("exp_candy_s", 5),
+        new SaveCheatEngine.CheatSpec("exp_candy_m", 25),
+        new SaveCheatEngine.CheatSpec("exp_candy_l", 100),
+        new SaveCheatEngine.CheatSpec("exp_candy_xl", 999),
         new SaveCheatEngine.CheatSpec("gold_bottle_cap", 25),
         new SaveCheatEngine.CheatSpec("ability_capsule", 10),
         new SaveCheatEngine.CheatSpec("ability_patch", 15),
@@ -210,6 +299,13 @@ foreach (var (slot, ver) in new[] { ("violet", GameVersion.VL), ("scarlet", Game
 
     Assert(GetCount(InventoryType.Balls, 1) == 99, $"{slot} Master Ball != 99");
     Assert(GetCount(InventoryType.Items, 50) == 50, $"{slot} Rare Candy != 50");
+    Assert(GetCount(InventoryType.Items, 1124) == 1, $"{slot} Exp. Candy XS != 1");
+    Assert(GetCount(InventoryType.Items, 1125) == 5, $"{slot} Exp. Candy S != 5");
+    Assert(GetCount(InventoryType.Items, 1126) == 25, $"{slot} Exp. Candy M != 25 (pre-existing 3 must be replaced)");
+    Assert(reloaded.Inventory.First(p => p.Type == InventoryType.Items).Items.Count(i => i.Index == 1126) == 1,
+           $"{slot} Exp. Candy M duplicated");
+    Assert(GetCount(InventoryType.Items, 1127) == 100, $"{slot} Exp. Candy L != 100");
+    Assert(GetCount(InventoryType.Items, 1128) == 999, $"{slot} Exp. Candy XL != 999");
     Assert(GetCount(InventoryType.Items, 796) == 25, $"{slot} Gold Bottle Cap != 25");
     Assert(GetCount(InventoryType.Items, 645) == 10, $"{slot} Ability Capsule != 10");
     Assert(GetCount(InventoryType.Items, 1606) == 15, $"{slot} Ability Patch != 15");
@@ -254,10 +350,216 @@ foreach (var (slot, ver) in new[] { ("violet", GameVersion.VL), ("scarlet", Game
 Assert(!SaveCheatEngine.TryParseSpec("master_ball:0", out _, out _), "qty 0 should fail");
 Assert(!SaveCheatEngine.TryParseSpec("master_ball:1000", out _, out _), "qty 1000 should fail");
 Assert(!SaveCheatEngine.TryParseSpec("unknown_cheat:1", out _, out _), "unknown cheat should fail");
+foreach (var id in new[] { "exp_candy_xs", "exp_candy_s", "exp_candy_m", "exp_candy_l", "exp_candy_xl" })
+{
+    Assert(SaveCheatEngine.TryParseSpec(id + ":999", out _, out _), $"{id}:999 should parse");
+    Assert(!SaveCheatEngine.TryParseSpec(id + ":0", out _, out _), $"{id} qty 0 should fail");
+    Assert(!SaveCheatEngine.TryParseSpec(id + ":1000", out _, out _), $"{id} qty 1000 should fail");
+}
+
+// 5. Rare Candy alone keeps its behaviour and leaves an owned Exp. Candy untouched
+{
+    var bytes = MakeValidSave(GameVersion.VL, 1);
+    var r = SaveCheatEngine.ApplyToBytes(bytes, "violet", new[] { new SaveCheatEngine.CheatSpec("rare_candy", 7) }, out var outB);
+    Assert(r.Success && outB != null, $"rare_candy only failed: {r.Message}");
+    var it = new SAV9SV(outB!).Inventory.First(p => p.Type == InventoryType.Items).Items;
+    Assert(it.First(i => i.Index == 50).Count == 7, "Rare Candy != 7");
+    Assert(it.First(i => i.Index == 1126).Count == 3, "Exp. Candy M changed by an unrelated cheat");
+}
 Assert(!SaveCheatEngine.ApplyToFile(Path.Combine(tmp, "nonexistent"), "violet",
        new[] { new SaveCheatEngine.CheatSpec("master_ball", 1) }).Success, "missing file should fail");
 
 Console.WriteLine("ok   PKHeX.Core SaveCheatEngine tests (Violet, Scarlet, TMs, preservation, failures)");
+
+// 6. Shiny Charm toggle (item 632, Key Items): add / remove / query, gated on the Paldea Pokédex
+const int Charm = 632, Oval = 631;
+const ushort Sprigatito = 906; // Paldea #1
+
+static Dictionary<string, string> Q(byte[] bytes, string slot)
+{
+    var r = SaveCheatEngine.QueryBytes(bytes, slot, "shiny_charm");
+    Assert(r.Success, $"query failed: {r.Message}");
+    Assert(r.Message.StartsWith("state: "), $"query output: {r.Message}");
+    return r.Message[7..].Split(' ').Select(kv => kv.Split('=')).ToDictionary(a => a[0], a => a[1]);
+}
+
+static byte[] MakeShinySave(GameVersion ver, bool dlc, bool owned, bool dexComplete)
+{
+    var sav = new SAV9SV(MakeValidSave(ver, 4242, dlc));
+    var pouches = sav.Inventory;
+    var key = pouches.First(p => p.Type == InventoryType.KeyItems);
+    foreach (var it in key.Items)
+    {
+        if (it.Index == Charm) { if (owned) it.Count = 1; else { it.Index = 0; it.Count = 0; } }
+        else if (it.Index == Oval) it.Count = 1;
+    }
+    sav.Inventory = pouches;
+    sav.Zukan.CaughtAll();
+    if (!dexComplete)
+        sav.Zukan.ClearDexEntryAll(Sprigatito);
+    return sav.Write();
+}
+
+static int KeyCount(byte[] bytes, int id)
+{
+    var key = new SAV9SV((byte[])bytes.Clone()).Inventory.First(p => p.Type == InventoryType.KeyItems);
+    return key.Items.Where(i => i.Index == id).Sum(i => i.Count);
+}
+
+static int KeyEntries(byte[] bytes, int id) =>
+    new SAV9SV((byte[])bytes.Clone()).Inventory.First(p => p.Type == InventoryType.KeyItems).Items.Count(i => i.Index == id && i.Count > 0);
+
+// Every block other than the item block, as key -> (type, data): event flags and the Pokédex must not change.
+static Dictionary<uint, string> NonItemBlocks(byte[] bytes)
+{
+    var sav = new SAV9SV((byte[])bytes.Clone());
+    return sav.AllBlocks.Where(b => b.Key != 0x21C9BD44u)
+              .ToDictionary(b => b.Key, b => b.Type + ":" + Convert.ToHexString(b.Data));
+}
+
+static string Inv(byte[] bytes, bool skipCharm)
+{
+    var sav = new SAV9SV((byte[])bytes.Clone());
+    return string.Join(";", sav.Inventory.Select(p => p.Type + "=" + string.Join(",",
+        p.Items.Where(i => i.Index != 0 && i.Count > 0 && !(skipCharm && i.Index == Charm))
+               .OrderBy(i => i.Index).Select(i => $"{i.Index}x{i.Count}"))));
+}
+
+static byte[] Apply(byte[] bytes, string slot, SaveCheatEngine.CheatSpec spec, bool expectOk = true)
+{
+    var r = SaveCheatEngine.ApplyToBytes(bytes, slot, new[] { spec }, out var outB);
+    Assert(r.Success == expectOk, $"{spec} expected success={expectOk}: {r.Message}");
+    if (!expectOk) { Assert(outB is null, $"{spec} failed but returned bytes"); return bytes; }
+    Assert(new SAV9SV((byte[])outB!.Clone()).ChecksumsValid, $"{spec} checksums invalid");
+    Assert(SwishCrypto.GetIsHashValid(outB!), $"{spec} hash invalid");
+    return outB!;
+}
+
+var add = new SaveCheatEngine.CheatSpec("shiny_charm", 1);
+var rem = new SaveCheatEngine.CheatSpec("shiny_charm", 0, Remove: true);
+
+foreach (var (slot, ver) in new[] { ("violet", GameVersion.VL), ("scarlet", GameVersion.SL) })
+foreach (bool dlc in new[] { true, false })
+{
+    string tag = $"{slot}/{(dlc ? "dlc" : "base")}";
+    Assert((new SAV9SV(MakeValidSave(ver, 1, dlc)).SaveRevision == 0) == !dlc, $"{tag} fixture revision");
+
+    // the four states
+    foreach (var (owned, complete) in new[] { (false, false), (true, false), (true, true), (false, true) })
+    {
+        var b = MakeShinySave(ver, dlc, owned, complete);
+        var q = Q(b, slot);
+        Assert(q["owned"] == (owned ? "1" : "0"), $"{tag} owned={owned} complete={complete}: {string.Join(' ', q)}");
+        Assert(q["pokedex_known"] == "1", $"{tag} pokedex unknown: {string.Join(' ', q)}");
+        Assert(q["pokedex_complete"] == (complete ? "1" : "0"), $"{tag} complete={complete}: {string.Join(' ', q)}");
+        Assert(q["can_remove"] == (owned && !complete ? "1" : "0"), $"{tag} can_remove owned={owned} complete={complete}");
+        Assert(q["caught"] == (complete ? "400/400" : "399/400"), $"{tag} caught {q["caught"]}");
+        Assert(KeyCount(b, Oval) == 1, $"{tag} fixture Oval Charm");
+    }
+
+    // add to a save without it, then add again: one entry, count 1, nothing else changed
+    var absent = MakeShinySave(ver, dlc, false, false);
+    Assert(KeyEntries(absent, Charm) == 0, $"{tag} fixture should lack the charm");
+    var added = Apply(absent, slot, add);
+    Assert(KeyCount(added, Charm) == 1 && KeyEntries(added, Charm) == 1, $"{tag} add");
+    Assert(Q(added, slot)["owned"] == "1", $"{tag} query after add");
+    var added2 = Apply(added, slot, add);
+    Assert(KeyCount(added2, Charm) == 1 && KeyEntries(added2, Charm) == 1, $"{tag} add twice duplicated");
+    Assert(Inv(added2, false) == Inv(added, false), $"{tag} second add changed the inventory");
+    Assert(Inv(added, true) == Inv(absent, true), $"{tag} add changed other items");
+    Assert(KeyCount(added, Oval) == 1, $"{tag} Oval Charm changed by add");
+    var before = NonItemBlocks(absent);
+    var after = NonItemBlocks(added);
+    Assert(before.Count == after.Count && before.All(kv => after[kv.Key] == kv.Value), $"{tag} add changed a non-item block");
+    var sav0 = new SAV9SV((byte[])added.Clone());
+    Assert(sav0.Accessor.GetBlock(0xF0D246CCu).Type == SCTypeCode.Bool2 && sav0.Accessor.GetBlock(0xF7900D11u).Type == SCTypeCode.Bool1,
+           $"{tag} diploma flags changed");
+
+    // remove with the Pokédex incomplete, then remove again
+    var removed = Apply(added, slot, rem);
+    Assert(KeyEntries(removed, Charm) == 0, $"{tag} remove");
+    Assert(Q(removed, slot)["owned"] == "0", $"{tag} query after remove");
+    var removed2 = Apply(removed, slot, rem);
+    Assert(KeyEntries(removed2, Charm) == 0 && Inv(removed2, false) == Inv(removed, false), $"{tag} remove twice");
+    Assert(Inv(removed, true) == Inv(added, true), $"{tag} remove changed other items");
+    var afterRem = NonItemBlocks(removed);
+    Assert(before.All(kv => afterRem[kv.Key] == kv.Value), $"{tag} remove changed a non-item block");
+
+    // the Pokédex complete: the charm stays; adding when absent still works
+    var earned = MakeShinySave(ver, dlc, true, true);
+    Apply(earned, slot, rem, expectOk: false);
+    var absentComplete = MakeShinySave(ver, dlc, false, true);
+    var addedComplete = Apply(absentComplete, slot, add);
+    Assert(KeyCount(addedComplete, Charm) == 1, $"{tag} add with complete Pokédex");
+    Assert(Q(addedComplete, slot)["can_remove"] == "0", $"{tag} complete Pokédex must lock");
+
+    // a query never writes
+    string qp = Path.Combine(tmp, $"query_{slot}_{dlc}");
+    File.WriteAllBytes(qp, added);
+    Assert(SaveCheatEngine.QueryFile(qp, slot, "shiny_charm").Success, $"{tag} QueryFile");
+    Assert(File.ReadAllBytes(qp).SequenceEqual(added), $"{tag} query modified the save");
+    Assert(!SaveCheatEngine.QueryFile(qp, slot == "violet" ? "scarlet" : "violet", "shiny_charm").Success, $"{tag} wrong game query");
+}
+
+// Paldea only: Kitakami / Blueberry species don't count; forms aren't extra species; the active block is read
+{
+    var pt = new SAV9SV(MakeValidSave(GameVersion.VL, 1)).Personal;
+    ushort kitaOnly = 0, formOnly = 0;
+    for (ushort sp = 1; sp <= 1025; sp++)
+    {
+        if (!pt.IsSpeciesInGame(sp)) continue;
+        var f0 = pt.GetFormEntry(sp, 0);
+        bool anyPaldea = false;
+        for (byte f = 0; f <= f0.FormCount; f++) anyPaldea |= pt.GetFormEntry(sp, f).DexPaldea != 0;
+        if (kitaOnly == 0 && !anyPaldea && (f0.DexKitakami != 0 || f0.DexBlueberry != 0)) kitaOnly = sp;
+        if (formOnly == 0 && f0.DexPaldea == 0 && anyPaldea) formOnly = sp;
+    }
+    Assert(kitaOnly != 0, "no Kitakami/Blueberry-only species found");
+    var s = new SAV9SV(MakeValidSave(GameVersion.VL, 1));
+    s.Zukan.CaughtAll();
+    s.Zukan.ClearDexEntryAll(kitaOnly);
+    var st = SaveCheatEngine.GetPaldeaDexStatus(s);
+    Assert(st.Known && st.Complete && st.Total == 400, $"species {kitaOnly} (not Paldea) changed the result: {st}");
+    if (formOnly != 0)
+    {
+        var s2 = new SAV9SV(MakeValidSave(GameVersion.VL, 1));
+        s2.Zukan.CaughtAll();
+        s2.Zukan.ClearDexEntryAll(formOnly);
+        var st2 = SaveCheatEngine.GetPaldeaDexStatus(s2);
+        Assert(st2.Known && !st2.Complete && st2.Caught == 399, $"species {formOnly} (Paldea by a form) not counted: {st2}");
+        Console.WriteLine($"     (Paldea by a form only: species {formOnly})");
+    }
+    // DLC save: the old Paldea block full, the Kitakami block (the one the game uses since 2.0.1) empty -> incomplete
+    var s3 = new SAV9SV(MakeValidSave(GameVersion.VL, 1));
+    s3.Zukan.DexPaldea.CaughtAll();
+    var st3 = SaveCheatEngine.GetPaldeaDexStatus(s3);
+    Assert(st3.Known && !st3.Complete && st3.Caught == 0, $"stale Paldea block was read: {st3}");
+    Console.WriteLine($"     (Kitakami/Blueberry-only species checked: {kitaOnly})");
+}
+
+// quantities and invalid saves
+Assert(SaveCheatEngine.TryParseSpec("shiny_charm:1", out _, out _), "shiny_charm:1 should parse");
+Assert(SaveCheatEngine.TryParseSpec("shiny_charm", out _, out _), "shiny_charm should parse");
+Assert(!SaveCheatEngine.TryParseSpec("shiny_charm:0", out _, out _), "shiny_charm:0 should fail");
+Assert(!SaveCheatEngine.TryParseSpec("shiny_charm:2", out _, out _), "shiny_charm:2 should fail");
+Assert(!SaveCheatEngine.TryParseSpec("shiny_charm:999", out _, out _), "shiny_charm:999 should fail");
+Assert(SaveCheatEngine.TryParseSpec("rare_candy:999", out _, out _), "rare_candy:999 must still parse");
+{
+    string junkPath = Path.Combine(tmp, "junk_query");
+    byte[] junk = new byte[4096];
+    RandomNumberGenerator.Fill(junk);
+    File.WriteAllBytes(junkPath, junk);
+    Assert(!SaveCheatEngine.QueryFile(junkPath, "violet", "shiny_charm").Success, "junk save query should fail");
+    Assert(File.ReadAllBytes(junkPath).SequenceEqual(junk), "junk query modified bytes");
+    Assert(!SaveCheatEngine.QueryFile(Path.Combine(tmp, "nonexistent"), "violet", "shiny_charm").Success, "missing save query should fail");
+    var corruptRemove = SaveCheatEngine.ApplyToFile(junkPath, "violet", new[] { rem });
+    Assert(!corruptRemove.Success && File.ReadAllBytes(junkPath).SequenceEqual(junk), "remove on junk save");
+}
+// CLI fixtures: Pokédex incomplete, charm absent
+File.WriteAllBytes(Path.Combine(tmp, "shiny_violet_main"), MakeShinySave(GameVersion.VL, true, false, false));
+File.WriteAllBytes(Path.Combine(tmp, "shiny_scarlet_main"), MakeShinySave(GameVersion.SL, true, false, false));
+File.WriteAllBytes(Path.Combine(tmp, "shiny_violet_complete_main"), MakeShinySave(GameVersion.VL, true, true, true));
+Console.WriteLine("ok   Shiny Charm toggle (Violet, Scarlet, with and without DLC, Pokédex gating, flags untouched)");
 '''
 
     with tempfile.TemporaryDirectory() as td:
@@ -299,15 +601,63 @@ Console.WriteLine("ok   PKHeX.Core SaveCheatEngine tests (Violet, Scarlet, TMs, 
                 '--cheat', '--save', str(cli_save), '--game', slot,
                 '--apply', 'master_ball:5',
                 '--apply', 'rare_candy:15',
+                '--apply', 'exp_candy_xs:5',
+                '--apply', 'exp_candy_xl:999',
                 '--apply', 'gold_bottle_cap:25',
                 '--apply', 'ability_patch:999',
             ], capture_output=True, text=True, check=True)
             assert 'ok:' in r.stdout, r.stdout
         print('ok   zaimport --cheat CLI invocation (5, 15, 25, 999 for Violet & Scarlet)')
 
+        def za(*a):
+            return subprocess.run(['dotnet', str(za_out / 'zaimport.dll'), '--cheat', *a], capture_output=True, text=True)
+
+        def state(path, slot):
+            r = za('--save', str(path), '--game', slot, '--query', 'shiny_charm')
+            assert r.returncode == 0 and r.stdout.strip().startswith('state: '), r.stdout
+            return dict(kv.split('=') for kv in r.stdout.strip()[7:].split())
+
+        for slot in ('violet', 'scarlet'):
+            sp = tmp / f'shiny_{slot}_main'
+            before = sp.read_bytes()
+            st = state(sp, slot)
+            assert st['owned'] == '0' and st['pokedex_complete'] == '0' and st['can_remove'] == '0', st
+            assert sp.read_bytes() == before, 'query modified the save'
+            for bad in ('shiny_charm:0', 'shiny_charm:2'):
+                r = za('--save', str(sp), '--game', slot, '--apply', bad)
+                assert r.returncode != 0 and r.stdout.startswith('error:'), r.stdout
+                assert sp.read_bytes() == before, f'{bad} modified the save'
+            r = za('--save', str(sp), '--game', slot, '--apply', 'shiny_charm:1')
+            assert r.returncode == 0 and 'ok:' in r.stdout, r.stdout
+            st = state(sp, slot)
+            assert st['owned'] == '1' and st['can_remove'] == '1', st
+            r = za('--save', str(sp), '--game', slot, '--remove', 'shiny_charm')
+            assert r.returncode == 0 and 'ok:' in r.stdout, r.stdout
+            assert state(sp, slot)['owned'] == '0'
+            # wrong game, removing a non-toggle cheat, query mixed with an edit
+            other = 'scarlet' if slot == 'violet' else 'violet'
+            assert za('--save', str(sp), '--game', other, '--query', 'shiny_charm').returncode != 0
+            assert za('--save', str(sp), '--game', slot, '--remove', 'rare_candy').returncode != 0
+            assert za('--save', str(sp), '--game', slot, '--query', 'shiny_charm', '--apply', 'shiny_charm:1').returncode != 0
+        # complete Pokédex: locked
+        cp = tmp / 'shiny_violet_complete_main'
+        before = cp.read_bytes()
+        st = state(cp, 'violet')
+        assert st['owned'] == '1' and st['pokedex_complete'] == '1' and st['can_remove'] == '0', st
+        r = za('--save', str(cp), '--game', 'violet', '--remove', 'shiny_charm')
+        assert r.returncode != 0 and 'complete' in r.stdout, r.stdout
+        assert cp.read_bytes() == before, 'refused remove modified the save'
+        # invalid save
+        junk = tmp / 'junk_cli'
+        junk.write_bytes(os.urandom(4096))
+        r = za('--save', str(junk), '--game', 'violet', '--query', 'shiny_charm')
+        assert r.returncode != 0 and r.stdout.startswith('error:'), r.stdout
+        print('ok   zaimport --cheat --query/--apply/--remove shiny_charm CLI (Violet & Scarlet, locked, invalid)')
+
 
 if __name__ == '__main__':
     test_launcher_cheats_wiring()
     test_cheat_qty_parser()
+    test_cheat_parse_state()
     test_save_cheat_engine_pkhex()
     print('test_cheats: OK')

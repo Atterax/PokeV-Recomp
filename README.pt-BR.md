@@ -8,7 +8,7 @@
 
 **Port nativo para PC e recompilador estático de *Pokémon Violet* e *Pokémon Scarlet* (v4.0.0), rodando diretamente sobre Vulkan.**
 
-[![Release v0.6.1](https://img.shields.io/badge/release-v0.6.1-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.6.1)
+[![Release v0.7.0](https://img.shields.io/badge/release-v0.7.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.7.0)
 [![Plataformas](https://img.shields.io/badge/plataformas-Windows%20x64%20%7C%20Linux%20x86__64-2563eb?style=flat-square)](#downloads)
 [![Licença: MIT](https://img.shields.io/badge/licen%C3%A7a-MIT-10b981?style=flat-square)](LICENSE)
 
@@ -35,25 +35,26 @@
 > **O desenvolvimento vai andar mais devagar por um tempo**, porque meu foco principal agora é o
 > [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp).
 
-## Novidades — v0.6.1
+## Novidades — v0.7.0
 
-O **[PokeV-Recomp v0.6.1](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.6.1)** ([notas de lançamento completas](docs/releases/v0.6.1.md)) foca na confiabilidade da exibição do time e na renderização de sprites em tempo de execução no RecompLauncher:
+O **[PokeV-Recomp v0.7.0](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.7.0)** ([notas de lançamento completas](docs/releases/v0.7.0.md)) traz novos cheats na aba **Cheats** do launcher para Pokémon Scarlet e Violet:
 
-- **Isolamento do Time entre Scarlet e Violet ([#77](../../pull/77)):** O cache do painel "Seu Time" agora usa o caminho e `mtime` do save ativo, invalida ao trocar de jogo, conta mods ativos por jogo e exibe estados vazios/ausentes sem vazar o time do outro jogo.
-- **Suporte Completo aos 6 Slots `PK9`:** Correção do stride de slot `PK9` da 9ª geração de `0x1E0` para `0x158` em `party_load()`, garantindo que todos os seis Pokémon apareçam na ordem correta com nomes e níveis exatos.
-- **Extração e Renderização de Sprites:** Leitura de `poke_resource_table.trpmcatalog` da própria RomFS do jogador para gerar `species_map.txt`, além de suporte a decodificação **BC2 (`0x1b`)**, **BC3 (`0x1c`)** e **BC7 (`0x20`)** com proteção contra texturas corrompidas no `zaprompts --party-icons`.
-- **Cache e Fallbacks Inteligentes:** Suporte a mapeamento de formas, fallback de shiny para normal e forma base, filtro de placeholders cinzas, fallback de Poké Ball e `cache/party_icons.v2.tried` para atualizar instalações antigas automaticamente.
+- **Exp. Candies XS, S, M, L e XL:** define a quantidade (`1–999`) na mochila, como os Rare Candies.
+- **Toggle do Shiny Charm:** um interruptor ON/OFF que mostra se o seu save tem o charm.
+  - Ligar é sempre permitido.
+  - Desligar só é permitido enquanto a Pokédex de Paldea estiver incompleta.
+  - Só o item muda: flags de evento e de história nunca são alteradas.
 
-*(Recursos como a aba **Cheats** com `PKHeX.Core`, abas independentes **Saves** / **Arquivos**, **Mods** compartilhados e suporte duplo a **Violet / Scarlet** foram introduzidos entre a `v0.3.0` e a `v0.6.0` e permanecem incluídos na `v0.6.1`.)*
+*(O cheat de taxa de shiny ainda está em investigação e não faz parte desta release. Os recursos anteriores, da aba **Cheats** com `PKHeX.Core` aos sprites do time da `v0.6.1`, continuam incluídos.)*
 
 ## Downloads
 
 | Plataforma | Pacote | Observações |
 |---|---|---|
-| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.6.1/PokeV-Recomp-linux-x86_64.AppImage) | AppImage portátil (base `GLIBC_2.35`), inclui `zaimport` e `zaprompts` |
-| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.6.1/PokeV-Recomp-windows-x64.zip) | ZIP portátil compilado com MSYS2 UCRT64 e .NET 8 |
-| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.6.1/SHA256SUMS) | Verificação de integridade dos downloads |
-| **Notas da Release** | [v0.6.1 no GitHub](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.6.1) · [`docs/releases/v0.6.1.md`](docs/releases/v0.6.1.md) | Changelog completo e lista de artefatos |
+| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.7.0/PokeV-Recomp-linux-x86_64.AppImage) | AppImage portátil (base `GLIBC_2.35`), inclui `zaimport` e `zaprompts` |
+| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.7.0/PokeV-Recomp-windows-x64.zip) | ZIP portátil compilado com MSYS2 UCRT64 e .NET 8 |
+| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.7.0/SHA256SUMS) | Verificação de integridade dos downloads |
+| **Notas da Release** | [v0.7.0 no GitHub](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.7.0) · [`docs/releases/v0.7.0.md`](docs/releases/v0.7.0.md) | Changelog completo e lista de artefatos |
 
 > [!NOTE]
 > Os downloads oficiais são publicados para **Linux x86_64** e **Windows x64**. Compilações de macOS (Apple Silicon) são validadas no CI, mas ainda não há pacote de release para macOS.
@@ -199,6 +200,7 @@ Cada correção e o estado da sua validação ficam registrados em
 - **Suporte a Pokémon Scarlet e Violet (`v0.3.0`–`v0.4.0`)**: Seletor nativo **Pokémon Violet | Pokémon Scarlet** no RecompLauncher (`4.0.0` + DLC) na mesma pasta de dados, reaproveitando ~99,9% dos objetos C compilados (`cache/objects/`).
 - **Exibição do Time Pokémon (Melhorado na `v0.6.1`)**: Exibe todos os 6 slots do time (`PK9` stride `0x158`) com isolamento de saves por jogo, sprites extraídos da RomFS em tempo de execução (`trpmcatalog` + decodificação BC2/BC3/BC7), mapeamento de formas e fallback de Poké Ball.
 - **Gerenciamento de Cheats (Introduzido na `v0.6.0`)**: Aba dedicada **Cheats** com `PKHeX.Core`, seletor independente Violet/Scarlet, categorias, busca, edição manual de quantidade (`1–999` + `±10`), aplicação em lote, backups automáticos datados e validação `SwishCrypto` para Master Balls, Rare Candies, Golden Bottle Caps, Ability Capsules/Patches e todas as TMs legais.
+- **Exp. Candies e Shiny Charm (Adicionados na `v0.7.0`)**: quantidade de Exp. Candy XS–XL (`1–999`) e um toggle ON/OFF do Shiny Charm lido do save. Desligar só é permitido com a Pokédex de Paldea incompleta, e nunca altera flags de evento.
 - **Gerenciamento de Saves (`v0.5.0`)**: Abas independentes **Saves** e **Arquivos** gerenciando `save/` (Violet) e `save/scarlet/` (Scarlet), backups datados, importação/exportação e diretórios por jogo.
 - **Gerenciamento de Mods (`v0.5.0`)**: Biblioteca compartilhada `mods/<nome>/romfs` com ordem determinística (`mods_order`), chave global (`mods_off`) e chaves independentes por jogo (`mods_violet_off`, `mods_scarlet_off`). A tradução para português do Brasil da [PKG Traduções](https://pkgtraducoes.com.br/) instala-se assim (não vem incluída: baixe com eles).
 - **Configurações Globais e Atualizações Automáticas**: Gráficos, áudio, controles, desempenho e interface aplicam-se globalmente; o verificador assíncrono suporta atualizações verificadas por SHA-256 no Linux AppImage e Windows ZIP.

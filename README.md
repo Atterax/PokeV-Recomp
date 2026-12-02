@@ -8,7 +8,7 @@
 
 **A native PC port and static recompiler for *Pokémon Violet* and *Pokémon Scarlet* (v4.0.0), running directly on Vulkan.**
 
-[![Release v0.6.1](https://img.shields.io/badge/release-v0.6.1-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.6.1)
+[![Release v0.7.0](https://img.shields.io/badge/release-v0.7.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.7.0)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20x64%20%7C%20Linux%20x86__64-2563eb?style=flat-square)](#downloads)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
 
@@ -34,25 +34,26 @@
 >
 > I inherited this project from [fabioschmidt01](https://github.com/fabioschmidt01), since he was going to focus on Legends Arceus. Big thanks @fabioschmidt01, it has been a great project.
 
-## What's New — v0.6.1
+## What's New — v0.7.0
 
-**[PokeV-Recomp v0.6.1](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.6.1)** ([full release notes](docs/releases/v0.6.1.md)) focuses on Pokémon party display reliability and runtime sprite rendering in RecompLauncher:
+**[PokeV-Recomp v0.7.0](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.7.0)** ([full release notes](docs/releases/v0.7.0.md)) adds new cheats to the launcher's **Cheats** tab for Pokémon Scarlet and Violet:
 
-- **Scarlet / Violet Party Isolation ([#77](../../pull/77)):** Party caching now keys on the active save path and `mtime`, invalidates on game switch, counts active mods per game, and displays clean empty-party / missing-save states without leaking the other game's team.
-- **Full 6-Slot `PK9` Party Support:** Fixed the Gen 9 `PK9` party slot stride from `0x1E0` to `0x158` in `party_load()` so all six party members load in order with accurate names and levels.
-- **Runtime Pokémon Sprite Extraction & Rendering:** Parses `poke_resource_table.trpmcatalog` from your own RomFS into `species_map.txt` and adds **BC2 (`0x1b`)**, **BC3 (`0x1c`)**, and **BC7 (`0x20`)** texture decoding with malformed-texture guards in `zaprompts --party-icons`.
-- **Smart Cache & Fallbacks:** Supports form lookup, shiny-to-normal and base-form fallbacks, grey-placeholder filtering, Poké Ball placeholder fallback, and `cache/party_icons.v2.tried` so existing installations automatically extract SV icons.
+- **Exp. Candies XS, S, M, L and XL:** set the quantity (`1–999`) in your Items pocket, like Rare Candies.
+- **Shiny Charm toggle:** an ON/OFF switch that shows whether your save has the charm.
+  - Turning it on is always allowed.
+  - Turning it off is allowed only while your Paldea Pokédex is incomplete.
+  - Only the item changes: event and story flags are never touched.
 
-*(Features such as the `PKHeX.Core` **Cheats** tab, independent **Saves** / **Files** tabs, shared **Mods**, and dual **Violet / Scarlet** support were introduced in `v0.3.0`–`v0.6.0` and are included in `v0.6.1`.)*
+*(The shiny rate cheat is still under investigation and not part of this release. Earlier features, from the `PKHeX.Core` **Cheats** tab to the party sprites of `v0.6.1`, are all included.)*
 
 ## Downloads
 
 | Platform | Package | Notes |
 |---|---|---|
-| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.6.1/PokeV-Recomp-linux-x86_64.AppImage) | Portable AppImage (`GLIBC_2.35` baseline), includes `zaimport` & `zaprompts` |
-| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.6.1/PokeV-Recomp-windows-x64.zip) | Portable ZIP built with MSYS2 UCRT64 & .NET 8 |
-| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.6.1/SHA256SUMS) | Verify download integrity |
-| **Release Notes** | [v0.6.1 on GitHub](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.6.1) · [`docs/releases/v0.6.1.md`](docs/releases/v0.6.1.md) | Complete changelog & artifact list |
+| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.7.0/PokeV-Recomp-linux-x86_64.AppImage) | Portable AppImage (`GLIBC_2.35` baseline), includes `zaimport` & `zaprompts` |
+| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.7.0/PokeV-Recomp-windows-x64.zip) | Portable ZIP built with MSYS2 UCRT64 & .NET 8 |
+| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.7.0/SHA256SUMS) | Verify download integrity |
+| **Release Notes** | [v0.7.0 on GitHub](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.7.0) · [`docs/releases/v0.7.0.md`](docs/releases/v0.7.0.md) | Complete changelog & artifact list |
 
 > [!NOTE]
 > Release downloads are published for **Linux x86_64** and **Windows x64**. macOS (Apple Silicon) builds are validated in CI, but no downloadable macOS release package is published yet.
@@ -191,6 +192,7 @@ Every fix and its validation state is logged in
 - **Pokémon Scarlet & Violet Support (`v0.3.0`–`v0.4.0`)**: Native **Pokémon Violet | Pokémon Scarlet** selector in RecompLauncher (`4.0.0` + DLC) within one data root, sharing ~99.9% of compiled C object chunks (`cache/objects/`).
 - **Pokémon Party Display (Improved in `v0.6.1`)**: Displays all 6 party slots (`PK9` `0x158` stride) with per-game save isolation, runtime-extracted RomFS sprites (`trpmcatalog` + BC2/BC3/BC7 decoding), form mapping, and Poké Ball fallback.
 - **Cheat Management (Introduced in `v0.6.0`)**: Dedicated **Cheats** tab powered by `PKHeX.Core` with independent Violet/Scarlet selection, categories, search, inline quantity editing (`1–999` + `±10`), batch apply, automatic dated backups, and `SwishCrypto` checksum validation for Master Balls, Rare Candies, Golden Bottle Caps, Ability Capsules/Patches, and legal TMs.
+- **Exp. Candies & Shiny Charm (Added in `v0.7.0`)**: Exp. Candy XS–XL quantities (`1–999`) and a Shiny Charm ON/OFF toggle read from the save. Turning it off is allowed only while the Paldea Pokédex is incomplete, and it never changes event flags.
 - **Save Management (`v0.5.0`)**: Independent **Saves** and **Files** tabs managing `save/` (Violet) and `save/scarlet/` (Scarlet), dated backups, import/export, and per-game directories.
 - **Mod Management (`v0.5.0`)**: Shared `mods/<name>/romfs` library layered over game files with deterministic load order (`mods_order`), a global toggle (`mods_off`), and independent per-game toggles (`mods_violet_off`, `mods_scarlet_off`). A Brazilian Portuguese translation by [PKG Traduções](https://pkgtraducoes.com.br/) installs this way (not included: get it from them).
 - **Global Settings & Automatic Updates**: Graphics, audio, controls, performance, and interface settings apply globally; async update checker supports SHA-256 verified updates on Linux AppImage and Windows ZIP.

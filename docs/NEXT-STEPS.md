@@ -44,6 +44,22 @@ Este documento reúne os próximos passos planejados para o **PokeV-Recomp**, in
 
 ---
 
+## Próxima Feature Planejada: Shiny Rate Cheat
+
+- **Documento técnico:** [docs/investigations/SHINY-RATE.md](investigations/SHINY-RATE.md) (status: **em investigação, não implementado**).
+- **Objetivo:** controlar a chance de shiny **somente em encontros selvagens**: OFF (original) e níveis 1:2048, 1:1024, 1:512 … até 1:1. Sem afetar shiny locks (incluindo Koraidon/Miraidon), ovos, Tera Raids, encontros fixos e eventos, e preservando o efeito legítimo do Shiny Charm.
+- **Confirmado até agora:**
+  - gerador `f_7000def2b8`, com o laço de rolagens `xor < 16` e o RollCount em `+0x37` de um bloco de 0x60 bytes;
+  - o shiny lock é um modo separado (`0x1_ffffffff`), que força não-shiny;
+  - a cadeia A1 (`f_7000dec698` ← `f_7000debf7c` ← `f_7001245474` ← `f_70012451d0`, nativa Lua `f7AC1FE6B`) é a principal candidata para selvagens: 229 chamadas com 3 rolagens e 35 com 1. A A1 recebe o RollCount, não o calcula.
+- **Pendente antes de implementar:**
+  - uma coleta sem o Shiny Charm (todos os traces até agora foram com o item);
+  - mapear os caminhos de ovos, raids, encontros fixos e eventos;
+  - identificar quem escreve `+0x37` no objeto da A1.
+- **Direção proposta:** manter as rolagens nativas e ajustar o limite por rolagem, só no caminho selvagem confirmado, via `tools/sv_patches.py`. **Muda o `GAMELIB_ID`: os jogadores precisarão recompilar o jogo.**
+
+---
+
 ## Visão Geral das Próximas Etapas Posteriores
 
 1. **Melhorias padrão Switch 2** *(detalhado na seção [Project: Switch 2 Visual Enhancements](#project-switch-2-visual-enhancements) abaixo)*
@@ -63,7 +79,7 @@ Este documento reúne os próximos passos planejados para o **PokeV-Recomp**, in
 
 6. **Cheats (Master Ball, All TMs, Rare Candies, etc.)** *(seção **Cheats** no launcher implementada)*
    - Seção **Cheats** (`TAB_CHEATS` em `runtime/ui/launcher.mm` + `tools/zaimport/SaveCheatEngine.cs` via `PKHeX.Core 24.7.27`): edição segura de saves `SAV9SV` (Pokémon Violet e Scarlet) com backup automático antes de cada alteração, validação pré/pós-escrita, troca atômica de arquivo, categorias, busca, quantidades configuráveis e aplicação individual ou por categoria (`Master Balls`, `Golden Bottle Caps`, `Rare Candies`, `Ability Capsules`, `Ability Patches`, `All TMs`).
-   - Pendente para etapas futuras: cheats em tempo real via HLE/memória (ex.: modificador de taxa de shiny no menu F1).
+   - Pendente para etapas futuras: cheats em tempo real via HLE/memória. O modificador de taxa de shiny é a próxima feature planejada: ver [Próxima Feature Planejada: Shiny Rate Cheat](#próxima-feature-planejada-shiny-rate-cheat).
 
 ---
 
