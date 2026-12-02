@@ -1418,6 +1418,29 @@ static int screen_watch(void *arg) {
 // hidden windows (a test: a hidden window shows nothing). Runs where the presents are made, right after one (the
 // recorder thread, rec_QueuePresentKHR: vkWaitForPresentKHR wants the swapchain synchronised with them); what it finds
 // goes to vk_frame_end (g_present_unseen), which makes the new swapchain.
+// When the game presents every other vsync (its 30 fps mode, present interval 2), when each image was shown and how
+// long after its present: objects.c present_pace keeps its timer in step with the display's vsyncs (see there).
+// Waited for here, right after the present on the recorder thread (vkWaitForPresentKHR wants the swapchain
+// synchronised with the presents), up to 50 ms: at 30 fps the recorder has the rest of the frame to itself. Only while
+// the window is shown (a hidden or minimised one shows nothing: every wait would run out); a wait that runs out
+// turns this off for 2 s. LARECOMP_PRESENT_LOCK=0: off.
+_Atomic uint64_t g_present_shown_ns, g_present_shown_seq, g_present_margin_ns;  // (margin: from the present to its vsync)
+void vk_present_shown(uint64_t id) {
+    static int on = -1;
+    static uint64_t off_until;
+    if (on < 0) on = !ENV("LARECOMP_PRESENT_LOCK") || atoi(ENV("LARECOMP_PRESENT_LOCK")) != 0;
+    extern int g_out_present_interval;
+    if (!on || !g_present_wait || !id || g_out_present_interval != 2) return;
+    uint64_t now = plat_now_ns();
+    if (now < off_until) return;
+    if (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) return;
+    if (g_present_wait(g_vk.dev, g_vk.swapchain, id, 50000000ull) != VK_SUCCESS) { off_until = now + 2000000000ull; return; }
+    uint64_t shown = plat_now_ns();
+    atomic_store_explicit(&g_present_margin_ns, shown - now, memory_order_relaxed);
+    atomic_store_explicit(&g_present_shown_ns, shown, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_present_shown_seq, 1, memory_order_release);
+}
+
 void vk_present_watch(uint64_t id) {
     static uint64_t probe, probe_ns;
     static int any = -1;
