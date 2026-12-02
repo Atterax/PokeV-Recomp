@@ -889,9 +889,11 @@ static void pc_line(PcJob *J) {
             }
         }
     }
+    char vcs[160] = "";  // (the vertex cache: exec.c)
+    { extern void vk_vcache_stats(char *out, size_t n, int frames) __attribute__((weak)); if (vk_vcache_stats) vk_vcache_stats(vcs, sizeof vcs, nf); }
     LOG("[pc] t=%.0f %.1f fps (median %.1f ms, 1%% low %.1f, worst %.0f ms, %d hitches) | per frame %.1f ms: GPU %.1f, render %.1f,"
-        " present thread %.1f -> limit: %s | threads ms/frame: %s | %s | %s\n", t, fps, median, p99 > 0 ? 1000.0 / p99 : 0, worst,
-        hitches, frame_ms, g, r, m, lim, thr[0] ? thr : "-", mach, cam);
+        " present thread %.1f -> limit: %s | threads ms/frame: %s | %s | %s | %s\n", t, fps, median, p99 > 0 ? 1000.0 / p99 : 0,
+        worst, hitches, frame_ms, g, r, m, lim, thr[0] ? thr : "-", mach, cam, vcs[0] ? vcs : "vcache -");
 }
 static PcJob pc_job;
 static pthread_mutex_t pc_mu = PTHREAD_MUTEX_INITIALIZER;
