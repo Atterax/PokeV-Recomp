@@ -716,7 +716,7 @@ static bool make_prompts(bool wait) {
 // ---- HD textures (Files > HD textures): zahd (tools/za/hd_pack.py auto, frozen by tools/zahd.spec) scales the game's
 // colour textures 2x on the graphics card (Real-ESRGAN, ncnn Vulkan) from the player's own romfs.bin into
 // textures/hd/<hash>.dds, which runtime/nvn/vulkan/textures.c draws in the game's textures' place (F1 > Textures: HD).
-// The whole game takes hours (Violet: ~18,000 distinct textures, ~4-6 h on an RTX 4060, ~10 GB), so it goes batch by
+// The whole game takes hours (Violet: ~18,000 distinct textures, ~12 h on an RTX 4060, ~30 GB), so it goes batch by
 // batch, can be stopped at any point and goes on from there; it is stopped when a game starts (it would take the GPU
 // from it) and resumed when this screen opens again while textures/hd.wanted says it was asked for and isn't done.
 // textures/hd.progress: "<done> <total>" (zahd's), log textures/hd.log.
@@ -4030,12 +4030,12 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                         hy += 18;
                     }
                     const char *hdesc = TR("Scales the game's textures to twice their size with Real-ESRGAN on your graphics card, "
-                                           "from your own game files. The whole game takes several hours (~4-6 h on an RTX 4060) and "
-                                           "~10 GB; it pauses while you play and goes on when this screen opens. Textures already "
+                                           "from your own game files. The whole game takes several hours (~12 h on an RTX 4060) and "
+                                           "~30 GB; it pauses while you play and goes on when this screen opens. Textures already "
                                            "made are used at the next start. Switch them in Settings > Textures (F1 in game).",
                                            "Amplia as texturas do jogo para o dobro do tamanho com o Real-ESRGAN na sua placa de "
-                                           "vídeo, a partir dos seus arquivos do jogo. O jogo inteiro leva várias horas (~4-6 h numa "
-                                           "RTX 4060) e ~10 GB; pausa enquanto você joga e continua quando esta tela abre. As "
+                                           "vídeo, a partir dos seus arquivos do jogo. O jogo inteiro leva várias horas (~12 h numa "
+                                           "RTX 4060) e ~30 GB; pausa enquanto você joga e continua quando esta tela abre. As "
                                            "texturas já feitas valem no próximo início. Troque em Configurações > Texturas (F1 no jogo).");
                     hy += text(dl, F_BODY, 14, rx + 26, hy, C_SOFT, hdesc, cw - 52).y + 14;
                     float hbx = rx + 26;
