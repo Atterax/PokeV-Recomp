@@ -546,22 +546,38 @@ static int cmp_float_desc(const void *a, const void *b) {
     return x < y ? 1 : x > y ? -1 : 0;
 }
 
-// ---- The "[slow]" line's busy threads: the CPU time each thread of a set (made at every "[pc]" line) used in the
-// frame, sampled at every present (~40 threads, ~40 us a frame; slowframe.c asks for the text of a slow one)
+// ---- The "[slow]" line's busy threads (LARECOMP_PC_THREADS=1): the CPU time each thread of a set (made at every
+// "[pc]" line) used in the frame, sampled at every present (~40 threads, ~40 us a frame; slowframe.c asks for the text
+// of a slow one). Off by default: that's a system call per thread every frame. Where plat_threads_cpu has nothing
+// (Linux, macOS: a stub) or it's off, the line says "threads -".
 enum { FT_MAX = 64 };
-static struct { void *h; uint64_t prev; char label[48]; } g_ft[FT_MAX];
+typedef struct { void *h; uint64_t prev; char label[48]; } FtThread;
+static FtThread g_ft[FT_MAX];
 static int g_ft_n;
-// (the set is rebuilt on the "perf line" thread while the frame's thread samples it: g_ft_mu around both)
+static bool g_ft_skip;  // (a sample was skipped: the next one only starts the frame again)
+// (the set is rebuilt on the "perf line" thread with no lock held - its labels take the kernel's locks, its handles
+// are opened one by one - and swapped in under g_ft_mu, which the frame's thread only tries: busy, that frame's
+// sample is skipped rather than waited for)
 static pthread_mutex_t g_ft_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool pc_threads_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_PC_THREADS"); on = e && atoi(e) != 0; }
+    return on;
+}
 void perfmon_slow_threads(char *out, size_t n) {
+    if (out && n) snprintf(out, n, "-");
+    if (!pc_threads_on()) return;
     struct { int i; double ms; } top[4];
     int nt = 0;
-    pthread_mutex_lock(&g_ft_mu);
+    if (pthread_mutex_trylock(&g_ft_mu)) { g_ft_skip = true; return; }
+    if (!g_ft_n) { pthread_mutex_unlock(&g_ft_mu); return; }  // (none yet, or none on this system: "-")
+    bool restart = g_ft_skip;
+    g_ft_skip = false;
     for (int i = 0; i < g_ft_n; i++) {
         uint64_t c = plat_thread_open_cpu_ns(g_ft[i].h);
         double ms = c >= g_ft[i].prev ? (c - g_ft[i].prev) / 1e6 : 0;
         g_ft[i].prev = c;
-        if (!out || ms < 1) continue;
+        if (!out || restart || ms < 1) continue;
         int at = nt;
         while (at > 0 && top[at - 1].ms < ms) at--;
         if (at >= 4) continue;
@@ -569,15 +585,41 @@ void perfmon_slow_threads(char *out, size_t n) {
         memmove(&top[at + 1], &top[at], (size_t)(nt - 1 - at) * sizeof *top);
         top[at].i = i, top[at].ms = ms;
     }
-    if (!out) { pthread_mutex_unlock(&g_ft_mu); return; }
-    out[0] = 0;
-    size_t len = 0;
-    for (int k = 0; k < nt && len < n; k++) {
-        int w = snprintf(out + len, n - len, "%s%s %.0f", k ? ", " : "", g_ft[top[k].i].label, top[k].ms);
-        if (w > 0) len += (size_t)w;
+    if (out && !restart) {
+        out[0] = 0;
+        size_t len = 0;
+        for (int k = 0; k < nt && len < n; k++) {
+            int w = snprintf(out + len, n - len, "%s%s %.0f", k ? ", " : "", g_ft[top[k].i].label, top[k].ms);
+            if (w > 0) len += (size_t)w;
+        }
     }
     pthread_mutex_unlock(&g_ft_mu);
 }
+// (the "perf line" thread) the set the frames sample from now on: nft's n entries, built with no lock held. Only the
+// swap is under g_ft_mu; the old set's handles are closed after it.
+static void ft_swap(FtThread *nft, int n) {
+    static FtThread old[FT_MAX];
+    pthread_mutex_lock(&g_ft_mu);
+    int nold = g_ft_n;
+    memcpy(old, g_ft, (size_t)nold * sizeof *old);
+    memcpy(g_ft, nft, (size_t)n * sizeof *nft);
+    g_ft_n = n;
+    g_ft_skip = true;  // (the new set's start times were read before the swap: its first frame isn't one)
+    pthread_mutex_unlock(&g_ft_mu);
+    for (int i = 0; i < nold; i++) plat_thread_close(old[i].h);
+}
+
+#ifdef PERFMON_TEST  // (tools/test_perfmon_threads.c: a set of its own, and the lock to hold)
+void perfmon_test_ft_set(void *const *h, const char *const *labels, int n) {
+    static FtThread t[FT_MAX];
+    for (int i = 0; i < n; i++) {
+        t[i].h = h[i], t[i].prev = plat_thread_open_cpu_ns(h[i]);
+        snprintf(t[i].label, sizeof t[i].label, "%s", labels[i]);
+    }
+    ft_swap(t, n);
+}
+pthread_mutex_t *perfmon_test_ft_mu(void) { return &g_ft_mu; }
+#endif
 
 // a game thread's waits per frame as " +wait 4.8 (address 3.1, render queue 1.2)": the total and its two longest kinds
 // (kernel.h KW_*); "" for a thread that is not the game's (wait < 0) or hardly waited
@@ -683,25 +725,26 @@ static void pc_line(PcJob *J) {
     }
     // the threads the "[slow]" line samples every frame (perfmon_slow_threads): the game's, ours that have a name, and
     // any other that worked since the last line - kept open until the next line
-    pthread_mutex_lock(&g_ft_mu);
-    for (int i = 0; i < g_ft_n; i++) plat_thread_close(g_ft[i].h);
-    g_ft_n = 0;
-    for (int i = 0; i < ntcur && g_ft_n < FT_MAX; i++) {
-        double d = -1;
-        for (int k = 0; k < ntprev; k++)
-            if (tprev[k].tid == tcur[i].tid) { d = tcur[i].cpu_ns >= tprev[k].cpu_ns ? (tcur[i].cpu_ns - tprev[k].cpu_ns) / 1e6 / nf : 0; break; }
-        char lab[48];
-        bool game = kernel_thread_label(tcur[i].tid, lab, sizeof lab);
-        if (!game && !tcur[i].name[0] && d < 0.2) continue;
-        if (!game) snprintf(lab, sizeof lab, "%s", tcur[i].name[0] ? tcur[i].name : "other");
-        if (!strcmp(lab, "perf sampler") || !strcmp(lab, "perf line")) continue;
-        void *h = plat_thread_open(tcur[i].tid);
-        if (!h) continue;
-        g_ft[g_ft_n].h = h, g_ft[g_ft_n].prev = plat_thread_open_cpu_ns(h);
-        snprintf(g_ft[g_ft_n].label, sizeof g_ft[g_ft_n].label, "%s", lab);
-        g_ft_n++;
+    if (pc_threads_on()) {
+        static FtThread nft[FT_MAX];
+        int nn = 0;
+        for (int i = 0; i < ntcur && nn < FT_MAX; i++) {
+            double d = -1;
+            for (int k = 0; k < ntprev; k++)
+                if (tprev[k].tid == tcur[i].tid) { d = tcur[i].cpu_ns >= tprev[k].cpu_ns ? (tcur[i].cpu_ns - tprev[k].cpu_ns) / 1e6 / nf : 0; break; }
+            char lab[48];
+            bool game = kernel_thread_label(tcur[i].tid, lab, sizeof lab);
+            if (!game && !tcur[i].name[0] && d < 0.2) continue;
+            if (!game) snprintf(lab, sizeof lab, "%s", tcur[i].name[0] ? tcur[i].name : "other");
+            if (!strcmp(lab, "perf sampler") || !strcmp(lab, "perf line")) continue;
+            void *h = plat_thread_open(tcur[i].tid);
+            if (!h) continue;
+            nft[nn].h = h, nft[nn].prev = plat_thread_open_cpu_ns(h);
+            snprintf(nft[nn].label, sizeof nft[nn].label, "%s", lab);
+            nn++;
+        }
+        ft_swap(nft, nn);
     }
-    pthread_mutex_unlock(&g_ft_mu);
     memcpy(tprev, tcur, (size_t)ntcur * sizeof *tcur);
     ntprev = ntcur;
     // what held the frame back, from the median frame (a few hitches don't move it: they are counted apart): none when
@@ -762,7 +805,7 @@ static void pc_line(PcJob *J) {
     if (cf != cam_seen) snprintf(cam, sizeof cam, "camera %.0f %.0f %.0f", g_cam[0], g_cam[1], g_cam[2]);
     cam_seen = cf;
     // the render profile: while the render thread works 12 ms a frame or more (a town; the "[pc]" line's own render
-    // figure), its call stacks for 8 s into logs/perfiles/render-<session start>-t<seconds>.txt, at most 4 a session,
+    // figure), its call stacks for 8 s into logs/profiles/render-<session start>-t<seconds>.txt, at most 4 a session,
     // 45 s apart - the same spot early and late in a session shows what got dearer per draw after a tour (2026-11-27:
     // 2.8 us a draw at a Pokémon Center just loaded, 3.4 after a tour through the map). Off unless
     // LARECOMP_PC_PROFILE=1 (with the game's, below): sampling stops and resumes the threads thousands of times in
@@ -780,22 +823,22 @@ static void pc_line(PcJob *J) {
         }
         if (on && t >= 40 && r >= 12.0 && taken < 4 && t - last >= 45) {
             char path[160];
-            SDL_CreateDirectory("logs/perfiles");
-            snprintf(path, sizeof path, "logs/perfiles/render-%s-t%04.0f.txt", stamp, t);
+            SDL_CreateDirectory("logs/profiles");
+            snprintf(path, sizeof path, "logs/profiles/render-%s-t%04.0f.txt", stamp, t);
             if (plat_profile_focus(8.0, path)) {
                 taken++, last = t;
                 LOG("[pc] render profile for 8 s from t=%.0f (render %.1f ms a frame, camera %s) -> %s\n", t, r, cam + 7, path);
                 int n = 0;
-                char **all = SDL_GlobDirectory("logs/perfiles", "*.txt", 0, &n);  // (render-* and juego-*: the last 40 kept, by name)
+                char **all = SDL_GlobDirectory("logs/profiles", "*.txt", 0, &n);  // (render-* and game-*: the last 40 kept, by name)
                 if (all) {
-                    for (int i = 0; i + 1 < n; i++)  // (oldest first: after its kind - render-/juego- - a name sorts by session and time)
+                    for (int i = 0; i + 1 < n; i++)  // (oldest first: after its kind - render-/game- - a name sorts by session and time)
                         for (int k = i + 1; k < n; k++) {
                             const char *a = strchr(all[i], '-'), *b = strchr(all[k], '-');
                             if (strcmp(a ? a : all[i], b ? b : all[k]) > 0) { char *x = all[i]; all[i] = all[k]; all[k] = x; }
                         }
                     for (int i = 0; i + 40 < n; i++) {
                         char q[300];
-                        snprintf(q, sizeof q, "logs/perfiles/%s", all[i]);
+                        snprintf(q, sizeof q, "logs/profiles/%s", all[i]);
                         SDL_RemovePath(q);
                     }
                     SDL_free(all);
@@ -804,7 +847,7 @@ static void pc_line(PcJob *J) {
         }
     }
     // the game profile: the call stacks of the game's busiest threads (MainThread, its job threads...) for 8 s into
-    // logs/perfiles/juego-<session start>-t<seconds>[-ref].txt - once at 60 fps as the reference, and on slow
+    // logs/profiles/game-<session start>-t<seconds>[-ref].txt - once at 60 fps as the reference, and on slow
     // stretches (the median frame over the target: steady, not hitches) up to 3 a session, 60 s apart. A player's
     // tour at 51 fps in a town had the render thread waiting for work 8 % of the frame: the game's own chain set the
     // frame time (2026-11-30). Off unless LARECOMP_PC_PROFILE=1 (with the render's).
@@ -836,8 +879,8 @@ static void pc_line(PcJob *J) {
         if (forced) want = true, at_taken = true;
         if (want) {
             char path[160];
-            SDL_CreateDirectory("logs/perfiles");
-            snprintf(path, sizeof path, "logs/perfiles/juego-%s-t%04.0f%s.txt", stamp, t, slow ? "" : "-ref");
+            SDL_CreateDirectory("logs/profiles");
+            snprintf(path, sizeof path, "logs/profiles/game-%s-t%04.0f%s.txt", stamp, t, slow ? "" : "-ref");
             if (plat_profile_threads(8.0, tids, labs, ng, path)) {
                 if (forced) {} else if (slow) slow_taken++, last = t; else ref_taken = true;
                 LOG("[pc] game profile for 8 s from t=%.0f (%.1f fps, median %.1f ms, %d threads: %s%s%s%s%s%s%s, camera %s) -> %s\n", t, fps,

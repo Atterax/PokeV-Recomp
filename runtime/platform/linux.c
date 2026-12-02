@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <linux/userfaultfd.h>
 #include <pthread.h>
+#include <sys/uio.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -498,5 +499,14 @@ uint32_t plat_thread_id(void) { return 0; }
 void *plat_thread_open(uint32_t tid) { (void)tid; return NULL; }
 uint64_t plat_thread_open_cpu_ns(void *h) { (void)h; return 0; }
 void plat_thread_close(void *h) { (void)h; }
+// (glibc declares it only under _GNU_SOURCE)
+ssize_t process_vm_readv(pid_t pid, const struct iovec *local, unsigned long nlocal, const struct iovec *remote,
+                         unsigned long nremote, unsigned long flags);
+bool plat_self_read(uint64_t a, void *to, size_t n, size_t *got) {
+    struct iovec local = {to, n}, remote = {(void *)(uintptr_t)a, n};
+    ssize_t r = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    if (got) *got = r > 0 ? (size_t)r : 0;
+    return r == (ssize_t)n;
+}
 bool plat_profile_focus(double dur, const char *path) { (void)dur, (void)path; return false; }
 bool plat_profile_threads(double dur, const uint32_t *tids, const char *const *labels, int n, const char *path) { (void)dur, (void)tids, (void)labels, (void)n, (void)path; return false; }

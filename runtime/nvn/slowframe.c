@@ -142,8 +142,10 @@ void slow_frame_present(uint64_t now, uint64_t gcpu) {
             const char *rw = NULL;
             uint64_t rwn = rq_render_longest(&rw);
             if (rw && rwn >= 5000000) PART("%srender thread longest: %s %.0f ms", sep, rw, rwn / 1e6);
-            // which threads worked in this frame, ms of CPU each (the rest of a thread's frame: it waited)
-            if (busy[0]) PART("%sthreads cpu: %s ms", sep, busy);
+            // which threads worked in this frame, ms of CPU each (the rest of a thread's frame: it waited); "threads -":
+            // not sampled (LARECOMP_PC_THREADS=1 samples them; never on Linux / macOS)
+            if (!strcmp(busy, "-")) PART("%sthreads -", sep);
+            else if (busy[0]) PART("%sthreads cpu: %s ms", sep, busy);
 #undef PART
             LOG("%s\n", b);
             // (held up by the GPU - this thread waiting on it or on the render thread, which waits on it - with little

@@ -1374,16 +1374,9 @@ KSharedMem *kernel_create_shared_memory(uint64_t size, void (*on_map)(KSharedMem
 }
 
 // (the "[pc]" log line's busiest threads) A game thread's label from its host thread id: "game <the game's name for
-// it>" - nn::os keeps the thread's ThreadType at TLS + 0x1f8, and its name there (below), each address checked against
-// the memory map before it is read - or "game <entry point>" when no name turns up there. false: not a game thread.
-static bool guest_readable(uint64_t a, uint64_t n) {
-    bool ok = false;
-    pthread_mutex_lock(&g_mlock);
-    for (int i = 0; i < nregions && !ok; i++)
-        ok = (regions[i].perm & 1) && a >= regions[i].addr && a + n <= regions[i].addr + regions[i].size;
-    pthread_mutex_unlock(&g_mlock);
-    return ok;
-}
+// it>" - nn::os keeps the thread's ThreadType at TLS + 0x1f8, and its name there (below), each read through
+// plat_self_read, which can't fault whatever the game unmapped meanwhile (and takes no lock of ours: only g_klock, to
+// find the thread) - or "game <entry point>" when no name turns up there. false: not a game thread.
 static void thread_name_copy(char name[33], const unsigned char *p) {  // (a C string of 1-31 printable characters, or "")
     int i = 0;
     while (i < 32 && p[i] >= 0x20 && p[i] < 0x7f) name[i] = (char)p[i], i++;
@@ -1399,15 +1392,17 @@ bool kernel_thread_label(uint32_t tid, char *out, size_t n) {
     pthread_mutex_unlock(&g_klock);
     if (!found) return false;
     char name[33] = "";
-    uint64_t tt = tlr ? *(const uint64_t *)(uintptr_t)(tlr + 0x1f8) : 0;  // (TLS: ours, always mapped)
+    unsigned char raw[32];
+    uint64_t tt = 0;
+    if (tlr && !plat_self_read(tlr + 0x1f8, &tt, 8, NULL)) tt = 0;
     // (the name's pointer: +0x1a0 in this SDK's ThreadType - version 0; +0x1a8 in version 1; the name's own buffer
     // at +0x180 if neither holds one - seen in Scarlet / Violet 4.0.0: MainThread, JobThread1...)
     static const int at[] = {0x1a0, 0x1a8};
     for (int k = 0; k < 2 && !name[0] && tt; k++) {
-        uint64_t np = guest_readable(tt + at[k], 8) ? *(const uint64_t *)(uintptr_t)(tt + at[k]) : 0;
-        if (np && guest_readable(np, 32)) thread_name_copy(name, (const unsigned char *)(uintptr_t)np);
+        uint64_t np = 0;
+        if (plat_self_read(tt + at[k], &np, 8, NULL) && np && plat_self_read(np, raw, sizeof raw, NULL)) thread_name_copy(name, raw);
     }
-    if (!name[0] && tt && guest_readable(tt + 0x180, 32)) thread_name_copy(name, (const unsigned char *)(uintptr_t)(tt + 0x180));
+    if (!name[0] && tt && plat_self_read(tt + 0x180, raw, sizeof raw, NULL)) thread_name_copy(name, raw);
     if (name[0]) snprintf(out, n, "game %s", name);
     else snprintf(out, n, "game %s%llx", is_main ? "main " : "", (unsigned long long)entry);
     return true;

@@ -67,6 +67,10 @@ uint32_t plat_thread_id(void);  // the calling thread's id in that list
 void *plat_thread_open(uint32_t tid);
 uint64_t plat_thread_open_cpu_ns(void *h);  // (0 if unknown)
 void plat_thread_close(void *h);
+// n bytes of this process's memory at a into `to` without faulting, even if it is unmapped meanwhile
+// (ReadProcessMemory / process_vm_readv / mach_vm_read_overwrite on itself). *got (may be NULL): how many were read.
+// false: not all of them.
+bool plat_self_read(uint64_t a, void *to, size_t n, size_t *got);
 // The calling thread is one of the frame's critical threads: on Windows, no power throttling (EcoQoS) for it and, on a
 // hybrid CPU, a preference for the performance cores (selected CPU sets; LARECOMP_PCORE=0: off). Elsewhere a no-op.
 enum { PLAT_PERF_GAME, PLAT_PERF_RENDER, PLAT_PERF_VSYNC };

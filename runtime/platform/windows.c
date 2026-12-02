@@ -648,6 +648,12 @@ static void samp_add(uint64_t rip, uint32_t tid) {
         if (samp[slot].rip == rip && samp[slot].tid == tid) { samp[slot].n++; return; }
     }
 }
+bool plat_self_read(uint64_t a, void *to, size_t n, size_t *got) {
+    SIZE_T r = 0;
+    BOOL ok = ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)a, to, n, &r);
+    if (got) *got = r;
+    return ok && r == n;
+}
 // LARECOMP_SAMPLE_EXEC=1 (with LARECOMP_SAMPLE): only the thread running the game's command lists (plat_sample_focus,
 // from runtime/nvn/vulkan/exec.c), ~1 kHz, each sample its whole call stack (RtlVirtualUnwind) -> build/stacks.txt:
 // "M <base> <size> <module path>" lines, then one "S <rip> <caller> <caller's caller> ..." line per sample
@@ -656,11 +662,10 @@ static void samp_add(uint64_t rip, uint32_t tid) {
 static volatile DWORD g_focus_tid;
 void plat_sample_focus(void) { if (!g_focus_tid) g_focus_tid = GetCurrentThreadId(); }
 #define STK_DEPTH 24
-// (the samplers) a suspended thread's call stack from its context into out (at most max frames): RtlVirtualUnwind,
-// each step only while the stack pointer stays inside that thread's own stack (its TEB's DeallocationStack..StackBase)
-// and moves up it - a frame whose unwind data doesn't fit the code it stopped in (the game's generated code between
-// two instructions, a driver's) gave a stack pointer outside it, and the next step read there: the game profile
-// stopped the game with an access violation in RtlVirtualUnwind (2026-12-01, 0x4cd24004f8). Returns the frames written.
+// (the samplers) a thread's own stack (its TEB's DeallocationStack..StackBase): the top of it is copied for the walk
+// (unwind_stack, below). Walking the live stack, a frame whose unwind data doesn't fit the code it stopped in (the
+// game's generated code between two instructions, a driver's) gave a stack pointer outside it, and the next step read
+// there: the game profile stopped the game with an access violation in RtlVirtualUnwind (2026-12-01, 0x4cd24004f8).
 typedef LONG(NTAPI *NtQIT_t)(HANDLE, int, PVOID, ULONG, PULONG);
 static bool thread_stack_bounds(HANDLE h, uint64_t *lo, uint64_t *hi) {
     static NtQIT_t qit;
@@ -673,55 +678,172 @@ static bool thread_stack_bounds(HANDLE h, uint64_t *lo, uint64_t *hi) {
     if (!*lo) *lo = *(const uint64_t *)(teb + 0x10);  // (NT_TIB.StackLimit)
     return *lo && *hi > *lo;
 }
-// Bounds aren't enough either: a frame unwound through its frame register (RBP) reads where that register points, and
-// a thread stopped where it doesn't hold the frame yet (or a frame of code whose unwind data doesn't match it) sent
-// RtlVirtualUnwind to an address inside no memory (a stress test of every thread: 0x3b50800a58). So the sampler thread
-// arms unw_veh around each walk: an access violation there goes back to the walk's start (the context taken there by
-// RtlCaptureContext) and the walk ends - that sample keeps the frames found before. Only the sampler thread, only while
-// it walks: every other fault goes on to the crash handler as before.
-static __thread volatile int unw_armed, unw_faulted;
-static __thread CONTEXT *unw_ctx;
-static LONG CALLBACK unw_veh(PEXCEPTION_POINTERS ep) {
-    if (!unw_armed || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
-    unw_armed = 0;
-    unw_faulted = 1;
-    *ep->ContextRecord = *unw_ctx;
-    return EXCEPTION_CONTINUE_EXECUTION;
+// Walking a stack without ever faulting or waiting on a lock its thread may hold (the samplers below):
+// - the images first (unw_images, before any thread is suspended: listing modules takes the loader lock, which a
+//   suspended thread may hold). Each is pinned (a reference of ours, so its unwind data stays mapped) and its exception
+//   directory (.pdata) noted; a frame is unwound only when its address is in one of them, its RUNTIME_FUNCTION found by
+//   a binary search of our own - not RtlLookupFunctionEntry, which faulted on an address outside every image and takes
+//   the loader's function-table lock;
+// - while the thread is suspended, only its context and a copy of the top of its stack (unw_copy: ReadProcessMemory,
+//   which can't fault). It runs again before the walk;
+// - the walk (unwind_stack) is on that copy: the registers that point into the stack are moved onto it, and a step
+//   runs only when everything RtlVirtualUnwind will read there - worked out from the function's unwind codes, chained
+//   ones too - lies inside the copy (else the walk ends: that sample keeps the frames found before). It reads nothing
+//   else but the pinned image's unwind data and code.
+// (Before: a vectored exception handler caught the walk's faults - process-wide and first. MSYS2's clang compiles
+// __try / __except for this target but doesn't catch with it, so the walk is made unable to fault instead.)
+typedef struct { uint64_t lo, hi; const RUNTIME_FUNCTION *pd; uint32_t npd; HMODULE pin; } UnwImg;
+typedef struct { UnwImg *img; int n; } UnwImgs;
+static int unw_img_cmp(const void *a, const void *b) {
+    uint64_t x = ((const UnwImg *)a)->lo, y = ((const UnwImg *)b)->lo;
+    return x < y ? -1 : x > y;
 }
-static INIT_ONCE unw_once = INIT_ONCE_STATIC_INIT;
-static BOOL CALLBACK unw_init(PINIT_ONCE o, PVOID p, PVOID *c) {
-    (void)o, (void)p, (void)c;
-    AddVectoredExceptionHandler(1, unw_veh);  // (first: before the crash handler sees it)
-    return TRUE;
+static void unw_images(UnwImgs *t) {
+    HMODULE mods[1024];
+    DWORD need = 0;
+    t->n = 0;
+    t->img = NULL;
+    if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &need)) return;
+    int nm = (int)(need / sizeof *mods);
+    if (nm > 1024) nm = 1024;
+    t->img = calloc((size_t)nm, sizeof *t->img);
+    for (int i = 0; t->img && i < nm; i++) {
+        MODULEINFO mi;
+        HMODULE pin;
+        if (!K32GetModuleInformation(GetCurrentProcess(), mods[i], &mi, sizeof mi)) continue;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)mi.lpBaseOfDll, &pin)) continue;
+        const uint8_t *b = mi.lpBaseOfDll;
+        const IMAGE_NT_HEADERS64 *nt = (const IMAGE_NT_HEADERS64 *)(b + ((const IMAGE_DOS_HEADER *)b)->e_lfanew);
+        const IMAGE_DATA_DIRECTORY *ex = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+        if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || !ex->VirtualAddress || !ex->Size) {
+            FreeLibrary(pin);
+            continue;
+        }
+        UnwImg *m = &t->img[t->n++];
+        m->lo = (uint64_t)(uintptr_t)b, m->hi = m->lo + mi.SizeOfImage, m->pin = pin;
+        m->pd = (const RUNTIME_FUNCTION *)(b + ex->VirtualAddress), m->npd = ex->Size / sizeof(RUNTIME_FUNCTION);
+    }
+    qsort(t->img, (size_t)t->n, sizeof *t->img, unw_img_cmp);
 }
-static int unwind_stack(CONTEXT *c, uint64_t lo, uint64_t hi, uint64_t *out, int max) {
-    InitOnceExecuteOnce(&unw_once, unw_init, NULL, NULL);
-    static __thread volatile int depth;
-    static __thread CONTEXT back;  // (16-byte aligned, as CONTEXT is declared)
-    depth = 0;
-    unw_faulted = 0;
-    RtlCaptureContext(&back);
-    if (unw_faulted) { unw_faulted = 0; return depth; }  // (came back here from unw_veh: the walk is over)
-    unw_ctx = &back;
-    unw_armed = 1;
+static void unw_images_free(UnwImgs *t) {
+    for (int i = 0; i < t->n; i++) FreeLibrary(t->img[i].pin);
+    free(t->img);
+    t->img = NULL, t->n = 0;
+}
+// (the walk) the image and function entry of a code address; NULL: in no listed image (*m NULL) or a leaf (no entry)
+static const RUNTIME_FUNCTION *unw_lookup(const UnwImgs *t, uint64_t pc, const UnwImg **m) {
+    int lo = 0, hi = t->n - 1;
+    *m = NULL;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (pc < t->img[mid].lo) hi = mid - 1;
+        else if (pc >= t->img[mid].hi) lo = mid + 1;
+        else { *m = &t->img[mid]; break; }
+    }
+    if (!*m) return NULL;
+    uint32_t rva = (uint32_t)(pc - (*m)->lo);
+    uint32_t a = 0, b = (*m)->npd;
+    while (a < b) {
+        uint32_t mid = (a + b) / 2;
+        const RUNTIME_FUNCTION *f = &(*m)->pd[mid];
+        if (rva < f->BeginAddress) b = mid;
+        else if (rva >= f->EndAddress) a = mid + 1;
+        else return f->UnwindData & 1 ? (const RUNTIME_FUNCTION *)(uintptr_t)((*m)->lo + (f->UnwindData & ~1u)) : f;
+    }
+    return NULL;  // (x64: an odd UnwindData is the RVA of the function's primary entry - an indirect one)
+}
+// (the walk) how many bytes above its base (the stack pointer, or the frame register less its offset) unwinding this
+// function reads: its pushes and allocations and the return address, and its saves - chained entries added on (an
+// upper bound). -1: a code not known here (not unwound).
+static int64_t unw_reach(const UnwImg *m, const RUNTIME_FUNCTION *f, int *frame_reg, uint32_t *frame_off) {
+    int64_t total = 0;
+    *frame_reg = 0, *frame_off = 0;
+    for (int chain = 0; f && chain < 32; chain++) {
+        if (f->UnwindData >= m->hi - m->lo) return -1;
+        const uint8_t *ui = (const uint8_t *)(uintptr_t)(m->lo + f->UnwindData);
+        int ver = ui[0] & 7, flags = ui[0] >> 3, n = ui[2];
+        if (ver != 1 && ver != 2) return -1;
+        if (!chain && (ui[3] & 15)) *frame_reg = ui[3] & 15, *frame_off = (uint32_t)(ui[3] >> 4) * 16;
+        const uint16_t *c = (const uint16_t *)(ui + 4);
+        int64_t sp = 0, save = 0;
+        for (int i = 0; i < n; i++) {
+            int op = (c[i] >> 8) & 15, info = c[i] >> 12;
+            switch (op) {
+            case 0: sp += 8; break;                                               // UWOP_PUSH_NONVOL
+            case 1:                                                               // UWOP_ALLOC_LARGE
+                if (!info) { if (i + 1 >= n) return -1; sp += (int64_t)c[i + 1] * 8, i += 1; }
+                else { if (i + 2 >= n) return -1; sp += (int64_t)(c[i + 1] | (uint32_t)c[i + 2] << 16), i += 2; }
+                break;
+            case 2: sp += info * 8 + 8; break;                                    // UWOP_ALLOC_SMALL
+            case 3: break;                                                        // UWOP_SET_FPREG
+            case 4: if (i + 1 >= n) return -1; save = save > c[i + 1] * 8 + 8 ? save : c[i + 1] * 8 + 8; i += 1; break;
+            case 5: {                                                             // UWOP_SAVE_NONVOL_FAR
+                if (i + 2 >= n) return -1;
+                int64_t o = (int64_t)(c[i + 1] | (uint32_t)c[i + 2] << 16) + 8;
+                save = save > o ? save : o, i += 2;
+                break;
+            }
+            case 6: if (ver != 2) return -1; break;                               // UWOP_EPILOG (version 2: no read)
+            case 8: if (i + 1 >= n) return -1; save = save > c[i + 1] * 16 + 16 ? save : c[i + 1] * 16 + 16; i += 1; break;
+            case 9: {                                                             // UWOP_SAVE_XMM128_FAR
+                if (i + 2 >= n) return -1;
+                int64_t o = (int64_t)(c[i + 1] | (uint32_t)c[i + 2] << 16) + 16;
+                save = save > o ? save : o, i += 2;
+                break;
+            }
+            case 10: sp += info ? 48 : 40; break;                                 // UWOP_PUSH_MACHFRAME
+            default: return -1;
+            }
+        }
+        total += sp > save ? sp : save;  // (a save's offset is from the base, inside what the frame allocated)
+        if (!(flags & UNW_FLAG_CHAININFO)) break;
+        f = (const RUNTIME_FUNCTION *)(c + ((n + 1) & ~1));
+    }
+    return total + 8;  // (the return address)
+}
+// (a suspended thread) its stack from sp up, at most UNW_COPY bytes, into buf; the bytes copied
+enum { UNW_COPY = 128 << 10 };
+static size_t unw_copy(uint64_t sp, uint64_t hi, uint8_t *buf) {
+    if (sp >= hi) return 0;
+    size_t n = hi - sp < UNW_COPY ? (size_t)(hi - sp) : UNW_COPY;
+    SIZE_T got = 0;
+    ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)sp, buf, n, &got);
+    return (size_t)got & ~(size_t)7;
+}
+// The walk: c the thread's context when it was stopped, buf the copy of its stack from c->Rsp (n bytes). The frames'
+// code addresses into out (at most max). c is changed.
+static int unwind_stack(const UnwImgs *t, CONTEXT *c, const uint8_t *buf, size_t n, uint64_t *out, int max) {
+    uint64_t olo = c->Rsp, ohi = olo + n, clo = (uint64_t)(uintptr_t)buf, chi = clo + n;
+    DWORD64 *reg = &c->Rax;  // (Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8-R15: the unwind codes' register numbers)
+    int depth = 0;
     while (depth < max && c->Rip) {
-        out[depth] = c->Rip;
-        depth = depth + 1;
-        if (c->Rsp < lo || c->Rsp + 8 > hi) break;
-        DWORD64 base, sp0 = c->Rsp;
-        PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(c->Rip, &base, NULL);
-        if (!fe) {  // (a leaf has no frame: its return address is on top; deeper, no unwind data - stop)
+        out[depth++] = c->Rip;
+        for (int r = 0; r < 16; r++)  // (onto the copy: what points into the stack - Rsp, a frame register)
+            if (reg[r] >= olo && reg[r] < ohi) reg[r] = reg[r] - olo + clo;
+        if (c->Rsp < clo || c->Rsp + 8 > chi) break;
+        const UnwImg *m;
+        const RUNTIME_FUNCTION *f = unw_lookup(t, c->Rip, &m);
+        if (!m) break;  // (in no image: no unwind data to trust)
+        DWORD64 sp0 = c->Rsp;
+        if (!f) {  // (a leaf has no frame: its return address is on top; deeper, no unwind data - stop)
             if (depth > 1) break;
             c->Rip = *(const DWORD64 *)(uintptr_t)c->Rsp;
             c->Rsp += 8;
             continue;
         }
+        int fr;
+        uint32_t fo;
+        int64_t reach = unw_reach(m, f, &fr, &fo);
+        if (reach < 0 || c->Rsp + (uint64_t)reach > chi) break;
+        if (fr) {  // (a frame register: the base may be it less its offset, past the prologue)
+            uint64_t base = reg[fr] - fo;
+            if (reg[fr] < clo + fo || base + (uint64_t)reach > chi) break;
+        }
         void *hd;
         DWORD64 ef;
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c->Rip, fe, c, &hd, &ef, NULL);
-        if (c->Rsp <= sp0 || c->Rsp > hi) break;  // (a step must go up the stack, and stay in it)
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, m->lo, c->Rip, (PRUNTIME_FUNCTION)f, c, &hd, &ef, NULL);
+        if (c->Rsp <= sp0 || c->Rsp > chi) break;  // (a step must go up the stack, and stay in the copy)
     }
-    unw_armed = 0;
     return depth;
 }
 static size_t stack_sampler_to(double dur, bool all, const char *path);
@@ -775,19 +897,25 @@ static DWORD WINAPI gprof_main(void *arg) {
     size_t cap = (size_t)(j->dur * 1100) * (size_t)(nh ? nh : 1) + 64, n = 0;
     uint64_t (*stk)[STK_DEPTH] = calloc(cap, sizeof *stk);
     uint32_t *who = calloc(cap, sizeof *who);
+    uint8_t *copy = malloc(UNW_COPY);
+    UnwImgs imgs;
+    unw_images(&imgs);  // (no thread of ours suspended yet: see unw_images)
     ULONGLONG end = GetTickCount64() + (ULONGLONG)(j->dur * 1000);
-    while (stk && who && nh && GetTickCount64() < end && n < cap) {
+    while (stk && who && copy && nh && GetTickCount64() < end && n < cap) {
         for (int t = 0; t < nh && n < cap; t++) {
             CONTEXT c = {.ContextFlags = CONTEXT_FULL};
             if (SuspendThread(hs[t]) == (DWORD)-1) continue;
-            if (GetThreadContext(hs[t], &c)) {  // (unwound while it is suspended: its stack can't change)
-                unwind_stack(&c, slo[t], shi[t], stk[n], STK_DEPTH);
-                who[n++] = ids[t];
-            }
+            bool got = GetThreadContext(hs[t], &c);
+            size_t cn = got ? unw_copy(c.Rsp, shi[t], copy) : 0;  // (suspended: only its context and its stack's top)
             ResumeThread(hs[t]);
+            if (!got) continue;
+            unwind_stack(&imgs, &c, copy, cn, stk[n], STK_DEPTH);
+            who[n++] = ids[t];
         }
         Sleep(1);
     }
+    unw_images_free(&imgs);
+    free(copy);
     for (int t = 0; t < nh; t++) CloseHandle(hs[t]);
     FILE *f = stk && who ? fopen(j->path, "w") : NULL;
     if (f) {
@@ -873,24 +1001,33 @@ static size_t stack_sampler_to(double dur, bool all, const char *path) {
     }
     size_t cap = (size_t)(dur * 1100) * (all ? 8 : 1) + 64, n = 0;
     uint64_t (*stk)[STK_DEPTH] = calloc(cap, sizeof *stk);
+    uint64_t *shi = calloc((size_t)nh, sizeof *shi);  // (each thread's stack top; 0: no bounds - not sampled)
+    for (int t = 0; shi && t < nh; t++) {
+        uint64_t lo;
+        if (!thread_stack_bounds(hs[t], &lo, &shi[t])) shi[t] = 0;
+    }
+    uint8_t *copy = malloc(UNW_COPY);
+    UnwImgs imgs;
+    unw_images(&imgs);  // (no thread of ours suspended yet: see unw_images)
     ULONGLONG end = GetTickCount64() + (ULONGLONG)(dur * 1000);
-    while (GetTickCount64() < end && n < cap) {
+    while (stk && shi && copy && GetTickCount64() < end && n < cap) {
         for (int t = 0; t < nh && n < cap; t++) {
             HANDLE h = hs[t];
+            if (!shi[t]) continue;
             CONTEXT c = {.ContextFlags = CONTEXT_FULL};
             if (SuspendThread(h) == (DWORD)-1) continue;
-            bool waiting = false;
-            if (GetThreadContext(h, &c)) {  // (unwound while it is suspended: its stack can't change)
-                for (int i = 0; all && i < 3; i++) waiting |= c.Rip >= wait_lo[i] && c.Rip < wait_hi[i];
-                uint64_t lo, hi;
-                if (!waiting && thread_stack_bounds(h, &lo, &hi)) unwind_stack(&c, lo, hi, stk[n], STK_DEPTH);
-                else waiting = true;  // (no stack bounds: not unwound, not counted)
-                if (!waiting) n++;
-            }
+            bool waiting = false, got = GetThreadContext(h, &c);
+            for (int i = 0; got && all && i < 3; i++) waiting |= c.Rip >= wait_lo[i] && c.Rip < wait_hi[i];
+            size_t cn = got && !waiting ? unw_copy(c.Rsp, shi[t], copy) : 0;  // (suspended: its context and stack top only)
             ResumeThread(h);
+            if (!got || waiting) continue;
+            unwind_stack(&imgs, &c, copy, cn, stk[n++], STK_DEPTH);
         }
         Sleep(1);
     }
+    unw_images_free(&imgs);
+    free(copy);
+    free(shi);
     for (int t = 0; t < nh; t++) CloseHandle(hs[t]);
     FILE *f = fopen(path, "w");
     if (f) {
