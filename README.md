@@ -8,14 +8,14 @@
 
 **A native PC port and static recompiler for *Pokémon Violet* and *Pokémon Scarlet* (v4.0.0), running directly on Vulkan.**
 
-[![Release v0.7.0](https://img.shields.io/badge/release-v0.7.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.7.0)
+[![Release v0.8.0](https://img.shields.io/badge/release-v0.8.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.8.0)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20x64%20%7C%20Linux%20x86__64-2563eb?style=flat-square)](#downloads)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
 
 **English** · [Português (Brasil)](README.pt-BR.md)
 
 [Downloads](#downloads) ·
-[What's New](#whats-new--v061) ·
+[What's New](#whats-new--v080) ·
 [Features](#features) ·
 [Getting Started](#quick-start) ·
 [Report an issue](../../issues) ·
@@ -34,26 +34,23 @@
 >
 > I inherited this project from [fabioschmidt01](https://github.com/fabioschmidt01), since he was going to focus on Legends Arceus. Big thanks @fabioschmidt01, it has been a great project.
 
-## What's New — v0.7.0
+## What's New — v0.8.0
 
-**[PokeV-Recomp v0.7.0](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.7.0)** ([full release notes](docs/releases/v0.7.0.md)) adds new cheats to the launcher's **Cheats** tab for Pokémon Scarlet and Violet:
+**[PokeV-Recomp v0.8.0](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.8.0)** ([full release notes](docs/releases/v0.8.0.md)) adds an in-game **Trade Evolution → Level Evolution** cheat to the **F1** menu (**Cheats** tab) for Pokémon Scarlet and Violet:
 
-- **Exp. Candies XS, S, M, L and XL:** set the quantity (`1–999`) in your Items pocket, like Rare Candies.
-- **Shiny Charm toggle:** an ON/OFF switch that shows whether your save has the charm.
-  - Turning it on is always allowed.
-  - Turning it off is allowed only while your Paldea Pokédex is incomplete.
-  - Only the item changes: event and story flags are never touched.
+- **Trade Evolution → Level Evolution:** session-only toggle (off by default, resets on restart) enabling all 16 trade-evolution routes on level-up once level and held-item requirements are met.
+- **Held-item rules preserved:** consumes evolution items as expected (e.g., King's Rock, Metal Coat, Electirizer), while preserving Up-Grade and Dubious Disc for Porygon and Porygon2.
 
-*(The shiny rate cheat is still under investigation and not part of this release. Earlier features, from the `PKHeX.Core` **Cheats** tab to the party sprites of `v0.6.1`, are all included.)*
+*(Earlier features, from the `PKHeX.Core` **Cheats** tab and Exp. Candies / Shiny Charm toggle of `v0.7.0` to the party sprites of `v0.6.1`, are all included.)*
 
 ## Downloads
 
 | Platform | Package | Notes |
 |---|---|---|
-| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.7.0/PokeV-Recomp-linux-x86_64.AppImage) | Portable AppImage (`GLIBC_2.35` baseline), includes `zaimport` & `zaprompts` |
-| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.7.0/PokeV-Recomp-windows-x64.zip) | Portable ZIP built with MSYS2 UCRT64 & .NET 8 |
-| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.7.0/SHA256SUMS) | Verify download integrity |
-| **Release Notes** | [v0.7.0 on GitHub](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.7.0) · [`docs/releases/v0.7.0.md`](docs/releases/v0.7.0.md) | Complete changelog & artifact list |
+| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.8.0/PokeV-Recomp-linux-x86_64.AppImage) | Portable AppImage (`GLIBC_2.35` baseline), includes `zaimport` & `zaprompts` |
+| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.8.0/PokeV-Recomp-windows-x64.zip) | Portable ZIP built with MSYS2 UCRT64 & .NET 8 |
+| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.8.0/SHA256SUMS) | Verify download integrity |
+| **Release Notes** | [v0.8.0 on GitHub](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.8.0) · [`docs/releases/v0.8.0.md`](docs/releases/v0.8.0.md) | Complete changelog & artifact list |
 
 > [!NOTE]
 > Release downloads are published for **Linux x86_64** and **Windows x64**. macOS (Apple Silicon) builds are validated in CI, but no downloadable macOS release package is published yet.
@@ -193,6 +190,7 @@ Every fix and its validation state is logged in
 - **Pokémon Party Display (Improved in `v0.6.1`)**: Displays all 6 party slots (`PK9` `0x158` stride) with per-game save isolation, runtime-extracted RomFS sprites (`trpmcatalog` + BC2/BC3/BC7 decoding), form mapping, and Poké Ball fallback.
 - **Cheat Management (Introduced in `v0.6.0`)**: Dedicated **Cheats** tab powered by `PKHeX.Core` with independent Violet/Scarlet selection, categories, search, inline quantity editing (`1–999` + `±10`), batch apply, automatic dated backups, and `SwishCrypto` checksum validation for Master Balls, Rare Candies, Golden Bottle Caps, Ability Capsules/Patches, and legal TMs.
 - **Exp. Candies & Shiny Charm (Added in `v0.7.0`)**: Exp. Candy XS–XL quantities (`1–999`) and a Shiny Charm ON/OFF toggle read from the save. Turning it off is allowed only while the Paldea Pokédex is incomplete, and it never changes event flags.
+- **Trade Evolution → Level Evolution (Added in `v0.8.0`)**: Session-only **F1 → Cheats** toggle enabling all 16 trade-evolution routes by level-up with proper held-item rules.
 - **Save Management (`v0.5.0`)**: Independent **Saves** and **Files** tabs managing `save/` (Violet) and `save/scarlet/` (Scarlet), dated backups, import/export, and per-game directories.
 - **Mod Management (`v0.5.0`)**: Shared `mods/<name>/romfs` library layered over game files with deterministic load order (`mods_order`), a global toggle (`mods_off`), and independent per-game toggles (`mods_violet_off`, `mods_scarlet_off`). A Brazilian Portuguese translation by [PKG Traduções](https://pkgtraducoes.com.br/) installs this way (not included: get it from them).
 - **Global Settings & Automatic Updates**: Graphics, audio, controls, performance, and interface settings apply globally; async update checker supports SHA-256 verified updates on Linux AppImage and Windows ZIP.

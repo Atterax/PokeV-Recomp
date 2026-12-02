@@ -1048,6 +1048,21 @@ static void tab_game(void) {
     opt_end();
 }
 
+// Scarlet / Violet: session-only cheats (runtime/hle/sv_cheats.c), volatile across restarts.
+static void sv_cheats_draw(float scale) {
+    opt_begin("##sv_cheats", scale);
+    opt_section(TR("Session Cheats", "Cheats da Sessão"));
+    bool on = sv_cheat_trade_evo_get();
+    if (opt_toggle("Trade Evolution -> Level Evolution", &on, false,
+                   TR("Trade evolutions (haunter, scyther, slowpoke, porygon, etc.) trigger on level up. "
+                      "Item-holding rules apply; resets on restart.",
+                      "Evoluções por troca passam a ocorrer por nível ao atingir os requisitos. "
+                      "Reseta ao reiniciar o jogo."))) {
+        sv_cheat_trade_evo_set(on);  // session-only: never saved to larecomp.ini
+    }
+    opt_end();
+}
+
 extern "C" bool inventory_overlay_wanted(void);
 extern "C" bool tracker_overlay_wanted(void);
 extern "C" bool tracker_dungeon_wanted(void);
@@ -1221,6 +1236,11 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
         static const int ids[] = {8, 0, 1, 10, 9};
         for (int i = 0; i < 5; i++)
             if (ids[i] != 9 || in_game) tabs[ntabs++] = {names[i], ids[i], true};
+        if (in_game) {
+            tabs[ntabs] = tabs[ntabs - 1];
+            tabs[ntabs - 1] = {TR("Cheats", "Cheats"), 11, true};
+            ntabs++;
+        }
     } else {
         static const char *names[] = {"Video", "Audio", "Save Editor", "Randomizer", "Warp", "Cheats", "Gameplay",
                                       "Cosmetics", "Controls", "Quit"};
@@ -1344,6 +1364,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                 case 8: controls_tab_draw(scale); break;
                 case 9: tab_quit(scale, in_game); break;
                 case 10: tab_game(); break;
+                case 11: sv_cheats_draw(scale); break;
                 }
                 static const char *scroll_test = getenv("LARECOMP_MENU_SCROLL");  // test hook: page scroll, 0..1
                 if (scroll_test) ImGui::SetScrollY(ImGui::GetScrollMaxY() * (float)atof(scroll_test));

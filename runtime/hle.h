@@ -45,3 +45,7 @@ typedef void (*ResetFn)(void);
 
 #define RES_OK 0u
 #define MAKE_RESULT(module, desc) ((uint32_t)(module) | ((uint32_t)(desc) << 9))
+
+// Scarlet / Violet session-only cheats (runtime/hle/sv_cheats.c)
+bool sv_cheat_trade_evo_get(void);
+void sv_cheat_trade_evo_set(bool on);

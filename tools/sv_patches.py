@@ -158,6 +158,76 @@ def _sv_timeline_time(gen, a):
             f'  /* {a:#x}: a sequence player\'s new time: one-frame clips as moments */')
 
 
+def _sv_evo_capture_species(gen, a):
+    # 0x7000bf40f8: mov w25, w0 in CheckEvoCore (0x7000bf40b8)
+    # x23 = pPokeParam, w24 = species (National Dex ID), w0 = form. Captures them in _Thread_local keyed by
+    # pPokeParam before CanEvolve and the route loop run.
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x2a0003f9, hex(w)  # mov w25, w0
+    return ('{ extern void rt_sv_evo_capture_species(uint64_t param, uint16_t species, uint16_t form); '
+            'rt_sv_evo_capture_species(c->x[23], (uint16_t)(c->x[24] & 0xffffu), (uint16_t)(c->x[0] & 0xffffu)); '
+            'c->x[25] = (uint32_t)c->x[0]; }'
+            f'  /* {a:#x}: SV 4.0.0 CheckEvoCore capture species/form */')
+
+
+def _sv_evo_capture_held_item(gen, a):
+    # 0x7000bf4c18: mov w1, #0xf in CanEvolve (0x7000bf4bf4)
+    # x19 = pPokeParam, w0 = held_item returned by GetHeldItem (0x7000d974d8).
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x528001e1, hex(w)  # mov w1, #0xf
+    return ('{ extern void rt_sv_evo_capture_held_item(uint64_t param, uint16_t held_item); '
+            'rt_sv_evo_capture_held_item(c->x[19], (uint16_t)(c->x[0] & 0xffffu)); '
+            'c->x[1] = 0xf; }'
+            f'  /* {a:#x}: SV 4.0.0 CanEvolve capture held_item */')
+
+
+def _sv_evo_level_override(gen, a):
+    # 0x7000bf55e8: ldrb w8, [x19, #6] in isSatisfyEvolutionConditionByLevelUp (0x7000bf55c0)
+    # x20 = pPokeParam, x19 = EvoRoute* (method +0, arg +2, nextSpecies +4, minLevel +6), w0 = current level.
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x39401a68, hex(w)  # ldrb w8, [x19, #6]
+    return ('{ extern int rt_sv_evo_level_override(uint64_t param, uint16_t method, uint16_t next_species, uint32_t level); '
+            'int ov_ = rt_sv_evo_level_override(c->x[20], LD16(c->x[19]), LD16(c->x[19] + 4), (uint32_t)c->x[0]); '
+            'if (ov_ >= 0) { c->x[21] = (uint64_t)ov_; goto L_7000bf5b68; } '
+            'c->x[8] = LD8(c->x[19] + 6); }'
+            f'  /* {a:#x}: SV 4.0.0 Trade Evolution -> Level Evolution override */')
+
+
+def _sv_evo_consume_guard(gen, a):
+    # 0x700186f754: tst x8, x9 in ExecuteEvolution (0x700186f62c)
+    # w25 = beforeDevNo (species), w20 = method. Preserves held items when cheat rule says consume_held_item = false.
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0xea09011f, hex(w)  # tst x8, x9
+    return ('{ extern _Bool rt_sv_evo_should_consume_item(uint16_t before_species, uint16_t method); '
+            'if (!rt_sv_evo_should_consume_item((uint16_t)(c->x[25] & 0xffffu), (uint16_t)(c->x[20] & 0xffffu))) '
+            'goto L_700186f798; '
+            'uint64_t r_ = c->x[8] & c->x[9]; '
+            'c->nzcv = (c->nzcv & ~0xF0000000u) | ((uint32_t)((r_ >> 63) & 1) << 31) | ((uint32_t)(r_ == 0) << 30); }'
+            f'  /* {a:#x}: SV 4.0.0 TradeHeldItem item preservation guard */')
+
+
+def _sv_evo_exec_capture(gen, a):
+    # 0x700186f660: mov w22, w0 in ExecuteEvolution (0x700186f62c)
+    # x19 = pPokeParam, w25 = beforeDevNo (species), w0 = beforeFormNo (form).
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x2a0003f6, hex(w)  # mov w22, w0
+    return ('{ extern void rt_sv_evo_exec_capture(uint64_t param, uint16_t before_species, uint16_t before_form); '
+            'rt_sv_evo_exec_capture(c->x[19], (uint16_t)(c->x[25] & 0xffffu), (uint16_t)(c->x[0] & 0xffffu)); '
+            'c->x[22] = (uint32_t)c->x[0]; }'
+            f'  /* {a:#x}: SV 4.0.0 ExecuteEvolution capture EC/species/form */')
+
+
+def _sv_evo_trade_enter(gen, a):
+    # 0x7001cf4964: mov x0, x3 in TradeCore (0x7001cf494c)
+    # x3 = pPokeParam. Invalidates any pending level-up approval for this Pokémon's EC.
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0xaa0303e0, hex(w)  # mov x0, x3
+    return ('{ extern void rt_sv_evo_trade_enter(uint64_t param); '
+            'rt_sv_evo_trade_enter(c->x[3]); '
+            'c->x[0] = c->x[3]; }'
+            f'  /* {a:#x}: SV 4.0.0 TradeCore invalidate pending cheat approval */')
+
+
 def sv_patches(build):
     if build.lower() in SV_BUILDS:
         return {
@@ -173,5 +243,11 @@ def sv_patches(build):
             0x7000b46da0: _sv_lua_frame_time,
             0x7000b92780: _sv_lua_clock_slot,
             0x7000b83d94: _sv_timeline_time,
+            0x7000bf40f8: _sv_evo_capture_species,
+            0x7000bf4c18: _sv_evo_capture_held_item,
+            0x7000bf55e8: _sv_evo_level_override,
+            0x700186f754: _sv_evo_consume_guard,
+            0x700186f660: _sv_evo_exec_capture,
+            0x7001cf4964: _sv_evo_trade_enter,
         }
     return {}
