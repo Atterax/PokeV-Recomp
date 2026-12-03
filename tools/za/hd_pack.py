@@ -8,8 +8,10 @@
 # after a game update or a new mod):
 #   extract - decode the colour textures' top level to build/hdwork/src/<hash>.png (+ meta.tsv)
 #   upscale - Real-ESRGAN 4x (realesrgan-x4plus; realesrgan-ncnn-vulkan, put in tools/hdtools/realesrgan), kept at 2x
-#   blend   - with back as much of the original's fine detail as the model smoothed away (grain: asphalt, stone)
-#   encode  - texconv (DirectXTex, tools/hdtools/texconv.exe): BC7 (sRGB when the game's was) with every mip level
+#   blend   - with back as much of the original's fine detail as the model smoothed away (grain: asphalt, stone);
+#             the sky's cloud sprites also lose the game's compression blocks in their faint halo (CLOUD, below)
+#   encode  - texconv (DirectXTex, tools/hdtools/texconv.exe): BC7 (sRGB when the game's was) with every mip level;
+#             the cloud sprites RGBA8 .png
 #   auto    - the four for the whole game, in batches of --batch textures, each batch's work files deleted once it is in
 #             --out (the whole game at once would want ~40 GB of them): what the start screen runs (Files > HD
 #             textures, runtime/ui/launcher.mm; frozen as zahd, tools/zahd.spec). Stopped at any point, it goes on
@@ -48,6 +50,7 @@ args = ap.parse_args()
 SRC, UP, FIN, ENC = (os.path.join(args.work, d) for d in ('src', 'up', 'final', 'enc'))
 META = os.path.join(args.work, 'meta.tsv')
 SKIP = os.path.join(args.work, 'skip.txt')  # (auto: textures that turned out to be data, not colour: not tried again)
+CLOUDS = os.path.join(args.work, 'clouds.txt')  # (the sky's cloud sprites made with their soft halo: see CLOUD)
 for d in (SRC, UP, FIN, ENC, args.out): os.makedirs(d, exist_ok=True)
 
 # ------------------------------------------------------------------ native helpers
@@ -85,6 +88,13 @@ DATA = re.compile(r'_(nrm|normal|n|msk|mask|lym|ao|rgn|mtl|pck|lgt|spc|specular|
                   # the ground's grass / dirt / rock mix came out wrong - red and blue patches, speckled cliffs), the
                   # sky's cloud layers (data: the sky changed) and the depth of field's kernel
                   r'splatmap|cloud_layer|bokeh', re.I)
+# Pokémon Scarlet / Violet's sky clouds (objects_un_dlc2_cloud01_plus01 - the base game's 512 one is the same texture -,
+# the cloudtest sprites): a cloud's shape in alpha, its normals in RGB (the sky lights them). Their faint halo, alpha
+# 1-40 of 255, carries the game's block compression: 4x4 steps, at 1-2 screen pixels a texel squares of 8-16 px around
+# every cloud against the night sky (and kept by the 2x: the alpha is the original's, scaled). soft_halo blurs them out
+# there, and they stay RGBA8 (.png): BC7 again brings the steps back (alpha off by up to 26). Packs made before
+# (clouds.txt doesn't list them) make them again.
+CLOUD = re.compile(r'^objects_un_\w*cloud', re.I)
 
 
 def decode_top(t):
@@ -111,6 +121,30 @@ def looks_like_data(im):
     if b > 200 and abs(r - 128) < 30 and abs(g - 128) < 30: return True
     if b < 20 and 70 < r < 190 and 70 < g < 190: return True
     return False
+
+
+def soft_halo(im, sigma=3.0, lo=24, hi=96):
+    """a cloud sprite's faint halo (blurred alpha under lo: all blur; over hi: the sprite's own) without the game's
+    compression blocks (sigma in pack texels: the game's 4x4 blocks are 8 here)"""
+    a = np.asarray(im.convert('RGBA'), np.float32)
+    r = int(3 * sigma + 0.5)
+    x = np.arange(-r, r + 1)
+    k = np.exp(-x * x / (2 * sigma * sigma))
+    k /= k.sum()
+    def blur(c):  # (wrapping: the game samples these with wrap; separable)
+        p = np.pad(c, r, mode='wrap')
+        p = sum(k[i] * p[:, i:i + c.shape[1]] for i in range(2 * r + 1))
+        return sum(k[i] * p[i:i + c.shape[0], :] for i in range(2 * r + 1))
+    b = np.stack([blur(a[..., c]) for c in range(4)], -1)
+    t = np.clip((b[..., 3] - lo) / (hi - lo), 0, 1)
+    w = (1 - t * t * (3 - 2 * t))[..., None]
+    return Image.fromarray(np.clip(a * (1 - w) + b * w + 0.5, 0, 255).astype(np.uint8), 'RGBA')
+
+
+def names():
+    """hash -> texture name, from meta.tsv"""
+    if not os.path.exists(META): return {}
+    return {l.split('\t', 2)[0]: l.split('\t', 2)[1] for l in open(META, encoding='utf-8') if l.count('\t') >= 2}
 
 
 def candidates(oodle):
@@ -216,8 +250,11 @@ def blend_one(f):
 def blend():
     todo = [f for f in os.listdir(UP) if f.endswith('.png') and (args.force or not os.path.exists(os.path.join(FIN, f)))]
     print(f'blend: {len(todo)} textures')
+    name = names()
     for i, f in enumerate(todo):
-        blend_one(f).save(os.path.join(FIN, f))
+        im = blend_one(f)
+        if CLOUD.search(name.get(f[:-4], '')): im = soft_halo(im)
+        im.save(os.path.join(FIN, f))
         if args.force:
             dds = os.path.join(args.out, f[:-4] + '.dds')
             if os.path.exists(dds): os.remove(dds)
@@ -232,6 +269,16 @@ def encode():
             srgb[p[0]] = p[5] == '1'
     tc = texconv()
     todo = [f[:-4] for f in os.listdir(FIN) if f.endswith('.png') and not os.path.exists(os.path.join(args.out, f[:-4] + '.dds'))]
+    name = names()
+    cloud = [h for h in todo if CLOUD.search(name.get(h, ''))]
+    if cloud:  # (RGBA8: see CLOUD. The .dds a pack made before goes: the runtime takes a .dds first)
+        with open(CLOUDS, 'a') as cl:
+            for h in cloud:
+                shutil.copy(os.path.join(FIN, h + '.png'), os.path.join(ENC, h + '.png'))
+                os.replace(os.path.join(ENC, h + '.png'), os.path.join(args.out, h + '.png'))
+                if os.path.exists(os.path.join(args.out, h + '.dds')): os.remove(os.path.join(args.out, h + '.dds'))
+                cl.write(h + '\n')
+        todo = [h for h in todo if h not in set(cloud)]
     print(f'encode: {len(todo)} textures')
     if not tc:  # (no texconv: Linux / macOS, where it isn't built for. The runtime takes PNGs too: RGBA8, 4x the memory)
         for h in todo:
@@ -261,6 +308,7 @@ def auto():
     if not args.ooz: sys.exit('error: no ooz library: pass --ooz')
     oodle = trinity.Oodle(args.ooz)
     skip = set(l.strip() for l in open(SKIP)) if os.path.exists(SKIP) else set()
+    clouds = set(l.strip() for l in open(CLOUDS)) if os.path.exists(CLOUDS) else set()
     made = lambda h: h in skip or os.path.exists(os.path.join(args.out, h + '.dds')) or \
         os.path.exists(os.path.join(args.out, h + '.png'))
 
@@ -300,7 +348,12 @@ def auto():
         for where, t, h in candidates(oodle):
             if h in seen: continue
             seen.add(h)
-            if made(h): continue
+            again = CLOUD.search(t.name) and h not in clouds and h not in skip and made(h)  # (a pack from before: CLOUD)
+            if made(h) and not again: continue
+            if again:
+                for x in ('.dds', '.png'):
+                    if os.path.exists(os.path.join(args.out, h + x)): os.remove(os.path.join(args.out, h + x))
+                done -= 1  # (counted as made)
             im = decode_top(t)
             if im is None or looks_like_data(im):
                 skip.add(h); sk.write(h + '\n'); sk.flush()
