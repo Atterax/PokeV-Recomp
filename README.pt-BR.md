@@ -37,10 +37,11 @@
 
 ## Novidades — v0.8.0
 
-O **[PokeV-Recomp v0.8.0](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.8.0)** ([notas de lançamento completas](docs/releases/v0.8.0.md)) adiciona o cheat in-game **Trade Evolution → Level Evolution** no menu **F1** (aba **Cheats**) para Pokémon Scarlet e Violet:
+O **[PokeV-Recomp v0.8.0](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.8.0)** ([notas de lançamento completas](docs/releases/v0.8.0.md)) adiciona o toggle **Trade Evolution → Level Evolution** no menu **F1** (aba **Cheats**) durante o gameplay de Pokémon Scarlet e Violet:
 
-- **Trade Evolution → Level Evolution:** opção de sessão (desligada por padrão, reseta ao reiniciar) que libera todas as 16 rotas de evolução por troca via level-up ao atingir os requisitos de nível e item segurado.
-- **Regras de itens preservadas:** consome normalmente os itens de evolução (como King's Rock, Metal Coat, Electirizer) e preserva Up-Grade e Dubious Disc para Porygon e Porygon2.
+- **16 rotas de evolução por troca via level-up:** 5 sem item obrigatório (Haunter, Graveler, Graveler de Alola, Gurdurr, Phantump) e 11 com item equipado obrigatório (Scyther, Slowpoke Kantonian, Poliwhirl, Feebas, Dusclops, Seadra, Electabuzz, Magmar, Rhydon, Porygon, Porygon2).
+- **Volátil e por sessão:** começa desativado em toda nova sessão, precisa ser ativado manualmente em **F1 → Cheats**, nunca é salvo em `larecomp.ini` ou no save, e não altera a aba offline **Cheats** do launcher nem os cheats de Link's Awakening.
+- **Regras de itens e formas:** o item exigido precisa estar equipado (item ausente/incorreto e Everstone bloqueiam a evolução); **King's Rock** é consumida exclusivamente em **Slowpoke Kantonian → Slowking**, enquanto todos os demais itens exigidos (incluindo King's Rock em Poliwhirl, Metal Coat, Up-Grade e Dubious Disc) são preservados. Slowpoke de Galar não é afetado, e Graveler de Alola mantém sua forma regional.
 
 *(Os recursos anteriores, da aba **Cheats** com `PKHeX.Core` e Exp. Candies / Shiny Charm da `v0.7.0` aos sprites do time da `v0.6.1`, continuam incluídos.)*
 
@@ -198,7 +199,7 @@ Cada correção e o estado da sua validação ficam registrados em
 - **Exibição do Time Pokémon (Melhorado na `v0.6.1`)**: Exibe todos os 6 slots do time (`PK9` stride `0x158`) com isolamento de saves por jogo, sprites extraídos da RomFS em tempo de execução (`trpmcatalog` + decodificação BC2/BC3/BC7), mapeamento de formas e fallback de Poké Ball.
 - **Gerenciamento de Cheats (Introduzido na `v0.6.0`)**: Aba dedicada **Cheats** com `PKHeX.Core`, seletor independente Violet/Scarlet, categorias, busca, edição manual de quantidade (`1–999` + `±10`), aplicação em lote, backups automáticos datados e validação `SwishCrypto` para Master Balls, Rare Candies, Golden Bottle Caps, Ability Capsules/Patches e todas as TMs legais.
 - **Exp. Candies e Shiny Charm (Adicionados na `v0.7.0`)**: quantidade de Exp. Candy XS–XL (`1–999`) e um toggle ON/OFF do Shiny Charm lido do save. Desligar só é permitido com a Pokédex de Paldea incompleta, e nunca altera flags de evento.
-- **Trade Evolution → Level Evolution (Adicionado na `v0.8.0`)**: opção de sessão em **F1 → Cheats** que habilita todas as 16 rotas de evolução por troca via level-up com as regras corretas de item segurado.
+- **Trade Evolution → Level Evolution (Adicionado na `v0.8.0`)**: Toggle de sessão em **F1 → Cheats** durante o jogo (começa desativado, nunca salvo em configuração ou save, separado do editor de save offline do launcher) que habilita todas as 16 rotas de evolução por troca via level-up, preservando os itens segurados exceto King's Rock em Slowpoke Kantonian → Slowking.
 - **Gerenciamento de Saves (`v0.5.0`)**: Abas independentes **Saves** e **Arquivos** gerenciando `save/` (Violet) e `save/scarlet/` (Scarlet), backups datados, importação/exportação e diretórios por jogo.
 - **Gerenciamento de Mods (`v0.5.0`)**: Biblioteca compartilhada `mods/<nome>/romfs` com ordem determinística (`mods_order`), chave global (`mods_off`) e chaves independentes por jogo (`mods_violet_off`, `mods_scarlet_off`). A tradução para português do Brasil da [PKG Traduções](https://pkgtraducoes.com.br/) instala-se assim (não vem incluída: baixe com eles).
 - **Configurações Globais e Atualizações Automáticas**: Gráficos, áudio, controles, desempenho e interface aplicam-se globalmente; o verificador assíncrono suporta atualizações verificadas por SHA-256 no Linux AppImage e Windows ZIP.

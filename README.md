@@ -36,10 +36,11 @@
 
 ## What's New — v0.8.0
 
-**[PokeV-Recomp v0.8.0](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.8.0)** ([full release notes](docs/releases/v0.8.0.md)) adds an in-game **Trade Evolution → Level Evolution** cheat to the **F1** menu (**Cheats** tab) for Pokémon Scarlet and Violet:
+**[PokeV-Recomp v0.8.0](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.8.0)** ([full release notes](docs/releases/v0.8.0.md)) adds an in-game **Trade Evolution → Level Evolution** toggle to the **F1** menu (**Cheats** tab) during gameplay for Pokémon Scarlet and Violet:
 
-- **Trade Evolution → Level Evolution:** session-only toggle (off by default, resets on restart) enabling all 16 trade-evolution routes on level-up once level and held-item requirements are met.
-- **Held-item rules preserved:** consumes evolution items as expected (e.g., King's Rock, Metal Coat, Electirizer), while preserving Up-Grade and Dubious Disc for Porygon and Porygon2.
+- **16 trade-evolution routes on level-up:** 5 without a held item (Haunter, Graveler, Alolan Graveler, Gurdurr, Phantump) and 11 requiring a specific held item (Scyther, Kantonian Slowpoke, Poliwhirl, Feebas, Dusclops, Seadra, Electabuzz, Magmar, Rhydon, Porygon, Porygon2).
+- **Session-only & volatile:** starts disabled on every launch, must be enabled manually in **F1 → Cheats**, never writes to `larecomp.ini` or your save file, and does not alter the launcher's offline save-editing **Cheats** tab or Link's Awakening cheats.
+- **Held-item & form rules:** required items must be equipped (missing/wrong items and Everstone block evolution); **King's Rock** is consumed exclusively on **Slowpoke (Kantonian) → Slowking**, while all other required items (including King's Rock on Poliwhirl, Metal Coat, Up-Grade, and Dubious Disc) are preserved. Galarian Slowpoke is unaffected, and Alolan Graveler keeps its regional form.
 
 *(Earlier features, from the `PKHeX.Core` **Cheats** tab and Exp. Candies / Shiny Charm toggle of `v0.7.0` to the party sprites of `v0.6.1`, are all included.)*
 
@@ -190,7 +191,7 @@ Every fix and its validation state is logged in
 - **Pokémon Party Display (Improved in `v0.6.1`)**: Displays all 6 party slots (`PK9` `0x158` stride) with per-game save isolation, runtime-extracted RomFS sprites (`trpmcatalog` + BC2/BC3/BC7 decoding), form mapping, and Poké Ball fallback.
 - **Cheat Management (Introduced in `v0.6.0`)**: Dedicated **Cheats** tab powered by `PKHeX.Core` with independent Violet/Scarlet selection, categories, search, inline quantity editing (`1–999` + `±10`), batch apply, automatic dated backups, and `SwishCrypto` checksum validation for Master Balls, Rare Candies, Golden Bottle Caps, Ability Capsules/Patches, and legal TMs.
 - **Exp. Candies & Shiny Charm (Added in `v0.7.0`)**: Exp. Candy XS–XL quantities (`1–999`) and a Shiny Charm ON/OFF toggle read from the save. Turning it off is allowed only while the Paldea Pokédex is incomplete, and it never changes event flags.
-- **Trade Evolution → Level Evolution (Added in `v0.8.0`)**: Session-only **F1 → Cheats** toggle enabling all 16 trade-evolution routes by level-up with proper held-item rules.
+- **Trade Evolution → Level Evolution (Added in `v0.8.0`)**: Session-only **F1 → Cheats** gameplay toggle (starts off, never saved to config or saves, separate from the launcher's offline save editor) enabling all 16 trade-evolution routes by level-up, preserving held items except King's Rock on Kantonian Slowpoke → Slowking.
 - **Save Management (`v0.5.0`)**: Independent **Saves** and **Files** tabs managing `save/` (Violet) and `save/scarlet/` (Scarlet), dated backups, import/export, and per-game directories.
 - **Mod Management (`v0.5.0`)**: Shared `mods/<name>/romfs` library layered over game files with deterministic load order (`mods_order`), a global toggle (`mods_off`), and independent per-game toggles (`mods_violet_off`, `mods_scarlet_off`). A Brazilian Portuguese translation by [PKG Traduções](https://pkgtraducoes.com.br/) installs this way (not included: get it from them).
 - **Global Settings & Automatic Updates**: Graphics, audio, controls, performance, and interface settings apply globally; async update checker supports SHA-256 verified updates on Linux AppImage and Windows ZIP.
