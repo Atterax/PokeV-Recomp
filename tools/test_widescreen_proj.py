@@ -179,14 +179,57 @@ int main(void) {
     ok = ok && widescreen_ui_boxed_draw(pane, sizeof pane, 0, NULL, NULL, NULL);
     ok = ok && widescreen_ui_boxed_draw(pane, sizeof pane, 1, sc_static, wh_1080, gpu_true);
 
-    /* 128-byte font text draw must be boxed */
+    /* 128-byte font text draw must be boxed (unrotated and 2D-rotated at any angle) */
     float text[32] = {0};
     text[0] = 1.0f / 960.0f; text[3] = 0.4276f;
     text[5] = -1.0f / 540.0f; text[7] = 0.9148f;
     text[10] = -0.00125f; text[15] = 1.0f;
     ok = ok && widescreen_ui_boxed(text, sizeof text);
 
-    /* 128-byte 3D / non-16:9 / rotated matrix must NOT be boxed */
+    const float degs[] = {30.0f, 45.0f, 90.0f, 180.0f, 270.0f, -45.0f};
+    for (size_t i = 0; i < sizeof degs / sizeof degs[0]; i++) {
+        float rad = degs[i] * (float)M_PI / 180.0f;
+        float c = cosf(rad), s = sinf(rad), scale = 1.25f;
+        float rtext[32] = {0};
+        rtext[0] = (scale * c) / 960.0f;  rtext[1] = (-scale * s) / 960.0f; rtext[3] = 0.375f;
+        rtext[4] = (-scale * s) / 540.0f; rtext[5] = (-scale * c) / 540.0f; rtext[7] = 0.181f;
+        rtext[10] = -0.00125f; rtext[15] = 1.0f;
+        ok = ok && widescreen_ui_boxed(rtext, sizeof rtext);
+    }
+
+    /* Captured Pokédex 90-degree rotated 128-byte font draw must be boxed */
+    float pokedex90[32] = {0};
+    pokedex90[1] = -0.00104167f; pokedex90[3] = 0.375f;
+    pokedex90[4] = -0.00185185f; pokedex90[7] = 0.181481f;
+    pokedex90[10] = -0.00125016f; pokedex90[11] = 0.00112514f; pokedex90[15] = 1.0f;
+    ok = ok && widescreen_ui_boxed(pokedex90, sizeof pokedex90);
+
+    /* Non-uniform scale, shear, perspective, 3D tilt, and non-finite 128-byte matrices must NOT be boxed */
+    float nonunif[32] = {0};
+    nonunif[0] = 2.0f / 960.0f; nonunif[5] = -1.0f / 540.0f; nonunif[15] = 1.0f;
+    ok = ok && !widescreen_ui_boxed(nonunif, sizeof nonunif);
+
+    float shear[32] = {0};
+    shear[0] = 1.0f / 960.0f; shear[1] = 0.5f / 960.0f; shear[5] = sqrtf(0.75f) / 540.0f; shear[15] = 1.0f;
+    ok = ok && !widescreen_ui_boxed(shear, sizeof shear);
+
+    float persp[32] = {0};
+    persp[0] = 1.0f / 960.0f; persp[5] = -1.0f / 540.0f; persp[14] = -1.0f; persp[15] = 0.0f;
+    ok = ok && !widescreen_ui_boxed(persp, sizeof persp);
+
+    float tilt3d[32] = {0};
+    tilt3d[0] = 1.0f / 960.0f; tilt3d[2] = 0.1f; tilt3d[5] = -1.0f / 540.0f; tilt3d[15] = 1.0f;
+    ok = ok && !widescreen_ui_boxed(tilt3d, sizeof tilt3d);
+
+    float nanmat[32] = {0};
+    nanmat[0] = NAN; nanmat[5] = -1.0f / 540.0f; nanmat[15] = 1.0f;
+    ok = ok && !widescreen_ui_boxed(nanmat, sizeof nanmat);
+
+    float infmat[32] = {0};
+    infmat[0] = INFINITY; infmat[5] = INFINITY; infmat[15] = 1.0f;
+    ok = ok && !widescreen_ui_boxed(infmat, sizeof infmat);
+
+    /* 128-byte 3D / non-16:9 matrix must NOT be boxed */
     float mat3d[32] = {0};
     mat3d[0] = -0.071f; mat3d[1] = 0.975f; mat3d[5] = 0.024f; mat3d[15] = 1.0f;
     ok = ok && !widescreen_ui_boxed(mat3d, sizeof mat3d);

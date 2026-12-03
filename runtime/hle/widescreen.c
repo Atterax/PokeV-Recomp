@@ -97,9 +97,14 @@ static bool ui_box_enabled(void) {
 static bool ui_text_draw(const float *u, uint64_t size) {
     if (!u || size != 128) return false;
     if (u[12] != 0 || u[13] != 0 || u[14] != 0 || u[15] != 1) return false;
-    if (u[1] != 0 || u[2] != 0 || u[4] != 0 || u[6] != 0 || u[8] != 0 || u[9] != 0) return false;
-    float sx = u[0] * 960, sy = fabsf(u[5]) * 540;
-    return sx > 0.05f && sx < 20 && fabsf(sx - sy) < 1e-3f * sx;
+    if (u[2] != 0 || u[6] != 0 || u[8] != 0 || u[9] != 0) return false;
+    float vx_x = 960.0f * u[0], vx_y = 540.0f * u[4];
+    float vy_x = 960.0f * u[1], vy_y = 540.0f * u[5];
+    float lx = hypotf(vx_x, vx_y), ly = hypotf(vy_x, vy_y);
+    if (!isfinite(lx) || !isfinite(ly) || !(lx > 0.05f && lx < 20.0f)) return false;
+    if (fabsf(lx - ly) >= 1e-3f * lx) return false;
+    float dot = vx_x * vy_x + vx_y * vy_y;
+    return isfinite(dot) && fabsf(dot) < 1e-3f * lx * ly;
 }
 static bool ui_static_16_9_tex(int ntex, const float (*tex_sc)[2], const uint32_t (*tex_wh)[2],
                                const bool *tex_gpu) {
