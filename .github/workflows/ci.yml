@@ -269,6 +269,7 @@ jobs:
           fi
           tests=(
             tools/test_build_cache.py
+            tools/test_clock.py
             tools/test_data_move.py
             tools/test_delete_guard.py
             tools/test_dynres.py
@@ -285,6 +286,7 @@ jobs:
             tools/test_regpromote.py
             tools/test_save.py
             tools/test_settings.py
+            tools/test_sw_water.py
             tools/test_updater.py
             tools/test_vulkan_overlap.py
             tools/test_widescreen_proj.py
