@@ -18,11 +18,13 @@ def test_manifest_and_schema():
     assert data["repo"] == "didslima/PokeV-Recomp"
     assert data["$schema"] == "https://recomplauncher.com/schema/recomplauncher.json"
 
-    # Inputs: game (folder or nsp/xci requiring keys), optional update, optional dlc1/dlc2, shared switch.prod-keys
+    # Inputs: game (folder or nsp/xci requiring keys), optional update, optional dlc1/dlc2, and prod.keys as a
+    # .keys file picked for this game (RecompLauncher 0.95 no longer shares switch.prod-keys)
     inputs = {x["id"]: x for x in data["inputs"]}
     assert set(inputs) == {"game", "update", "dlc1", "dlc2", "keys"}
     assert inputs["keys"]["role"] == "key"
-    assert inputs["keys"]["shared"] == "switch.prod-keys"
+    assert "shared" not in inputs["keys"]
+    assert inputs["keys"]["formats"] == [{"type": "file", "extensions": ["keys"]}]
     assert inputs["update"]["role"] == "update"
     assert inputs["update"]["optional"] is True
     for dlc_id in ("dlc1", "dlc2"):
