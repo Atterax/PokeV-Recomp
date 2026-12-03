@@ -76,6 +76,8 @@ typedef struct {
     int world_detail;    // Scarlet / Violet: every model's LOD distances times this; 0/1 the game's (hle/npc_detail.c)
     int npc_detail;      // Scarlet / Violet: town people's model detail distances times this; 0/1 the game's (hle/npc_detail.c)
     int pokemon_detail;  // Scarlet / Violet: Pokémon's model detail distances times this; 0/1 the game's (hle/npc_detail.c)
+    int anim_distance;   // Scarlet / Violet: how far moving scenery animates at full rate, times the game's 50 m; 0/1 the game's (hle/npc_detail.c)
+    int people_anim_distance;  // Scarlet / Violet: how far people animate at full rate and how many at once, times the game's (24-60 m, 4 people); 0/1 the game's (hle/npc_detail.c)
     int water_mode;      // how they are found: 0 screen search, 1 mirrored picture (SSPR), 2 mirrored scene (planar)
     bool water_depth;    // water: deeper is darker and bluer (from its real depth), in the same pass
     bool water_caustics; // water: moving light patterns on the floor under it

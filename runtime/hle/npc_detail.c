@@ -21,6 +21,8 @@
 // game's).
 #include "../rt.h"
 #include "../settings.h"
+#include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -540,11 +542,163 @@ static void *clod_thread(void *unused) {
     return 0;
 }
 
+// Far people animation (F1, settings people_anim_distance): how far town people (and the Pokémon walking with them,
+// the same manager's) animate at full rate. Their animation is updated less often by distance to the camera, from the
+// game's CharaAnimationInterval table (world/data/field/chara_animation_interval): on the field every frame within
+// 24 m (or 32 m), then every 2nd, 4th and 6th update past 24 / 32 / 40 m (every 2nd, 3rd and 4th past 32 / 46 / 60 m) -
+// and only so many of them at full rate at once: a quota the game sets for each frame (taken in the order it goes
+// through them, not checked to be the nearest): 4 people at full rate, the next 4
+// at least every 2nd update, 2 more every 4th, the rest slower still. So a student waving across the academy's square
+// moves in jerks. f_70010358c8 (town people) and f_7000ef456c compare the distance (or its square) with a profile's
+// thresholds; f_70010358c8 then raises each one's rate to its quota bucket's (the counters at manager + 0xbcc, copied
+// each frame from + 0xc8) and the person's callback (f_7001ea6880, entity + 0x470) hands it to f_7000ef4890. All of
+// it lives in an object the global main+0x473af30 points at (vtable main+0x4468fd8): from +0x38 two profiles (+0x28
+// says which is in use: 1 on the field) of two tables of three {distance, distance^2, rate} - profile 0's 64 / 256 /
+// 576 and 8 / 16 / 24, profile 1's 24 / 32 / 40 and 32 / 46 / 60 m - and from +0xc8 the quota, four {count, slowest
+// rate}. Each game frame every distance there is set to the game's times the setting (its square times the square),
+// and every count to the game's times the setting; values the game wrote again (a new manager) are the game's own
+// again. Found with write watches on a person's rate and the job that carries it (2026-12-03).
+// LARECOMP_PEOPLE_ANIM=<n> overrides the setting (1: the game's); LARECOMP_PEOPLE_ANIM_LOG=1 logs each second how
+// many people's updates ran at each rate.
+#define PANIM_GLOBAL 0x473af30ull     // main + : -> the characters' animation rate manager
+#define PANIM_VTABLE 0x4468fd8ull     // main + : its vtable
+#define PANIM_TABLES 0x38             // 4 tables x 3 entries of {float distance, float distance^2, int rate}
+#define PANIM_QUOTA  0xc8             // 4 x {int count, int rate}: how many people may be at most that rate a frame
+#define PANIM_JOB    0x7001ea6880ull  // f_: a person's rate callback (hooked only to count, LARECOMP_PEOPLE_ANIM_LOG)
+typedef struct { float d, d2; int rate; } AnimStep;
+static int people_anim_mul(void) {
+    static int env = -2;
+    return mul_of("LARECOMP_PEOPLE_ANIM", &env, g_settings.people_anim_distance);
+}
+static bool panim_tables_ok(volatile const AnimStep *t, volatile const int *q) {
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 3; j++) {
+            volatile const AnimStep *s = &t[3 * i + j];
+            float d = s->d, d2 = s->d2;
+            if (!(d > 0 && d < 10000 && fabsf(d2 - d * d) <= d * d * 0.001f && s->rate >= 0 && s->rate <= 60)) return false;
+            if (j && !(d > t[3 * i + j - 1].d)) return false;
+        }
+    for (int i = 0; i < 4; i++) if (q[2 * i] < 0 || q[2 * i] > 4096 || q[2 * i + 1] < 0 || q[2 * i + 1] > 60) return false;
+    return true;
+}
+static _Atomic unsigned panim_rates[8];
+static void panim_job(Cpu *c) {
+    uint64_t job = G64(c->x[0]);
+    unsigned r = gptr(job) ? *(volatile uint32_t *)(uintptr_t)(job + 0x30) : 7;
+    panim_rates[r > 7 ? 7 : r]++;
+    dispatch_lookup(PANIM_JOB)(c);
+}
+static void people_anim(Module *m) {
+    static uint64_t mgr;    // the manager written to
+    static float game[12];  // its own distances
+    static int gq[8];       // its own quota
+    static float wrote = 1; // the factor on them now
+    static int logged = -1, logn = -2;
+    if (logn == -2) logn = getenv("LARECOMP_PEOPLE_ANIM_LOG") ? 0 : -1;  // (the counting hook: rt_sv_anim_boot)
+    if (logn >= 0 && ++logn % 60 == 0) {
+        unsigned r[8];
+        for (int i = 0; i < 8; i++) r[i] = atomic_exchange(&panim_rates[i], 0);
+        LOG("[npc] people's animation updates a second by rate: full %u, 2: %u, 3: %u, 4: %u, 5: %u, 6: %u, more %u\n",
+            r[0] + r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+    }
+    if (PANIM_GLOBAL + 8 > m->data_off + m->data_size) return;
+    uint64_t p = G64(m->base + PANIM_GLOBAL);
+    if (!gptr(p) || G64(p) != m->base + PANIM_VTABLE) return;
+    volatile AnimStep *t = (volatile AnimStep *)(uintptr_t)(p + PANIM_TABLES);
+    volatile int *q = (volatile int *)(uintptr_t)(p + PANIM_QUOTA);
+    int n = people_anim_mul();
+    bool ours = p == mgr;
+    for (int i = 0; i < 12 && ours; i++) ours = t[i].d == game[i] * wrote && t[i].d2 == game[i] * wrote * game[i] * wrote;
+    for (int i = 0; i < 4 && ours; i++) ours = q[2 * i] == gq[2 * i] * (int)wrote && q[2 * i + 1] == gq[2 * i + 1];
+    if (!ours) {  // (a new manager, or the game set its values again: those are the game's)
+        if (!panim_tables_ok(t, q)) return;
+        mgr = p, wrote = 1, logged = -1;
+        for (int i = 0; i < 12; i++) game[i] = t[i].d;
+        for (int i = 0; i < 8; i++) gq[i] = q[i];
+    }
+    if (wrote != (float)n) {
+        for (int i = 0; i < 12; i++) {
+            float d = game[i] * (float)n;
+            t[i].d = d, t[i].d2 = d * d;
+        }
+        for (int i = 0; i < 4; i++) q[2 * i] = gq[2 * i] * n;
+        wrote = (float)n;
+    }
+    if (logged != n) {
+        logged = n;
+        LOG("[npc] far people animation: on the field full rate within %g / %g m, slower past %g / %g / %g m (the game's: "
+            "%g / %g / %g m); at full rate %d people at once, then %d at rate %d, %d at %d, %d at %d (the game's: %d / %d / %d "
+            "/ %d)\n", game[6] * n, game[9] * n, game[6] * n, game[7] * n, game[8] * n, game[6], game[7], game[8], gq[0] * n,
+            gq[2] * n, gq[3], gq[4] * n, gq[5], gq[6] * n, gq[7], gq[0], gq[2], gq[4], gq[6]);
+    }
+}
+
+// Far animation (F1, settings anim_distance): how far moving scenery (windmills, flags, signs...) animates smoothly.
+// The game updates a field object's animation less often the farther it is: each object kind has a callback that
+// picks its level (entity + 0x470, run every 3rd update by f_7000b43448), and for the field's scenery that is
+// f_7002b7c4a8: level = (distance to the camera - the object's own radius (its vtable + 0xc8: +0x7b0)) / 50 m, 0 to
+// 10. The level becomes the object's group's (+0x133), then the entity's (+0x2a0, clamped by f_7002d628a8), and its
+// animation skips that many updates (f_70028df988 -> component +0x1fc -> f_70028b4a28) - a windmill ~430 m out of its
+// radius at the edge of Artazon is at level 8 and turns in a jump every 9 frames. The callback is called through a
+// pointer, so the runtime takes it over (hle_override): the same pick, with the 50 m step times the setting - full
+// rate n times farther, and each slower level n times farther again. Its code is checked (a hash of its 164 bytes)
+// before it is taken over, so another build runs the game's own. Found with write watches on the windmill's interval
+// bytes, the level they are clamped to and the group's level (2026-12-03). LARECOMP_ANIM_DISTANCE=<n> overrides the
+// setting (1: the game's step); LARECOMP_ANIM_LOG=1 logs some picks.
+#define ANIM_PICK      0x7002b7c4a8ull         // f_: the field scenery's animation level pick
+#define ANIM_PICK_HASH 0x8d813881aed7c11full  // FNV-1a 64 of its 0xa4 bytes (Pokémon Violet 4.0.0)
+#define ANIM_STEP      50.0f                   // the game's metres per level
+static bool anim_ok;
+static int anim_mul(void) {
+    static int env = -2;
+    return mul_of("LARECOMP_ANIM_DISTANCE", &env, g_settings.anim_distance);
+}
+static void anim_pick(Cpu *c) {
+    int n = anim_ok ? anim_mul() : 1;
+    static int logn = -2;
+    if (logn == -2) logn = getenv("LARECOMP_ANIM_LOG") ? 0 : -1;
+    if (n <= 1 && logn < 0) { dispatch_lookup(ANIM_PICK)(c); return; }  // (the game's own)
+    uint64_t self = c->x[0], obj = G64(c->x[1]);
+    c->x[0] = obj;
+    guest_call(c, G64(G64(obj) + 0x68));  // (its transform: the position at +0x30)
+    volatile const float *pos = (volatile const float *)(uintptr_t)(c->x[0] + 0x30);
+    volatile const float *cam = (volatile const float *)(uintptr_t)(G64(self) + 0xb170);
+    float dx = pos[0] - cam[0], dy = pos[1] - cam[1], dz = pos[2] - cam[2], d = sqrtf(dx * dx + dy * dy + dz * dz), r;
+    c->x[0] = obj;
+    guest_call(c, G64(G64(obj) + 0xc8));  // (its radius, in s0)
+    memcpy(&r, &c->v[0], 4);
+    int game = (int)((d - r) / ANIM_STEP), lv = (int)((d - r) / (ANIM_STEP * (float)n));  // (fcvtzs: toward 0)
+    game = game < 0 ? 0 : game > 10 ? 10 : game, lv = lv < 0 ? 0 : lv > 10 ? 10 : lv;
+    if (logn >= 0 && logn < 400 && game >= 2) {
+        logn++;
+        LOG("[npc] far animation pick: object %llx at %.0f m, radius %.0f m: level %d (the game's %d)\n",
+            (unsigned long long)obj, d, r, lv, game);
+    }
+    c->x[0] = (uint64_t)lv;
+}
+// At boot (main.c, after dispatch_init): take the pick over when its code is the one this was written for.
+void rt_sv_anim_boot(void) {
+    static bool registered;
+    Module *m = &g_modules[0];
+    anim_ok = false;
+    if (!registered && getenv("LARECOMP_PEOPLE_ANIM_LOG")) hle_override(PANIM_JOB, panim_job, "people_anim_job");
+    if (!m->base || ANIM_PICK - 0x7000000000ull + 0xa4 > m->text_off + m->text_size) return;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)(m->base + (ANIM_PICK - 0x7000000000ull));
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < 0xa4; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    if (h != ANIM_PICK_HASH) { LOG("[npc] far animation: not this build's code - the game's own\n"); return; }
+    anim_ok = true;
+    if (!registered) { registered = true; hle_override(ANIM_PICK, anim_pick, "anim_pick"); }
+    LOG("[npc] far animation: full rate within %d m of an object's radius, then a level every %d m (the game's: 50 / 50 m)\n",
+        (int)(ANIM_STEP * anim_mul()), (int)(ANIM_STEP * anim_mul()));
+}
+
 void rt_sv_npc_detail(void) {
     static int env_people = -2, env_pokemon = -2;
     static bool clod_started;
     Module *m = &g_modules[0];
     if (m->base) terrain_distance(rt_sv_world_part("TERRAIN"));
+    if (m->base) people_anim(m);
     if (m->base && 0x4763918ull + 0x40 <= m->data_off + m->data_size) {  // (a field loading: the GlobalHeap's use jumps - clod_thread looks back to back for a while)
         static uint64_t last_used;
         static int frames;

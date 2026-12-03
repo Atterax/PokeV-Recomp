@@ -231,6 +231,7 @@ static void boot(const char *root) {
     }
     kernel_init();
     dispatch_init();
+    { extern void rt_sv_anim_boot(void); rt_sv_anim_boot(); }  // (hle/npc_detail.c: F1 > Far animation)
 
     uint32_t stack_size = 0x100000;
     int prio = 44;
