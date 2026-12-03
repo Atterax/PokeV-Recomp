@@ -49,7 +49,7 @@ def test_manifest_and_schema():
     assert data["saves"] == ["{data}/save/save_0"]
 
     # External jsonschema validation against the official RecompLauncher schema
-    # (pinned to elripalda/RecompLauncher@7d8bc7a59d472402ada20e2fff2fbbf806e10797).
+    # (pinned to elripalda/RecompLauncher@66382da636f09926921f0f321e5a7b5b7656c5d4).
     schema_env = os.environ.get("RECOMPLAUNCHER_SCHEMA")
     require_schema = os.environ.get("REQUIRE_RECOMPLAUNCHER_SCHEMA") == "1"
     if require_schema and (not schema_env or not Path(schema_env).is_file()):

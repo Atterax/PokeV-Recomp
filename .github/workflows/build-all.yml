@@ -166,7 +166,7 @@ jobs:
           set -euo pipefail
           CLEAN_PATH=$(echo "$PATH" | tr ':' '\n' | grep -v -i "Program Files/LLVM" | grep -v -i "Windows Kits" | tr '\n' ':')
           export PATH="$CLEAN_PATH"
-          SCHEMA_URL="https://raw.githubusercontent.com/elripalda/RecompLauncher/7d8bc7a59d472402ada20e2fff2fbbf806e10797/docs/recomplauncher.schema.json"
+          SCHEMA_URL="https://raw.githubusercontent.com/elripalda/RecompLauncher/66382da636f09926921f0f321e5a7b5b7656c5d4/docs/recomplauncher.schema.json"
           curl -fsSL "$SCHEMA_URL" -o "$RUNNER_TEMP/recomplauncher.schema.json"
           python -m venv "$RUNNER_TEMP/win-rl-venv"
           "$RUNNER_TEMP/win-rl-venv/Scripts/python.exe" -m pip install -q jsonschema
@@ -401,7 +401,7 @@ jobs:
           test -x build/linux/x86_64/za-AppDir/AppRun
           test -x build/linux/x86_64/za-AppDir/usr/bin/PokeV-Recomp
           test -s build/linux/x86_64/za-AppDir/recomplauncher.json
-          SCHEMA_URL="https://raw.githubusercontent.com/elripalda/RecompLauncher/7d8bc7a59d472402ada20e2fff2fbbf806e10797/docs/recomplauncher.schema.json"
+          SCHEMA_URL="https://raw.githubusercontent.com/elripalda/RecompLauncher/66382da636f09926921f0f321e5a7b5b7656c5d4/docs/recomplauncher.schema.json"
           curl -fsSL "$SCHEMA_URL" -o "$RUNNER_TEMP/recomplauncher.schema.json"
           python3 -m venv "$RUNNER_TEMP/linux-rl-venv"
           "$RUNNER_TEMP/linux-rl-venv/bin/python" -m pip install -q jsonschema

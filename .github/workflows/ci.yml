@@ -351,7 +351,7 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           set -euo pipefail
-          SCHEMA_URL="https://raw.githubusercontent.com/elripalda/RecompLauncher/7d8bc7a59d472402ada20e2fff2fbbf806e10797/docs/recomplauncher.schema.json"
+          SCHEMA_URL="https://raw.githubusercontent.com/elripalda/RecompLauncher/66382da636f09926921f0f321e5a7b5b7656c5d4/docs/recomplauncher.schema.json"
           curl -fsSL "$SCHEMA_URL" -o "$RUNNER_TEMP/recomplauncher.schema.json"
           python3 -m venv "$RUNNER_TEMP/schema-venv"
           if [ -x "$RUNNER_TEMP/schema-venv/Scripts/python.exe" ]; then SPY="$RUNNER_TEMP/schema-venv/Scripts/python.exe"; else SPY="$RUNNER_TEMP/schema-venv/bin/python"; fi
