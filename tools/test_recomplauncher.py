@@ -18,21 +18,34 @@ def test_manifest_and_schema():
     assert data["repo"] == "didslima/PokeV-Recomp"
     assert data["$schema"] == "https://recomplauncher.com/schema/recomplauncher.json"
 
-    # Inputs: game (folder or nsp/xci requiring keys), optional update, optional dlc1/dlc2, and prod.keys as a
-    # .keys file picked for this game (RecompLauncher 0.95 no longer shares switch.prod-keys)
+    # Inputs: game (folder or nsp/xci requiring keys), optional update, optional dlc1/dlc2, prod.keys as a .keys
+    # file picked for this game (RecompLauncher 0.95 no longer shares switch.prod-keys), and an optional title.keys
+    # right after it (only packages without their tickets need one: listed on the nsp/xci forms only, never the folder)
     inputs = {x["id"]: x for x in data["inputs"]}
-    assert set(inputs) == {"game", "update", "dlc1", "dlc2", "keys"}
+    assert set(inputs) == {"game", "update", "dlc1", "dlc2", "keys", "title-keys"}
     assert inputs["keys"]["role"] == "key"
     assert "shared" not in inputs["keys"]
     assert inputs["keys"]["formats"] == [{"type": "file", "extensions": ["keys"]}]
+    assert inputs["title-keys"]["role"] == "key"
+    assert inputs["title-keys"]["optional"] is True
+    assert "shared" not in inputs["title-keys"]
+    assert inputs["title-keys"]["formats"] == [{"type": "file", "extensions": ["keys"]}]
+    ids = [x["id"] for x in data["inputs"]]
+    assert ids.index("title-keys") == ids.index("keys") + 1
+    for x in data["inputs"]:
+        for fmt in x["formats"]:
+            nsp_xci = fmt["type"] == "file" and bool({"nsp", "xci"} & set(fmt.get("extensions", [])))
+            assert ("title-keys" in fmt.get("requires", [])) == nsp_xci, f'{x["id"]}: {fmt}'
     assert inputs["update"]["role"] == "update"
     assert inputs["update"]["optional"] is True
     for dlc_id in ("dlc1", "dlc2"):
         assert inputs[dlc_id]["role"] == "dlc"
         assert inputs[dlc_id]["optional"] is True
-        assert inputs[dlc_id]["formats"] == [{"type": "file", "extensions": ["nsp", "xci"], "requires": ["keys"]}]
+        assert inputs[dlc_id]["formats"] == [
+            {"type": "file", "extensions": ["nsp", "xci"], "requires": ["keys", "title-keys"]}
+        ]
     assert inputs["game"]["formats"][0] == {"type": "folder"}
-    assert inputs["game"]["formats"][1]["requires"] == ["keys"]
+    assert inputs["game"]["formats"][1]["requires"] == ["keys", "title-keys"]
 
     # Prepare and start
     assert "--prepare" in data["prepare"]["args"]
@@ -41,6 +54,10 @@ def test_manifest_and_schema():
     assert "--dlc={input:dlc1}" in data["prepare"]["args"]
     assert "--dlc={input:dlc2}" in data["prepare"]["args"]
     assert "--keys={input:keys}" in data["prepare"]["args"]
+    # (one argument, right after --keys; left unpicked it is "--title-keys=", which runtime/main.c takes as not
+    # given and launcher.mm then looks for title.keys next to prod.keys)
+    args = data["prepare"]["args"]
+    assert args.index("--title-keys={input:title-keys}") == args.index("--keys={input:keys}") + 1
     assert data["prepare"]["keeps_copy"] is True
     assert data["prepare"]["done"] == ["{data}/extracted/exefs/main"]
     assert data["start"]["args"] == ["--play"]
@@ -185,11 +202,11 @@ int main(void) {
 
     char *argv[] = {
         "PokeV-Recomp", "--prepare", "--game=/a/game.nsp", "--update", "/a/upd.nsp",
-        "--dlc=/a/dlc1.nsp", "--dlc", "/a/dlc2.nsp", "--keys=/a/prod.keys"
+        "--dlc=/a/dlc1.nsp", "--dlc", "/a/dlc2.nsp", "--keys=/a/prod.keys", "--title-keys=/a/title.keys"
     };
-    int argc = 9;
+    int argc = 10;
     bool prepare = false;
-    const char *game = NULL, *upd = NULL, *keys = NULL, *v = NULL;
+    const char *game = NULL, *upd = NULL, *keys = NULL, *tkeys = NULL, *v = NULL;
     const char *dlcs[32] = {0};
     int dlc_count = 0;
     for (int i = 1; i < argc; i++) {
@@ -208,6 +225,7 @@ int main(void) {
             dlcs[dlc_count++] = v;
         }
         else if (take_flag_value(argc, argv, &i, "--keys", &v)) keys = v;
+        else if (take_flag_value(argc, argv, &i, "--title-keys", &v)) tkeys = v;
     }
     assert(prepare);
     assert(strcmp(game, "/a/game.nsp") == 0);
@@ -215,6 +233,18 @@ int main(void) {
     assert(dlc_count == 2);
     assert(strcmp(dlcs[0], "/a/dlc1.nsp") == 0);
     assert(strcmp(dlcs[1], "/a/dlc2.nsp") == 0);
+    assert(strcmp(keys, "/a/prod.keys") == 0);
+    assert(strcmp(tkeys, "/a/title.keys") == 0);
+
+    // title.keys not picked: the launcher passes "--title-keys=" (one argument, empty), which must not take the
+    // next argument as its value; resolve_cli_path then makes it NULL (not given)
+    char *argv2[] = {"PokeV-Recomp", "--title-keys=", "--keys=/a/prod.keys"};
+    tkeys = keys = NULL;
+    for (int i = 1; i < 3; i++) {
+        if (take_flag_value(3, argv2, &i, "--keys", &v)) keys = v;
+        else if (take_flag_value(3, argv2, &i, "--title-keys", &v)) tkeys = v;
+    }
+    assert(tkeys && !*tkeys);
     assert(strcmp(keys, "/a/prod.keys") == 0);
     printf("cli and env helper checks passed\n");
     return 0;
