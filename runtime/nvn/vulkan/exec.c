@@ -8398,7 +8398,12 @@ static void draw_(CmdRec *r, bool indexed) {
         if (st.rt.color[i] && ((st.channel_mask >> (i * 4)) & 0xF)) snapshots_invalidate(st.rt.color[i]);
     bool lighting = gtao_is_lighting(pr);
     if (lighting) gtao_before_lighting(pr);  // (GTAO from the scene depth, before the lighting reads the G-buffer)
-    if (water_is_surface(pr)) water_before(), water_surface_cube(pr);  // (the depth and the lit image before the water, and its cube: water_apply)
+    if (water_is_surface(pr)) {
+        water_before();
+        SWL();  // (a worker's water draw: after the frame's first - sw_walk_risky)
+        water_surface_cube(pr);
+        SWU();
+    }  // (the depth and the lit image before the water, and its cube: water_apply)
     begin_pass();
     if (lighting) gtao_mark(st.rt.ncolor ? st.rt.color[0] : NULL);
     VkCommandBuffer cb = vk_cmd();
@@ -10650,6 +10655,12 @@ static void ssgi_apply(TexBackend *tb) {
 // Water caustics / Vivid water (LARECOMP_WATER_DEPTH / _CAUSTICS / _VIVID=0 / 1 override them). Those need dual-source
 // blending (the game's water x a per-channel transmittance, plus light): without it only the reflections.
 static struct { bool pending; uint64_t frame; NvnTexture *target, *depth; TexBackend dsnap, csnap; } water;
+// (sw_walk_risky) this frame's first water surface was drawn: water_before made its copies, and the frame's other
+// water draws need nothing of the render thread's (water_surface_cube under SWL on a worker) - they may be a run's
+static bool water_done_frame(void) {
+    extern uint64_t renderer_exec_frame(void);
+    return water.frame == renderer_exec_frame() + 1;
+}
 
 static int water_env(const char *name) {  // (-1: not set)
     const char *e = getenv(name);
@@ -10830,6 +10841,11 @@ static bool planar_inputs(VkImageView *lit, VkImageView *depth, float *y);  // (
 static bool sspr_run(VkImageView dpre, VkImageView cpre, const float *wpc, VkImageView *out, float *y);  // (and SSPR)
 static void water_apply_pending(void) {
     if (!water.pending || st.rt.color[0] == water.target) return;  // (still drawing onto the lit image: later)
+    // (the frame's later water draws may be an async run's, still being made by the workers: water_surface_cube writes
+    // water_cube under SWL there. Their jobs done first - every water draw before this point in list order has then
+    // picked its cube, and the workers' writes are seen: each job's done is a release, sw_async_sync's wait for
+    // sw_aj_out an acquire. On a worker sw_async_sync returns at once: its part stays in one pass, never applying)
+    if (sw_ainflight) sw_async_sync();
     water.pending = false;
     TexBackend *tb = water.target ? water.target->backend : NULL, *db = water.depth ? water.depth->backend : NULL;
     if (!tb || !db || !tb->image || !db->image) return;
@@ -12195,21 +12211,23 @@ static bool sw_walk_risky(void) {
     static const void *mprog, *mpool, *mdepth, *mc0, *mc1;
     static int mnc;
     static uint32_t mcs, mds;
-    static bool mres;
+    static bool mres, mwdone;
     TState *S = st_cur();
+    bool wdone = water_on() && water_done_frame();  // (the frame's first water draw done: the others may be a run's)
     uint64_t f = vk_frame_counter();
     uint64_t code0 = S->program ? S->program->stages[0].code_addr : 0, code1 = S->program ? S->program->stages[1].code_addr : 0;
     uint32_t ds = (uint32_t)S->ds[0] | (uint32_t)S->ds[1] << 8;  // (water_is_surface: the depth test and write)
     if (!naliases && mframe == f && S->program == mprog && code0 == mcode[0] && code1 == mcode[1] && S->tpool == mpool &&
         S->rt.depth == mdepth && S->rt.ncolor == mnc && (S->rt.ncolor < 1 || S->rt.color[0] == mc0) &&
         (S->rt.ncolor < 2 || S->rt.color[1] == mc1) && S->rt.ncolor <= 2 && S->color_state[0] == mcs && ds == mds &&
-        S->ubuf[1][2].addr == mub[0] && S->ubuf[1][2].size == mub[1] && !memcmp(S->tex, mtex, sizeof mtex))
+        S->ubuf[1][2].addr == mub[0] && S->ubuf[1][2].size == mub[1] && wdone == mwdone && !memcmp(S->tex, mtex, sizeof mtex))
         return mres;
     bool r = sw_walk_risky_();
     mframe = f; mprog = S->program; mpool = S->tpool; mdepth = S->rt.depth; mnc = S->rt.ncolor;
     mc0 = S->rt.ncolor > 0 ? S->rt.color[0] : NULL; mc1 = S->rt.ncolor > 1 ? S->rt.color[1] : NULL;
     mcode[0] = code0; mcode[1] = code1; mcs = S->color_state[0]; mds = ds; mub[0] = S->ubuf[1][2].addr; mub[1] = S->ubuf[1][2].size;
     memcpy(mtex, S->tex, sizeof mtex);
+    mwdone = wdone;
     mres = r;
     return r;
 }
@@ -12269,8 +12287,13 @@ static bool sw_walk_risky_(void) {
         }
     // (the lighting draw - gtao_before_lighting - and water surfaces - water_before - end the pass too. Their cheap
     // conditions first - water: into the lit image, blended, depth tested and written; lighting: a fragment shader
-    // of ten textures or more, as last seen this frame - then the program)
-    bool water_pre = water_on() && gtao.target && st.rt.ncolor && st.rt.color[0] == gtao.target && st.color_state[0] && st.ds[0] &&
+    // of ten textures or more, as last seen this frame - then the program. Water: only the frame's first surface, the
+    // one water_before copies the scene for - the others did nothing of the render thread's, and as its own draws
+    // they cut the runs around them: ~150 a frame in a town, 1.2-1.9 ms of the render thread. LARECOMP_VK_SW_WATER=0:
+    // every water surface the render thread's, as before)
+    static int wrun = -1;
+    if (wrun < 0) wrun = !getenv("LARECOMP_VK_SW_WATER") || atoi(getenv("LARECOMP_VK_SW_WATER"));
+    bool water_pre = water_on() && !(wrun && water_done_frame()) && gtao.target && st.rt.ncolor && st.rt.color[0] == gtao.target && st.color_state[0] && st.ds[0] &&
                      st.ds[1] && st.rt.depth;
     uint64_t c1 = st.program->stages[1].code_addr, fr = vk_frame_counter();
     static struct { uint64_t code, frame; int ntex; int8_t light; } fc[512];  // (light: -1 not asked yet)
@@ -12734,10 +12757,18 @@ static uint64_t sw_try(const uint64_t *h, uint64_t i, uint64_t n, int depth, uin
         // rewound, ~1.5 ms. Those lists aren't tried again from any start before that record: *skip)
         int draws = 0;
         uint64_t li = i;
+        // (the count is the first to read these records - the game's threads wrote them on other cores - and waited
+        // on each: 6 % of the render thread on its first read. The next lists' heads and the records ahead are fetched
+        // while it counts: -0.25 ms a frame in a town. LARECOMP_VK_SW_PREFETCH=0: off)
+        static int pf = -1;
+        if (pf < 0) pf = !getenv("LARECOMP_VK_SW_PREFETCH") || atoi(getenv("LARECOMP_VK_SW_PREFETCH"));
         for (; li < n && draws < SW_MIN_DRAWS; li++) {
             uint64_t q = h[li];
+            if (pf && li + 2 < n) __builtin_prefetch((const void *)(uintptr_t)h[li + 2]);
+            if (pf && li + 1 < n) __builtin_prefetch((const void *)(uintptr_t)h[li + 1]);
             for (int g = 0; g < 100000 && draws < SW_MIN_DRAWS; g++) {
                 const CmdRec *r = (const CmdRec *)(uintptr_t)q;
+                if (pf) { __builtin_prefetch((const uint8_t *)r + 256); __builtin_prefetch((const uint8_t *)r + 512); }
                 if (r->op == CMD_END) break;
                 if (r->op == CMD_JUMP) { q = r->x[0]; continue; }
                 if (r->op == CMD_DRAW_ARRAYS || r->op == CMD_DRAW_ELEMENTS || r->op == CMD_DRAW_ARRAYS_INDIRECT ||
