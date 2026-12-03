@@ -281,6 +281,7 @@ jobs:
             tools/test_movie_box.py
             tools/test_objmv_cbuf.py
             tools/test_pace.py
+            tools/test_present_lock.py
             tools/test_recomplauncher.py
             tools/test_regpromote.py
             tools/test_save.py

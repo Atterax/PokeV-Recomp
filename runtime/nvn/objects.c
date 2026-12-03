@@ -6,6 +6,7 @@
 
 #include "../kernel.h"
 #include "nvn.h"
+#include "present_lock.h"
 #include "rqueue.h"
 #include "../settings.h"
 
@@ -1015,44 +1016,9 @@ NVN(nvnQueueAcquireTexture) {
 // world a fixed amount per frame, so presenting at the host's pace (mailbox, a 75 / 144 Hz monitor) sped it up.
 // LARECOMP_PRESENT_INTERVAL=<n> overrides the game's interval (0: no pacing).
 //
-// Interval 2 (Scarlet / Violet's 30 fps) on a 60 Hz display, the timer alone wasn't tied to the display's vsyncs: a
-// player's monitor (2026-12-01, a still character) showed a frame for 50 ms and the next for 17 every ~8.5 s, the
-// frame-time graph never flat. The images went out ~1.8 ms before the vsync they were shown on (vkWaitForPresentKHR:
-// from the present to the image shown), so a frame a couple of ms slower missed it. So the timer follows the display:
-// each image's time from its present to its vsync (vk_present_shown, device.c) is steered toward 9 ms - half a vsync,
-// the most room either way - by moving the next frame's time at most 0.25 ms (a tenth of the error): a slow drift
-// between the timer and the display is followed too. Images shown a vsync late (over 16 ms) don't steer. Without
-// those times (a hidden window, no VK_KHR_present_wait, LARECOMP_PRESENT_LOCK=0) the timer as before.
-// LARECOMP_PRESENT_LOG=1: every 300 images, how many came a vsync off and the time from present to vsync.
-_Atomic uint64_t g_present_margin_ns, g_present_shown_ns, g_present_shown_seq;  // (set by the Vulkan backend: device.c vk_present_shown; on Metal never, so the timer as before)
-static int64_t present_lock(void) {
-    static uint64_t last_seq, last_shown;
-    static int log_on = -1, n, off;
-    static double msum;
-    uint64_t seq = atomic_load_explicit(&g_present_shown_seq, memory_order_acquire);
-    if (!seq || seq == last_seq) return 0;
-    uint64_t m = atomic_load_explicit(&g_present_margin_ns, memory_order_relaxed);
-    uint64_t sh = atomic_load_explicit(&g_present_shown_ns, memory_order_relaxed);
-    bool next_one = seq == last_seq + 1;
-    if (log_on < 0) log_on = ENV("LARECOMP_PRESENT_LOG") != NULL;
-    if (log_on && next_one && last_shown) {
-        double d = (sh - last_shown) / 1e6;
-        off += (d > 45 && d < 56) || (d > 12 && d < 21);
-        if ((d > 45 && d < 56) || (d > 12 && d < 21)) {  // (each one, with its time)
-            LOG("[nvn] slip: shown %.1f ms after the last, present to vsync %.1f ms, t=%.2f\n", d, m / 1e6, plat_now_ns() / 1e9);
-        }
-        msum += m / 1e6;
-        if (++n == 300) {
-            LOG("[nvn] 30 fps on the display: %d of the last 300 images a vsync off, present to vsync %.1f ms on average\n",
-                off, msum / 300);
-            n = off = 0, msum = 0;
-        }
-    }
-    last_seq = seq, last_shown = sh;
-    if (m > 16000000ull) return 0;  // (shown a vsync late: no measure of the room)
-    int64_t adj = ((int64_t)m - 9000000) / 10;
-    return adj > 250000 ? 250000 : adj < -250000 ? -250000 : adj;
-}
+// Interval 2 (Scarlet / Violet's 30 fps): on a display that has shown it is a steady ~60 Hz, the timer follows its
+// vsyncs (present_lock.c: the period measured from when the images were shown, each frame's phase steered); anything
+// else - other rates, VRR, immediate, no VK_KHR_present_wait, Metal, LARECOMP_PRESENT_LOCK=0 - the timer as before.
 static void present_pace(int interval) {
     static int forced = -2;
     static uint64_t next;
@@ -1067,9 +1033,9 @@ static void present_pace(int interval) {
     if (interval <= 0) return;
     if (interval > 4) interval = 1;  // (not a sane interval: the console's default)
     uint64_t period = 16666667ull * (uint64_t)interval, now = plat_now_ns();
-    if (interval == 2) period = (uint64_t)((int64_t)period + present_lock());
+    if (interval == 2) { uint64_t p = plock_period30(); if (p) period = p; }
     if (next > now && next - now <= period) plat_sleep_until_ns(next);
-    else next = now;  // (first frame, or more than a period late: no catching up)
+    else { next = now; if (interval == 2) plock_rephase(); }  // (first frame, or more than a period late: no catching up)
     next += period;
 }
 

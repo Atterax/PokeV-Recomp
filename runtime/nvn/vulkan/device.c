@@ -20,6 +20,7 @@
 #include "../output_scale.h"
 #include "../renderer.h"
 #include "../pace.h"
+#include "../present_lock.h"
 #include "../shader_prep.h"
 #include <pthread.h>
 
@@ -995,6 +996,16 @@ void vk_pipeline_cache_save(void) {
 }
 
 // ================================================================== swapchain
+// (the present waiter: vk_present_shown, below)
+static pthread_mutex_t sc_mu = PTHREAD_MUTEX_INITIALIZER;
+void vk_swapchain_lock(void) { pthread_mutex_lock(&sc_mu); }
+void vk_swapchain_unlock(void) { pthread_mutex_unlock(&sc_mu); }
+static pthread_mutex_t pw_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pw_cv = PTHREAD_COND_INITIALIZER;
+static struct { uint64_t id, ns; VkSwapchainKHR sc; } pw_slot;
+static _Atomic uint32_t sc_gen, sc_refresh_mhz;  // (create_swapchain: a new one, and the display mode's refresh then)
+static _Atomic bool sc_immediate;
+static _Atomic uint64_t pw_off_until;
 static bool present_fifo_made;  // (the Frame pacing setting the swapchain was made with: vk_frame_begin)
 static VkPresentModeKHR present_mode(void) {
     present_fifo_made = g_settings.present_fifo;
@@ -1059,7 +1070,18 @@ static void create_swapchain(void) {
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = present_mode(), .clipped = VK_TRUE,
         .oldSwapchain = old};
-    VK_CHECK(vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain));
+    pthread_mutex_lock(&sc_mu);  // (the present waiter: its waits are on g_vk.swapchain, checked under sc_mu)
+    VkResult cr = vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain);
+    pthread_mutex_unlock(&sc_mu);
+    VK_CHECK(cr);
+    {   // (the 30 fps display lock starts over: a new display, mode or present mode)
+        SDL_DisplayID d = SDL_GetDisplayForWindow(window);
+        const SDL_DisplayMode *dm = d ? SDL_GetCurrentDisplayMode(d) : NULL;
+        atomic_store(&sc_refresh_mhz, dm && dm->refresh_rate > 0 ? (uint32_t)(dm->refresh_rate * 1000) : 0);
+        atomic_store(&sc_immediate, ci.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR);
+        plock_unlock();
+        atomic_fetch_add(&sc_gen, 1);
+    }
     static const char *const modes[] = {"immediate", "mailbox", "fifo", "fifo-relaxed"};
     LOG("[vk] swapchain %ux%u, %u images, %s%s\n", ext.width, ext.height, count,
         ci.presentMode < 4 ? modes[ci.presentMode] : "other present mode",
@@ -1074,7 +1096,7 @@ static void create_swapchain(void) {
         vmaDestroyImage(g_vk.vma, g_vk.hdr_base, g_vk.hdr_base_mem);
         g_vk.hdr_base = VK_NULL_HANDLE;
     }
-    if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);
+    if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);  // (no wait on it since: the waiter checks g_vk.swapchain)
     g_vk.hdr = hdr;
     g_vk.hdr_format = wf.format;
     g_vk.hdr_space = wf.colorSpace;
@@ -1174,6 +1196,11 @@ bool vk_frame_begin(const float clear[4]) {
     if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height) recreate_swapchain();
     else if (g_vk.hdr != (g_vk.hdr_capable && g_settings.hdr && !ENV("LARECOMP_NO_HDR"))) recreate_swapchain();  // (HDR switched)
     else if (present_fifo_made != g_settings.present_fifo) recreate_swapchain();  // (Frame pacing switched)
+    else {  // LARECOMP_SWAPCHAIN_CHURN=<n>, a test: a new swapchain every n frames (the present waiter's races with it)
+        static int churn = -1, n;
+        if (churn < 0) churn = ENV("LARECOMP_SWAPCHAIN_CHURN") ? atoi(ENV("LARECOMP_SWAPCHAIN_CHURN")) : 0;
+        if (churn > 0 && ++n % churn == 0) recreate_swapchain();
+    }
     if (!g_vk.swapchain) return false;
     static int trace = -1;
     if (trace < 0) trace = ENV("LARECOMP_VK_TRACE") != NULL;
@@ -1182,11 +1209,17 @@ bool vk_frame_begin(const float clear[4]) {
     if (!acquire_sem[slot]) acquire_sem[slot] = binary_semaphore();
     WAITING_AT(0, vk_wait_seq(slot_seq[slot]));
     VkResult r;
+    // (sc_mu: the present waiter's vkWaitForPresentKHR wants the swapchain synchronised with the acquires too; the
+    // presents are all made by now - rec_wait_presents -, so nothing it waits for needs the lock)
+    pthread_mutex_lock(&sc_mu);
     WAITING_AT(1, r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, UINT64_MAX, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image));
+    pthread_mutex_unlock(&sc_mu);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         recreate_swapchain();
+        pthread_mutex_lock(&sc_mu);
         WAITING_AT(1, r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, UINT64_MAX, acquire_sem[slot], VK_NULL_HANDLE,
                                           &cur_frame.image));
+        pthread_mutex_unlock(&sc_mu);
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { LOG("[vk] acquire failed: %d\n", r); return false; }
     cur_frame.acquired = acquire_sem[slot];
@@ -1418,27 +1451,62 @@ static int screen_watch(void *arg) {
 // hidden windows (a test: a hidden window shows nothing). Runs where the presents are made, right after one (the
 // recorder thread, rec_QueuePresentKHR: vkWaitForPresentKHR wants the swapchain synchronised with them); what it finds
 // goes to vk_frame_end (g_present_unseen), which makes the new swapchain.
-// When the game presents every other vsync (its 30 fps mode, present interval 2), when each image was shown and how
-// long after its present: objects.c present_pace keeps its timer in step with the display's vsyncs (see there).
-// Waited for here, right after the present on the recorder thread (vkWaitForPresentKHR wants the swapchain
-// synchronised with the presents), up to 50 ms: at 30 fps the recorder has the rest of the frame to itself. Only while
-// the window is shown (a hidden or minimised one shows nothing: every wait would run out); a wait that runs out
-// turns this off for 2 s. LARECOMP_PRESENT_LOCK=0: off.
-extern _Atomic uint64_t g_present_shown_ns, g_present_shown_seq, g_present_margin_ns;  // (objects.c; margin: from the present to its vsync)
-void vk_present_shown(uint64_t id) {
+// The 30 fps display lock's measure (present_lock.c): when the game presents every other vsync (its 30 fps mode,
+// present interval 2), when each image was shown. vk_present_shown, on the recorder right after a present, only hands
+// the present's id and time to a thread of its own (one slot: a newer present replaces one not yet waited for - never
+// a backlog), which waits with vkWaitForPresentKHR in 1 ms slices under sc_mu: the wait wants the swapchain
+// synchronised with the presents (present_run) and its making (create_swapchain), which take sc_mu too - a present
+// waits at most a slice. Only while the window is shown (a hidden or minimised one shows nothing); a wait that runs
+// 100 ms (an occluded window SDL doesn't report as one) turns the hand-offs off for 2 s (LARECOMP_PRESENT_WATCH_ANY=1:
+// hidden windows too, to test that). Nothing at all with
+// LARECOMP_PRESENT_LOCK=0 or no VK_KHR_present_wait: the timer as before.
+static void *present_waiter(void *arg) {
+    (void)arg;
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH);  // (its wake-up is the measure)
+    uint32_t gen = 0;
+    for (;;) {
+        pthread_mutex_lock(&pw_mu);
+        while (!pw_slot.id) pthread_cond_wait(&pw_cv, &pw_mu);
+        uint64_t id = pw_slot.id, t = pw_slot.ns;
+        VkSwapchainKHR sc = pw_slot.sc;
+        pw_slot.id = 0;
+        pthread_mutex_unlock(&pw_mu);
+        uint32_t g = atomic_load(&sc_gen);
+        if (g != gen) gen = g, plock_reset(atomic_load(&sc_refresh_mhz) / 1000.0, atomic_load(&sc_immediate));
+        VkResult r = VK_TIMEOUT;
+        while (r == VK_TIMEOUT && plat_now_ns() - t < 100000000ull) {
+            pthread_mutex_lock(&sc_mu);
+            r = sc == g_vk.swapchain ? g_present_wait(g_vk.dev, sc, id, 1000000ull) : VK_ERROR_OUT_OF_DATE_KHR;
+            pthread_mutex_unlock(&sc_mu);
+        }
+        uint64_t shown = plat_now_ns();
+        if (r == VK_SUCCESS) { plock_shown(id, t, shown); continue; }
+        plock_missed();
+        if (r == VK_TIMEOUT) atomic_store(&pw_off_until, shown + 2000000000ull);
+    }
+    return NULL;
+}
+void vk_present_shown(uint64_t id, VkSwapchainKHR sc) {
     static int on = -1;
-    static uint64_t off_until;
     if (on < 0) on = !ENV("LARECOMP_PRESENT_LOCK") || atoi(ENV("LARECOMP_PRESENT_LOCK")) != 0;
     extern int g_out_present_interval;
     if (!on || !g_present_wait || !id || g_out_present_interval != 2) return;
     uint64_t now = plat_now_ns();
-    if (now < off_until) return;
-    if (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) return;
-    if (g_present_wait(g_vk.dev, g_vk.swapchain, id, 50000000ull) != VK_SUCCESS) { off_until = now + 2000000000ull; return; }
-    uint64_t shown = plat_now_ns();
-    atomic_store_explicit(&g_present_margin_ns, shown - now, memory_order_relaxed);
-    atomic_store_explicit(&g_present_shown_ns, shown, memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_present_shown_seq, 1, memory_order_release);
+    if (now < atomic_load(&pw_off_until)) return;
+    static int any = -1;  // (LARECOMP_PRESENT_WATCH_ANY=1, a test: hidden windows too - every wait runs out)
+    if (any < 0) any = ENV("LARECOMP_PRESENT_WATCH_ANY") != NULL;
+    if (!any && (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED))) return;
+    static bool started;
+    if (!started) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, present_waiter, NULL)) { on = 0; return; }
+        pthread_detach(th);
+        started = true;
+    }
+    pthread_mutex_lock(&pw_mu);
+    pw_slot.id = id, pw_slot.ns = now, pw_slot.sc = sc;
+    pthread_cond_signal(&pw_cv);
+    pthread_mutex_unlock(&pw_mu);
 }
 
 void vk_present_watch(uint64_t id) {
