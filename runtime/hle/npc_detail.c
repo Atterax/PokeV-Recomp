@@ -656,6 +656,35 @@ static void *clod_thread(void *unused) {
     return 0;
 }
 
+// LARECOMP_WORLD_DETAIL_AT=<frame>:<far objects>,<land>,<models>,<trees>,<buildings>[;<frame>:...] (frames ascending),
+// a test: World detail's parts set to those levels from that presented frame on, as F1 would set them - so one load
+// of a place shows many levels (LARECOMP_SHOT_AT for the images). Each part is still at most the start's level (the
+// memory the game got: start with an ini at the highest wanted); the trees' only change from the next start (their
+// shader is changed when it's translated: exec.c world_detail_cs). Called by the backends once a presented frame.
+void rt_sv_world_detail_at(uint64_t frame) {
+    static const char *next;
+    static int init;
+    if (!init) init = 1, next = getenv("LARECOMP_WORLD_DETAIL_AT");
+    while (next && *next) {
+        char *e;
+        long at = strtol(next, &e, 10);
+        if (*e != ':') { LOG("[npc] LARECOMP_WORLD_DETAIL_AT: no ':' after frame %ld - ignored from there\n", at); next = NULL; break; }
+        if ((long)frame < at) break;
+        const char *p = e + 1;
+        int v[5];
+        for (int i = 0; i < 5; i++) {
+            v[i] = (int)strtol(p, (char **)&p, 10);
+            g_settings.world_parts[i] = v[i] < 1 ? 1 : v[i] > 16 ? 16 : v[i];
+            if (*p == ',') p++;
+        }
+        settings_world_sync();
+        LOG("[npc] world detail at frame %llu: far objects %d, land %d, models %d, trees %d, buildings %d\n",
+            (unsigned long long)frame, g_settings.world_parts[0], g_settings.world_parts[1], g_settings.world_parts[2],
+            g_settings.world_parts[3], g_settings.world_parts[4]);
+        next = *p == ';' ? p + 1 : NULL;
+    }
+}
+
 void rt_sv_npc_detail(void) {
     static int env_people = -2, env_pokemon = -2;
     static bool clod_started;
