@@ -285,6 +285,7 @@ jobs:
             tools/test_objmv_cbuf.py
             tools/test_pace.py
             tools/test_perfmon_threads.py
+            tools/test_present_lock.py
             tools/test_vcache.py
             tools/test_recomplauncher.py
             tools/test_regpromote.py

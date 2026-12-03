@@ -657,6 +657,8 @@ void rec_QueueSubmit2(const VkSubmitInfo2 *si, uint64_t seq) {
 
 typedef struct { VkSemaphore wait; VkSwapchainKHR swapchain; uint32_t image; uint64_t id; } PresentArgs;
 void vk_present_watch(uint64_t id);  // (device.c)
+void vk_present_shown(uint64_t id, VkSwapchainKHR sc);
+void vk_swapchain_lock(void), vk_swapchain_unlock(void);
 static void present_run(const void *p) {
     const PresentArgs *a = p;
     VkPresentIdKHR pid = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &a->id};
@@ -665,7 +667,10 @@ static void present_run(const void *p) {
                            .swapchainCount = 1, .pSwapchains = &a->swapchain, .pImageIndices = &a->image};
     uint64_t t0 = NOW();
     rq_watch("vkQueuePresentKHR", a->image);
+    vk_swapchain_lock();  // (device.c's present waiter waits on this swapchain: vkWaitForPresentKHR wants it synchronised)
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
+    if (r == VK_SUCCESS && a->id) vk_present_watch(a->id);
+    vk_swapchain_unlock();
     rq_watch(NULL, 0);
     uint64_t dt = NOW() - t0;
     __atomic_fetch_add(&g_vk_frame_waits[2], dt, __ATOMIC_RELAXED);
@@ -676,9 +681,7 @@ static void present_run(const void *p) {
     __atomic_fetch_add(&g_vk_frame_waits[3], 1, __ATOMIC_RELAXED);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) atomic_store_explicit(&present_recreate, 1, memory_order_release);
     else if (r == VK_SUCCESS) {
-        if (a->id) vk_present_watch(a->id);
-        extern void vk_present_shown(uint64_t id);  // (device.c: the 30 fps mode's display times)
-        vk_present_shown(a->id);
+        vk_present_shown(a->id, a->swapchain);  // (device.c: the 30 fps display lock's measure, on a thread of its own)
     }
     else {
         static int n;
