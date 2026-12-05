@@ -18,10 +18,10 @@
 // - A display that isn't a fixed grid of vsyncs (VRR, a compositor that shows each image as it comes) can look like
 //   60 Hz at 30 fps, but there the phase never settles: the image is shown just after its present whatever the timer
 //   does, and the steering would pull the timer the same way every frame (the game running fast). From any phase the
-//   steering settles within 60 images, so a phase still an eighth of a period off on average over the next 60 (counted
-//   from the lock, or from the pacer starting its timer over) turns the lock off until the next swapchain. So does a
+//   steering settles within 60 images, so a phase still an eighth of a period off on average over the next 60 on the
+//   30 fps beat (counted from the lock, from the pacer starting its timer over or from an image off the beat: a load's
+//   don't count) turns the lock off until the next swapchain. So does a
 //   period that moves over 1.5% while locked (there it follows the timer: the image spacing is the timer's).
-//   The phase check also catches a 120 Hz display whose mode says 60: its images land on a grid of half the period.
 //   The lock off for any other reason (the timing unsteady) needs 120 good samples again.
 // LARECOMP_PRESENT_LOCK=0: off (device.c measures nothing); =2: measured, never locked (with the log: the plain
 // timer's slips). LARECOMP_PRESENT_LOG=1: every 300 images, how many came a vsync off, the phase, the period; each slip with its time.
@@ -54,7 +54,7 @@ static struct {
     uint64_t last_id, last_shown, rephase;
     bool locked, immediate, blocked;  // blocked: a steering that never settled (VRR): no lock until the next swapchain
     int since;                        // locked: images since the lock or the pacer starting over
-    double err_sum;                   // the phase error's size over the check's images
+    double err_bias;                  // the phase error's sum over the check's images
     int log, log_n, log_off;  // (LARECOMP_PRESENT_LOG)
     bool observe;             // (LARECOMP_PRESENT_LOCK=2: measured and logged, never locked - the plain timer's slips)
     double log_phase;
@@ -63,7 +63,7 @@ static struct {
 static void set_locked(bool on, const char *why) {
     if (on == S.locked) return;
     S.locked = on;
-    S.since = 0, S.err_sum = 0;
+    S.since = 0, S.err_bias = 0;
     if (!on) S.good = 0;
     atomic_store_explicit(&g_period2, on ? (uint64_t)llround(2 * S.est) : 0, memory_order_release);
     if (on) S.est_lock = S.est;
@@ -138,14 +138,23 @@ void plock_shown(uint64_t id, uint64_t present_ns, uint64_t shown_ns) {
     atomic_store_explicit(&g_adj, (int64_t)llround(adj), memory_order_relaxed);
     atomic_fetch_add_explicit(&g_adj_seq, 1, memory_order_release);
     uint64_t rp = atomic_load_explicit(&g_rephase, memory_order_relaxed);
-    if (rp != S.rephase) S.rephase = rp, S.since = 0, S.err_sum = 0;  // (a new phase: it settles again)
-    if (++S.since > SETTLE) S.err_sum += fabs(err);
+    if (rp != S.rephase) S.rephase = rp, S.since = 0, S.err_bias = 0;  // (a new phase: it settles again)
+    // (only images on the 30 fps beat - shown two periods after the one before - judge the phase: a load's or a
+    // hitch's images come late and uneven, their phases all over the period, and on a player's fast travel that read
+    // as a phase that never settles - the lock off for the rest of the session, a fixed 60 Hz display. A hitch starts
+    // the check over. A VRR display shows its images on the beat too, so it's still found)
+    if (fabs(k - round(2 * NOMINAL_NS / S.est)) >= 1) { S.since = 0, S.err_bias = 0; return; }
+    if (++S.since > SETTLE) S.err_bias += err;
     if (S.since == 2 * SETTLE) {
-        if (S.err_sum / SETTLE > S.est / 8) {
+        // (settled: the errors' average near 0, whatever their spread - with the GPU finishing each image a few ms
+        // sooner or later the phase spreads over a third of the period and more on a fixed display in a busy place,
+        // ~3.3 ms on average from its middle. Not settled: a VRR display's errors all one way, each image shown as soon
+        // as it's ready - ~8 ms. A 120 Hz display whose mode says 60 is the period check's, above)
+        if (fabs(S.err_bias) / SETTLE > S.est / 8) {
             S.blocked = true;
             set_locked(false, "the phase never settled (not a fixed-rate display: VRR?) - off until the next swapchain");
         }
-        S.since = 0, S.err_sum = 0;  // (and checked again: a display that stops being one)
+        S.since = 0, S.err_bias = 0;  // (and checked again: a display that stops being one)
     }
 }
 
