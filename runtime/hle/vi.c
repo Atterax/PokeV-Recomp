@@ -13,6 +13,7 @@ volatile uint64_t g_vsync_ns;     // plat_now_ns() of the latest (stored after t
 uint64_t g_native_window;
 
 static void *vsync_thread(void *arg) {
+    { extern void plat_thread_name(const char *); plat_thread_name("vsync"); }  // (the "[pc]" log line's busiest threads)
     (void)arg;
     const uint64_t period = 16666667;
     plat_thread_realtime(period);

@@ -54,6 +54,34 @@ static void cpu_name(char *buf, size_t size) {
     if (f) fclose(f);
 #endif
 }
+// The last session's log, kept in logs/sessions/ under the time it ended (play-YYYY-MM-DD_HH-MM-SS.log), before
+// logs/play.log is reused: play.log and play-anterior.log alone left only two sessions to compare performance over
+// (fps, slow frames, memory growth). The oldest go past LARECOMP_LOG_SESSIONS (default 20; 0: none kept).
+static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static void log_keep_sessions(void) {
+    const char *e = getenv("LARECOMP_LOG_SESSIONS");
+    int keep = e ? atoi(e) : 20;
+    SDL_PathInfo pi;
+    if (keep <= 0 || !SDL_GetPathInfo("logs/play.log", &pi) || pi.size == 0) return;
+    SDL_CreateDirectory("logs/sessions");
+    time_t t = (time_t)SDL_NS_TO_SECONDS(pi.modify_time);
+    struct tm tm;
+    if (!localtime_r(&t, &tm)) return;
+    char dst[96];
+    strftime(dst, sizeof dst, "logs/sessions/play-%Y-%m-%d_%H-%M-%S.log", &tm);
+    if (!SDL_CopyFile("logs/play.log", dst)) return;
+    int n = 0;
+    char **all = SDL_GlobDirectory("logs/sessions", "play-*.log", 0, &n);
+    if (!all) return;
+    qsort(all, (size_t)n, sizeof *all, cmp_str);  // (the names sort by time)
+    for (int i = 0; i + keep < n; i++) {
+        char p[300];
+        snprintf(p, sizeof p, "logs/sessions/%s", all[i]);
+        SDL_RemovePath(p);
+    }
+    SDL_free(all);
+}
+
 static void log_system(void) {
     extern const char *rt_version(void);  // runtime/ui/launcher.mm
     char cpu[128], os[160];
@@ -424,6 +452,7 @@ int main(int argc, char **argv) {
             extern int rt_stderr_is_console(void);
             if (rt_stderr_is_console()) {
                 SDL_CreateDirectory("logs");
+                log_keep_sessions();  // (logs/sessions/: the last 20 sessions' logs, for following performance over time)
                 remove("logs/play-anterior.log");
                 rename("logs/play.log", "logs/play-anterior.log");
                 if (freopen("logs/play.log", "w", stderr)) {

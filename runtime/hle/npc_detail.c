@@ -179,38 +179,14 @@ static void terrain_distance(int world) {
 #include <time.h>
 #ifdef _WIN32
 #include <windows.h>
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#include <mach/mach_vm.h>
-#include <unistd.h>
 #else
-#include <sys/uio.h>
 #include <unistd.h>
-// (glibc declares it only under _GNU_SOURCE, which rt.h's headers came before)
-ssize_t process_vm_readv(pid_t pid, const struct iovec *local, unsigned long nlocal, const struct iovec *remote,
-                         unsigned long nremote, unsigned long flags);
 #endif
+#include "../platform.h"
 int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
 // n bytes of this process's memory at a into `to` without faulting (false: not all of it readable); *got: how many
-static bool self_read(uint64_t a, void *to, size_t n, size_t *got) {
-#ifdef _WIN32
-    SIZE_T r = 0;
-    BOOL ok = ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)a, to, n, &r);
-    *got = r;
-    return ok && r == n;
-#elif defined(__APPLE__)
-    mach_vm_size_t r = 0;
-    kern_return_t kr = mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)a, (mach_vm_size_t)n,
-                                              (mach_vm_address_t)(uintptr_t)to, &r);
-    *got = (size_t)r;
-    return kr == KERN_SUCCESS && r == n;
-#else
-    struct iovec local = {to, n}, remote = {(void *)(uintptr_t)a, n};
-    ssize_t r = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-    *got = r > 0 ? (size_t)r : 0;
-    return r == (ssize_t)n;
-#endif
-}
+// (platform.h plat_self_read)
+static bool self_read(uint64_t a, void *to, size_t n, size_t *got) { return plat_self_read(a, to, n, got); }
 static bool rpm(uint64_t a, void *to, size_t n) {
     size_t got;
     return self_read(a, to, n, &got);
@@ -418,6 +394,7 @@ static inline unsigned clod_block(const uint8_t *p) {
 #endif
 
 static void *clod_thread(void *unused) {
+    { extern void plat_thread_name(const char *); plat_thread_name("npc detail"); }  // (the "[pc]" log line's busiest threads)
     (void)unused;
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);

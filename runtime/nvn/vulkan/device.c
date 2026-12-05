@@ -2055,8 +2055,8 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         frames = 0;
         last_fps_time = now;
     }
-    static double mem_at = 60.0;  // (memory in steady state: a minute in, then every 10 minutes)
-    if (now >= mem_at) { vk_log_memory("playing"); mem_at = now + 600.0; }
+    static double mem_at = 60.0;  // (memory in steady state: a minute in, then every 5 minutes; the "[pc]" line has the use every 10 s)
+    if (now >= mem_at) { vk_log_memory("playing"); mem_at = now + 300.0; }
     // once a minute, what the process holds (a leak: it grows over a long session). Which side - the guest's memory or
     // the rest of the process (the renderer's host-side caches, the driver) - only with LARECOMP_MEM_SPLIT=1 (Windows:
     // counting the guest's walks its whole window, a dropped frame each time; platform/windows.c plat_mem_usage)
@@ -2102,6 +2102,15 @@ static void present_hooks(void) {
     save_editor_frame(total_frames);
     extern void vk_level_change_check(void);
     vk_level_change_check();
+    {   // the "[pc]" log line every 10 s (perfmon.c perfmon_log_frame; LARECOMP_PC_LOG=0: off)
+        extern void perfmon_log_frame(double t, double target_fps, uint64_t gpu_ns, uint64_t render_ns, uint64_t game_ns);
+        extern bool vk_gpu_split_ns(uint64_t out[4]);
+        extern uint64_t rq_render_cpu_ns(void);
+        uint64_t sp[4] = {0};
+        uint64_t gpu = vk_gpu_split_ns(sp) ? sp[0] + sp[1] : 0;
+        perfmon_log_frame(SDL_GetTicks() / 1000.0, g_settings.fps60 ? 60.0 : 30.0, gpu, rq_render_cpu_ns(),
+                          plat_thread_cpu_ns());
+    }
     static long debug_at = -1;
     if (debug_at < 0) { const char *e = ENV("LARECOMP_DEBUG_FRAME"); debug_at = e ? atol(e) : 0; }
     extern volatile int g_debug_frame_request;
