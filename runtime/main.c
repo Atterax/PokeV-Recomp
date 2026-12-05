@@ -231,6 +231,7 @@ static void boot(const char *root) {
     }
     kernel_init();
     dispatch_init();
+    { extern void rt_fmt_boot(void); rt_fmt_boot(); }  // (hle/fmt.c: nn::util::SNPrintf on the host)
 
     uint32_t stack_size = 0x100000;
     int prio = 44;
