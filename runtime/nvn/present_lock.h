@@ -6,7 +6,8 @@
 
 // the present waiter's thread only (all the estimate's state is its own):
 void plock_reset(double refresh_hz, bool immediate);  // a new swapchain: start over (refresh: the display mode's, 0 unknown)
-void plock_shown(uint64_t id, uint64_t present_ns, uint64_t shown_ns);  // present id was shown at shown_ns
+void plock_shown(uint64_t id, uint64_t present_ns, uint64_t shown_ns);  // present id was shown at shown_ns (present_ns: when it was
+// ready - its vkQueuePresentKHR, or the GPU finishing it when that came later: device.c)
 void plock_missed(void);  // a present not seen shown (a wait that ran out): the spacing chain starts over
 // any thread:
 void plock_unlock(void);  // the timer as before until the estimate locks again (a swapchain being made)

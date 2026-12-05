@@ -1002,7 +1002,7 @@ void vk_swapchain_lock(void) { pthread_mutex_lock(&sc_mu); }
 void vk_swapchain_unlock(void) { pthread_mutex_unlock(&sc_mu); }
 static pthread_mutex_t pw_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pw_cv = PTHREAD_COND_INITIALIZER;
-static struct { uint64_t id, ns; VkSwapchainKHR sc; } pw_slot;
+static struct { uint64_t id, ns, lat[4]; VkSwapchainKHR sc; } pw_slot;  // (lat: the image's "[pc] latency" stamps, below)
 static _Atomic uint32_t sc_gen, sc_refresh_mhz;  // (create_swapchain: a new one, and the display mode's refresh then)
 static _Atomic bool sc_immediate;
 static _Atomic uint64_t pw_off_until;
@@ -1460,6 +1460,69 @@ static int screen_watch(void *arg) {
 // 100 ms (an occluded window SDL doesn't report as one) turns the hand-offs off for 2 s (LARECOMP_PRESENT_WATCH_ANY=1:
 // hidden windows too, to test that). Nothing at all with
 // LARECOMP_PRESENT_LOCK=0 or no VK_KHR_present_wait: the timer as before.
+// Controller latency, for the "[pc] latency" line (perfmon.c): per image, from the game's first controller poll of its
+// frame (objects.c g_lat_poll) to the vkQueuePresentKHR that sent it and, when known (a shown window at 30 fps: the
+// present waiter), to the vsync it was shown on - and the parts: the game's frame (poll -> its present), the pacer's
+// hold (-> the image let go), the render thread and GPU (-> vkQueuePresentKHR), the display (-> shown: the GPU's last
+// work, then the wait for the vsync). And the images' times on the display: how many weren't shown 2 vsyncs after
+// the one before (consecutive presents only) - the 30 fps mode's real steadiness: the "[pc]" line's fps and 1% low
+// are the game's present calls.
+typedef struct { uint64_t poll, done, go; } LatStamp;
+static LatStamp lat_ring[64];  // (by frame: written by the game thread at backend_present, read on the render thread)
+static uint64_t lat_frame;     // (the frame backend_present_now is on; 0: none - the start screen's black frames)
+static pthread_mutex_t lat_mu = PTHREAD_MUTEX_INITIALIZER;
+enum { LAT_N = 1024 };
+static int lat_shown_n, lat_shown_off;  // (images shown right after the one before, and of those, a vsync early or late)
+static float lat_v[8][LAT_N];  // total to present, total to shown, frame, hold, render, display, GPU tail, vsync wait
+static int lat_n[8];
+static void lat_push(int k, uint64_t a, uint64_t b) {
+    if (!a || !b || b < a || b - a > 2000000000ull) return;
+    if (lat_n[k] < LAT_N) lat_v[k][lat_n[k]++] = (float)((b - a) / 1e6);
+}
+static void vk_lat_add(uint64_t id, const uint64_t lat[4], uint64_t queued, uint64_t gpu_done, uint64_t shown) {
+    pthread_mutex_lock(&lat_mu);
+    static uint64_t prev_id, prev_shown;
+    if (shown && prev_shown && id && id == prev_id + 1 && shown > prev_shown) {
+        uint64_t d = shown - prev_shown;
+        lat_shown_n++;
+        lat_shown_off += d < 25000000ull || d > 42000000ull;
+    }
+    prev_id = id, prev_shown = shown;
+    if (lat[0]) {
+        lat_push(0, lat[0], queued), lat_push(1, lat[0], shown), lat_push(2, lat[0], lat[1]), lat_push(3, lat[1], lat[2]);
+        lat_push(4, lat[2], queued), lat_push(5, queued, shown);
+        if (gpu_done) lat_push(6, queued, gpu_done), lat_push(7, gpu_done, shown);
+    }
+    pthread_mutex_unlock(&lat_mu);
+}
+static int lat_cmp(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+static float lat_pct(float *v, int n, double p) { return n ? v[(int)((n - 1) * p + 0.5)] : 0; }
+static bool vk_lat_summary(char *out, size_t n) {  // (and starts the next stretch)
+    static float v[8][LAT_N];
+    int c[8];
+    pthread_mutex_lock(&lat_mu);
+    memcpy(v, lat_v, sizeof v), memcpy(c, lat_n, sizeof c);
+    memset(lat_n, 0, sizeof lat_n);
+    int shn = lat_shown_n, shoff = lat_shown_off;
+    lat_shown_n = lat_shown_off = 0;
+    pthread_mutex_unlock(&lat_mu);
+    if (!c[0]) return false;
+    for (int k = 0; k < 8; k++) qsort(v[k], (size_t)c[k], sizeof(float), lat_cmp);
+    char sh[160] = "not known (a hidden window, or not 30 fps)";
+    if (c[1]) snprintf(sh, sizeof sh, "median %.1f, 95%% %.1f, worst %.1f; %d of %d images off the 2-vsync beat", lat_pct(v[1], c[1], .5),
+                       lat_pct(v[1], c[1], .95), v[1][c[1] - 1], shoff, shn);
+    snprintf(out, n, "controller to screen (ms): %s | to the present: median %.1f, 95%% %.1f | parts (median): game frame %.1f, "
+             "pacer hold %.1f, render %.1f, display %.1f (GPU's last work %.1f, then to the vsync %.1f; 5%% %.1f, 95%% %.1f) | %d images",
+             sh, lat_pct(v[0], c[0], .5), lat_pct(v[0], c[0], .95), lat_pct(v[2], c[2], .5), lat_pct(v[3], c[3], .5),
+             lat_pct(v[4], c[4], .5), c[5] ? lat_pct(v[5], c[5], .5) : 0.0f, lat_pct(v[6], c[6], .5), lat_pct(v[7], c[7], .5),
+             lat_pct(v[7], c[7], .05), lat_pct(v[7], c[7], .95), c[0]);
+    return true;
+}
+__attribute__((constructor)) static void vk_lat_register(void) {  // (perfmon.c's "[pc]" line; Metal has none)
+    extern bool (*perfmon_lat_summary)(char *out, size_t n);
+    perfmon_lat_summary = vk_lat_summary;
+}
+
 static void *present_waiter(void *arg) {
     (void)arg;
     SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH);  // (its wake-up is the measure)
@@ -1467,12 +1530,22 @@ static void *present_waiter(void *arg) {
     for (;;) {
         pthread_mutex_lock(&pw_mu);
         while (!pw_slot.id) pthread_cond_wait(&pw_cv, &pw_mu);
-        uint64_t id = pw_slot.id, t = pw_slot.ns;
+        uint64_t id = pw_slot.id, t = pw_slot.ns, lat[4];
+        memcpy(lat, pw_slot.lat, sizeof lat);
         VkSwapchainKHR sc = pw_slot.sc;
         pw_slot.id = 0;
         pthread_mutex_unlock(&pw_mu);
         uint32_t g = atomic_load(&sc_gen);
         if (g != gen) gen = g, plock_reset(atomic_load(&sc_refresh_mhz) / 1000.0, atomic_load(&sc_immediate));
+        // The phase steered is from the GPU finishing the frame's last submission (its timeline value, waited for
+        // first) to the vsync: the image goes out before the render thread has made its commands (objects.c
+        // low_latency), so the time from vkQueuePresentKHR also holds the render thread's and the GPU's last work.
+        uint64_t gdone = 0;
+        if (lat[3]) {
+            VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
+                                      .pSemaphores = &g_vk.timeline, .pValues = &lat[3]};
+            if (vkWaitSemaphores(g_vk.dev, &wi, 50000000ull) == VK_SUCCESS) gdone = plat_now_ns();
+        }
         VkResult r = VK_TIMEOUT;
         while (r == VK_TIMEOUT && plat_now_ns() - t < 100000000ull) {
             pthread_mutex_lock(&sc_mu);
@@ -1480,31 +1553,37 @@ static void *present_waiter(void *arg) {
             pthread_mutex_unlock(&sc_mu);
         }
         uint64_t shown = plat_now_ns();
-        if (r == VK_SUCCESS) { plock_shown(id, t, shown); continue; }
+        if (r == VK_SUCCESS) {
+            plock_shown(id, gdone > t ? gdone : t, shown);
+            vk_lat_add(id, lat, t, gdone, shown);
+            continue;
+        }
+        vk_lat_add(id, lat, t, gdone, 0);
         plock_missed();
         if (r == VK_TIMEOUT) atomic_store(&pw_off_until, shown + 2000000000ull);
     }
     return NULL;
 }
-void vk_present_shown(uint64_t id, VkSwapchainKHR sc) {
+void vk_present_shown(uint64_t id, VkSwapchainKHR sc, const uint64_t lat[4]) {
     static int on = -1;
     if (on < 0) on = !ENV("LARECOMP_PRESENT_LOCK") || atoi(ENV("LARECOMP_PRESENT_LOCK")) != 0;
     extern int g_out_present_interval;
-    if (!on || !g_present_wait || !id || g_out_present_interval != 2) return;
     uint64_t now = plat_now_ns();
-    if (now < atomic_load(&pw_off_until)) return;
+    if (!on || !g_present_wait || !id || g_out_present_interval != 2 || now < atomic_load(&pw_off_until)) { vk_lat_add(id, lat, now, 0, 0); return; }
     static int any = -1;  // (LARECOMP_PRESENT_WATCH_ANY=1, a test: hidden windows too - every wait runs out)
     if (any < 0) any = ENV("LARECOMP_PRESENT_WATCH_ANY") != NULL;
-    if (!any && (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED))) return;
+    if (!any && (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED))) { vk_lat_add(id, lat, now, 0, 0); return; }
     static bool started;
     if (!started) {
         pthread_t th;
-        if (pthread_create(&th, NULL, present_waiter, NULL)) { on = 0; return; }
+        if (pthread_create(&th, NULL, present_waiter, NULL)) { on = 0; vk_lat_add(id, lat, now, 0, 0); return; }
         pthread_detach(th);
         started = true;
     }
     pthread_mutex_lock(&pw_mu);
+    if (pw_slot.id) vk_lat_add(pw_slot.id, pw_slot.lat, pw_slot.ns, 0, 0);  // (one the waiter didn't take: not known shown)
     pw_slot.id = id, pw_slot.ns = now, pw_slot.sc = sc;
+    memcpy(pw_slot.lat, lat, sizeof pw_slot.lat);
     pthread_cond_signal(&pw_cv);
     pthread_mutex_unlock(&pw_mu);
 }
@@ -1708,7 +1787,13 @@ void vk_frame_end(const char *shot_path) {
     // g_vk_frame_waits[2]; an out-of-date result makes the next vk_frame_begin recreate the swapchain). The present
     // watch runs there too, after it (vk_present_watch); what it finds is acted on here.
     static uint64_t present_id;  // (VK_KHR_present_id: increasing over all swapchains)
-    rec_QueuePresentKHR(done_sem[img], g_vk.swapchain, img, g_present_wait ? ++present_id : 0);
+    uint64_t lat[4] = {0, 0, 0, seq};  // ("[pc] latency": the game's stamps of this image, and its last submission)
+    if (lat_frame) {
+        LatStamp L = lat_ring[(lat_frame - 1) & 63];
+        lat[0] = L.poll, lat[1] = L.done, lat[2] = L.go;
+        lat_frame = 0;
+    }
+    rec_QueuePresentKHR(done_sem[img], g_vk.swapchain, img, g_present_wait ? ++present_id : 0, lat);
     atomic_fetch_add(&g_window_frames, 1);
     ui_watch();
     static bool hw_started;
@@ -1922,6 +2007,7 @@ static const char *pp_text(void) {
 // The GPU side of a present (the render thread when it's on, rqueue.c): the present pass, the overlay, shots.
 // frame: the number of this present (the game thread's frame when it was queued).
 void backend_present_now(NvnTexture *t, uint64_t frame) {
+    lat_frame = frame + 1;  // (vk_frame_end takes it)
     if (pp_on < 0) pp_on = getenv("LARECOMP_VK_PROF") != NULL;
     if (pp_on) pp_t = SDL_GetTicksNS();
     TexBackend *b = vk_tex(t, true);
@@ -2224,6 +2310,10 @@ void debug_frame_after_present(uint64_t frame) {
 void backend_present(NvnTexture *t) {
     g_last_presented = t;
     uint64_t frame = total_frames, t0 = plat_now_ns();
+    {   // (the "[pc] latency" stamps of this image: objects.c, the game thread's)
+        extern uint64_t g_lat_poll, g_lat_done, g_lat_go;
+        lat_ring[frame & 63] = (LatStamp){g_lat_poll, g_lat_done, g_lat_go};
+    }
     if (rq_on()) rq_present(t, frame, true);
     else backend_present_now(t, frame);
     uint64_t t1 = plat_now_ns();

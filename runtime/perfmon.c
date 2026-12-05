@@ -647,6 +647,7 @@ typedef struct {
     int nf;
     float ft[4096];
 } PcJob;
+bool (*perfmon_lat_summary)(char *out, size_t n);  // (the Vulkan backend's controller latency: device.c vk_lat_summary; NULL on Metal)
 static void pc_line(PcJob *J) {
     double t = J->t, target_fps = J->target_fps, span = J->span;
     uint64_t gpu_ns = J->gpu_ns, render_ns = J->render_ns, game_ns = J->game_ns, now = J->now;
@@ -892,6 +893,8 @@ static void pc_line(PcJob *J) {
     LOG("[pc] t=%.0f %.1f fps (median %.1f ms, 1%% low %.1f, worst %.0f ms, %d hitches) | per frame %.1f ms: GPU %.1f, render %.1f,"
         " present thread %.1f -> limit: %s | threads ms/frame: %s | %s | %s\n", t, fps, median, p99 > 0 ? 1000.0 / p99 : 0, worst,
         hitches, frame_ms, g, r, m, lim, thr[0] ? thr : "-", mach, cam);
+    char lat[600];
+    if (perfmon_lat_summary && perfmon_lat_summary(lat, sizeof lat)) LOG("[pc] latency t=%.0f: %s\n", t, lat);
 }
 static PcJob pc_job;
 static pthread_mutex_t pc_mu = PTHREAD_MUTEX_INITIALIZER;
