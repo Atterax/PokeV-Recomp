@@ -1950,6 +1950,8 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         if (!g_gpuprof_frame && vk_gpuprof_take_request()) g_gpuprof_frame = true;
     }
     if (g_debug_frame) LOG("===== debug frame %llu =====\n", (unsigned long long)frame);
+    extern void rt_sv_world_detail_at(uint64_t frame);  // (hle/npc_detail.c: LARECOMP_WORLD_DETAIL_AT, a test)
+    rt_sv_world_detail_at(frame);
     {   // LARECOMP_SHOT_AT=<frame>,<frame>,... (ascending): the game image at those frames -> build/frames/frame_N.png
         static const char *next;
         static int init;

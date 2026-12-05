@@ -112,4 +112,31 @@ with tempfile.TemporaryDirectory() as directory:
         saved = ini.read_text()
         assert (f'rando_options = {value}\n' in saved) if value else 'rando_options' not in saved, saved
         count += 1
+    # World detail's five parts (settings.c settings_world_sync): an older file's world_detail is every part's level, the
+    # buildings follow the far objects when not set, world_detail becomes the highest part; parts round-trip; values out
+    # of range clamp (1-16; a part's 0 or below: not set)
+    parts = ['far_objects', 'land', 'models', 'trees', 'buildings']
+    for lines, want in [
+            ([], [1, 1, 1, 1, 1, 1]),                                              # no World detail at all: the game's
+            (['world_detail = 3'], [3, 3, 3, 3, 3, 3]),                            # a file from before the parts
+            (['world_detail = 2', 'world_detail_far_objects = 4'], [4, 2, 2, 2, 4, 4]),  # buildings follow far objects
+            (['world_detail = 2', 'world_detail_far_objects = 4', 'world_detail_buildings = 1'], [4, 2, 2, 2, 1, 4]),
+            (['world_detail = 4'] + [f'world_detail_{p} = {v}' for p, v in zip(parts, [2, 1, 3, 1, 4])], [2, 1, 3, 1, 4, 4]),
+            (['world_detail = 3'] + [f'world_detail_{p} = 0' for p in parts], [3, 3, 3, 3, 3, 3]),  # 6c9199a's "As World detail"
+            (['world_detail = 99'], [16, 16, 16, 16, 16, 16]),                     # out of range: clamped
+            (['world_detail = -2'], [1, 1, 1, 1, 1, 1]),
+            (['world_detail = 2', 'world_detail_land = -5', 'world_detail_models = 40', 'world_detail_trees = x'],
+             [2, 2, 16, 2, 2, 16]),
+    ]:
+        ini = directory / 'test.ini'
+        ini.write_text('\n'.join(lines) + '\n')
+        env = dict(os.environ, LARECOMP_SETTINGS=str(ini))
+        for _ in range(2):  # (then again from what it saved: the round trip)
+            r = subprocess.run([str(exe), 'world'] + [str(v) for v in want], env=env, capture_output=True, text=True)
+            assert r.returncode == 0, (lines, want, r.stderr)
+            saved = ini.read_text()
+            assert f'world_detail = {want[5]}\n' in saved, saved
+            for p, v in zip(parts, want):
+                assert f'world_detail_{p} = {v}\n' in saved, (p, v, saved)
+            count += 1
     print(f'{count} parser, locale, upscaler / resolution default and roundtrip cases passed (LF/CRLF, empty/nonempty seeds)')
