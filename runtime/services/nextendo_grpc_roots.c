@@ -42,7 +42,8 @@
 #define O_BINARY 0
 #endif
 #ifdef _WIN32
-#define NGR_MKDIR(p) mkdir(p)
+#include <direct.h>
+#define NGR_MKDIR(p) _mkdir(p)
 #define lstat stat  // (no links to follow there)
 #else
 #define NGR_MKDIR(p) mkdir(p, 0700)

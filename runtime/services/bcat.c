@@ -36,6 +36,9 @@
 // Missing directories/files return 0x47a (2122-0002) ONLY for genuine absence; existing empty directories succeed on
 // Open and report count 0; real I/O, truncation, size/MD5 mismatch, or symlink escape return 0x1907a (2122-0200).
 #ifndef _WIN32
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif

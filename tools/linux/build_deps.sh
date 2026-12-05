@@ -10,7 +10,7 @@ ARCH=$1
 S=$PWD/build/linux/src
 P=$PWD/build/linux/$ARCH/deps
 W=$PWD/build/linux/$ARCH/deps-build
-mkdir -p "$S" "$P/include" "$W"
+mkdir -p "$S" "$P/include" "$P/lib" "$W"
 JOBS=$(nproc)
 
 # The native Nextendo OAuth client uses OpenSSL. Copy the target runtime
