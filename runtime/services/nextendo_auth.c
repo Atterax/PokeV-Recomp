@@ -427,6 +427,7 @@ done: nextendo_auth_secure_clear(code,sizeof code);pthread_mutex_lock(&g.lock);n
 
 int nextendo_auth_begin(char *url_out,size_t url_capacity){
     if(!url_out||!url_capacity)return 0;url_out[0]=0;
+    if(!net_is_enabled()){pthread_mutex_lock(&g.lock);set_error_locked("Enable Nextendo Online (BETA) first.");pthread_mutex_unlock(&g.lock);return 0;}
 #ifndef HAVE_OPENSSL
     pthread_mutex_lock(&g.lock);set_error_locked("OpenSSL support is required for secure Nextendo OAuth");pthread_mutex_unlock(&g.lock);return 0;
 #else
@@ -528,6 +529,7 @@ static void experiment_network(const NextendoAuthSession*s){
 int nextendo_auth_publish_to_runtime(void){
     NextendoAuthSession s;const char *why;int ok=0;
     nextendo_auth_attach_runtime();
+    if(!net_is_enabled()){why="online mode disabled (net_enabled=0)";nextendo_id_token_clear();goto report;}
     if((why=session_problem())){nextendo_id_token_clear();goto report;}
     if(!nextendo_auth_copy_session(&s)){why="session changed while handing over";nextendo_id_token_clear();goto report;}
     uint64_t exp=s.nex_expires_at;nextendo_auth_secure_clear(&s,sizeof s);

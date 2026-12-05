@@ -72,6 +72,13 @@ int main(int argc, char **argv) {
         settings_save();
         return 0;
     }
+    if (argc == 4 && !strcmp(argv[1], "net-toggle")) {  // Nextendo Online (BETA) opt-in persistence: default 0, on/off roundtrip
+        settings_load();
+        assert(g_settings.net_enabled == (atoi(argv[2]) != 0));
+        g_settings.net_enabled = (atoi(argv[3]) != 0);
+        settings_save();
+        return 0;
+    }
     assert(argc == 3);
     settings_load();
     assert(!g_settings.upscaler_auto);

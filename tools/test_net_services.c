@@ -3316,9 +3316,47 @@ static void test_ldn_u_service(void) {
     printf("[test] ldn:u factory (normal + domain), lifecycle, event handles, and error codes passed\n");
 }
 
+static void test_online_beta_toggle(void) {
+    uint64_t now = (uint64_t)time(NULL);
+    Service *acc = service_lookup("acc:u0");
+    Service *mgr = call_svc(acc, 101, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0).objects[0];
+    char url[NEXTENDO_AUTH_URL_CAP] = {0};
+
+    // 1. Default OFF (net_enabled = 0): auth cannot begin, session cannot publish, acc stays offline
+    nextendo_auth_signout();
+    g_settings.net_enabled = false;
+    assert(!net_is_enabled());
+    assert(nextendo_auth_begin(url, sizeof url) == 0);
+    assert(url[0] == '\0');
+
+    // Even if a launcher session existed in memory, publishing while OFF is refused and clears runtime store
+    fix_session(FIX_TOKEN, 86400);
+    assert(nextendo_auth_publish_to_runtime() == 0);
+    assert(nextendo_id_token_state(now) == NEXTENDO_SESSION_NONE);
+    assert(acc_load_result(mgr) == MAKE_RESULT(124, 300));  // ACC_ERR_OFFLINE
+
+    // 2. Explicit activation (toggle ON): session publishes in memory only
+    g_settings.net_enabled = true;
+    assert(net_is_enabled());
+    assert(nextendo_auth_publish_to_runtime() == 1);
+    assert(nextendo_id_token_state(now) == NEXTENDO_SESSION_READY);
+
+    // 3. Deactivation (toggle OFF + signout): clears launcher session & runtime store, blocks re-publish & auth
+    g_settings.net_enabled = false;
+    nextendo_auth_signout();
+    assert(!net_is_enabled());
+    assert(nextendo_id_token_state(now) == NEXTENDO_SESSION_NONE);
+    assert(nextendo_auth_publish_to_runtime() == 0);
+    assert(nextendo_auth_begin(url, sizeof url) == 0);
+    assert(url[0] == '\0');
+    assert(acc_load_result(mgr) == MAKE_RESULT(124, 300));  // offline regression intact
+    printf("[test] Nextendo Online (BETA) toggle default/on/off/offline regression passed\n");
+}
+
 int main(int argc, char **argv) {
     test_tls_time();  // (first: it needs the TLS trace switch unread)
     test_offline_defaults();
+    test_online_beta_toggle();
     test_nifm_get_current_ip_config_info();
     test_ldn_u_service();
     test_bsd_tcp_udp();

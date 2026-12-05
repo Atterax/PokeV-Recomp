@@ -139,4 +139,25 @@ with tempfile.TemporaryDirectory() as directory:
             for p, v in zip(parts, want):
                 assert f'world_detail_{p} = {v}\n' in saved, (p, v, saved)
             count += 1
+    # Nextendo Online (BETA) toggle persistence: fresh install defaults to net_enabled = 0, toggles 1 -> 0 cleanly,
+    # and never persists Nextendo tokens/credentials into larecomp.ini.
+    ini = directory / 'net_toggle.ini'
+    if ini.exists():
+        ini.unlink()
+    env = dict(os.environ, LARECOMP_SETTINGS=str(ini))
+    # Fresh file (absent): default is 0; save 0 -> stays 0
+    subprocess.run([str(exe), 'net-toggle', '0', '0'], env=env, check=True, capture_output=True)
+    saved = ini.read_text()
+    assert 'net_enabled = 0\n' in saved, saved
+    # Toggle ON (0 -> 1)
+    subprocess.run([str(exe), 'net-toggle', '0', '1'], env=env, check=True, capture_output=True)
+    saved = ini.read_text()
+    assert 'net_enabled = 1\n' in saved, saved
+    # Reload confirms 1, toggle OFF (1 -> 0)
+    subprocess.run([str(exe), 'net-toggle', '1', '0'], env=env, check=True, capture_output=True)
+    saved = ini.read_text()
+    assert 'net_enabled = 0\n' in saved, saved
+    for forbidden in ('nex_token', 'access_token', 'refresh_token', 'nx2.'):
+        assert forbidden not in saved, (forbidden, saved)
+    count += 3
     print(f'{count} parser, locale, upscaler / resolution default and roundtrip cases passed (LF/CRLF, empty/nonempty seeds)')

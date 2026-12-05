@@ -3823,40 +3823,74 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                           TR("Online features are experimental and may be unstable.",
                              "Os recursos online são experimentais e podem ser instáveis."), w - 56).y + 16;
 
+                // Explicit opt-in toggle for Nextendo Online (BETA): OFF by default (net_enabled = 0).
+                // Disabling signs out immediately, clears the in-memory session/runtime token, and saves net_enabled = 0.
+                {
+                    float row_h = 58;
+                    dl->AddRectFilled(P(x + 28, y), P(x + w - 28, y + row_h), IM_COL32(255, 255, 255, 14), 10 * g_s);
+                    text(dl, F_LABEL, 15, x + 44, y + 10, C_TEXT,
+                         TR("Enable Nextendo Online (BETA)", "Ativar Nextendo Online (BETA)"));
+                    text(dl, F_SMALL, 12, x + 44, y + 32, C_MUTED,
+                         TR("Offline by default. Disabling signs out and blocks online session handoff.",
+                            "Offline por padrão. Desativar encerra a sessão e impede envio ao jogo."));
+                    bool was_on = g_settings.net_enabled;
+                    if (toggle("##nextendo_online_toggle", &g_settings.net_enabled, x + w - 28 - 16 - 54,
+                               y + (row_h - 30) / 2)) {
+                        if (was_on && !g_settings.net_enabled) {
+                            browser_open_failed = false;
+                            nextendo_auth_signout();
+                        }
+                        settings_save();
+                    }
+                    y += row_h + 18;
+                }
+
                 NextendoAuthSnapshot auth{};
                 nextendo_auth_get_status(&auth);
-                const char *state = TR("Not connected", "Não conectado");
+                const char *state = g_settings.net_enabled
+                                        ? TR("Not connected", "Não conectado")
+                                        : TR("Offline mode (Nextendo Online disabled)",
+                                             "Modo offline (Nextendo Online desativado)");
                 ImU32 state_colour = C_MUTED;
-                switch (auth.status) {
-                case NEXTENDO_AUTH_WAITING_CALLBACK:
-                    state = TR("Waiting for browser authorization…", "Aguardando autorização no navegador…");
-                    state_colour = C_GOLD_HI;
-                    break;
-                case NEXTENDO_AUTH_EXCHANGING:
-                    state = TR("Exchanging the authorization code…", "Trocando o código de autorização…");
-                    state_colour = C_GOLD_HI;
-                    break;
-                case NEXTENDO_AUTH_FETCHING_PROFILE:
-                    state = TR("Loading your Nextendo session…", "Carregando sua sessão Nextendo…");
-                    state_colour = C_GOLD_HI;
-                    break;
-                case NEXTENDO_AUTH_READY:
-                    state = TR("Account linked for this run", "Conta conectada nesta execução");
-                    state_colour = C_GREEN;
-                    break;
-                case NEXTENDO_AUTH_CANCELLED:
-                    state = TR("Sign-in cancelled", "Login cancelado");
-                    break;
-                case NEXTENDO_AUTH_FAILED:
-                    state = TR("Sign-in failed", "Falha no login");
-                    state_colour = C_RED;
-                    break;
-                default: break;
+                if (g_settings.net_enabled) {
+                    switch (auth.status) {
+                    case NEXTENDO_AUTH_WAITING_CALLBACK:
+                        state = TR("Waiting for browser authorization…", "Aguardando autorização no navegador…");
+                        state_colour = C_GOLD_HI;
+                        break;
+                    case NEXTENDO_AUTH_EXCHANGING:
+                        state = TR("Exchanging the authorization code…", "Trocando o código de autorização…");
+                        state_colour = C_GOLD_HI;
+                        break;
+                    case NEXTENDO_AUTH_FETCHING_PROFILE:
+                        state = TR("Loading your Nextendo session…", "Carregando sua sessão Nextendo…");
+                        state_colour = C_GOLD_HI;
+                        break;
+                    case NEXTENDO_AUTH_READY:
+                        state = TR("Account linked for this run", "Conta conectada nesta execução");
+                        state_colour = C_GREEN;
+                        break;
+                    case NEXTENDO_AUTH_CANCELLED:
+                        state = TR("Sign-in cancelled", "Login cancelado");
+                        break;
+                    case NEXTENDO_AUTH_FAILED:
+                        state = TR("Sign-in failed", "Falha no login");
+                        state_colour = C_RED;
+                        break;
+                    default: break;
+                    }
                 }
                 text(dl, F_H2, 20, x + 28, y, state_colour, state);
                 y += 36;
 
-                if (auth.status == NEXTENDO_AUTH_READY) {
+                if (!g_settings.net_enabled) {
+                    y += text(dl, F_BODY, 14, x + 28, y, C_SOFT,
+                              TR("Turn on the toggle above to sign in with Nextendo and opt in to experimental online features. "
+                                 "While off, no Nextendo connection or session handoff occurs.",
+                                 "Ative a opção acima para entrar com o Nextendo e habilitar recursos online experimentais. "
+                                 "Enquanto desativado, nenhuma conexão Nextendo ou publicação de sessão ocorre."),
+                              w - 56).y + 18;
+                } else if (auth.status == NEXTENDO_AUTH_READY) {
                     NextendoAuthSession session{};
                     if (nextendo_auth_copy_session(&session)) {
                         char profile[384];
@@ -3881,10 +3915,10 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                     y += 48;
                 }
 
-                if (auth.error[0]) {
+                if (g_settings.net_enabled && auth.error[0]) {
                     y += text(dl, F_BODY, 14, x + 28, y, C_RED, auth.error, w - 56).y + 8;
                 }
-                if (browser_open_failed) {
+                if (g_settings.net_enabled && browser_open_failed) {
                     y += text(dl, F_BODY, 14, x + 28, y, C_RED,
                               TR("Could not open the system browser. Check your desktop URL handler and try again.",
                                  "Não foi possível abrir o navegador do sistema. Verifique o handler de links e tente novamente."),
@@ -3895,9 +3929,9 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                                  auth.status == NEXTENDO_AUTH_EXCHANGING ||
                                  auth.status == NEXTENDO_AUTH_FETCHING_PROFILE;
                 float bx = x + 28;
-                if (auth.status != NEXTENDO_AUTH_READY) {
+                if (!g_settings.net_enabled || auth.status != NEXTENDO_AUTH_READY) {
                     if (button("##nextendo_signin", TR("Sign in with Nextendo", "Entrar com Nextendo"), bx, y,
-                               250, 44, BTN_PRIMARY, !busy_auth, IC_GLOBE)) {
+                               250, 44, BTN_PRIMARY, g_settings.net_enabled && !busy_auth, IC_GLOBE)) {
                         browser_open_failed = false;
                         char url[NEXTENDO_AUTH_URL_CAP] = {0};
                         if (nextendo_auth_begin(url, sizeof url)) {
@@ -3907,7 +3941,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                             }
                         } else nextendo_auth_get_status(&auth);
                     }
-                    if (busy_auth) {
+                    if (g_settings.net_enabled && busy_auth) {
                         bx += 264;
                         if (button("##nextendo_cancel", TR("Cancel", "Cancelar"), bx, y, 132, 44,
                                    BTN_SECONDARY, true)) nextendo_auth_cancel();
