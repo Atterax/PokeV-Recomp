@@ -588,6 +588,10 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  if (pc.prj.z == 3.0) { o = vec4(vec3(fract(dist / 5.0)), 1.0); return; }\n"  // (debug: 5 m bands)
                 "  float radius = pc.prm.x;\n"
                 "  vec2 rUV = 0.5 * radius / (dist * pc.prj.xy);\n"  // (the radius in uv at that distance)
+                // (at most 80 of the AO's texels: a close-up - a cutscene's Pokémon a metre or two away - put the 1.5 m
+                // radius across half the picture, its few steps far apart, and the noise left a grid over smooth bodies and
+                // stripes on the ground the blur couldn't hide)
+                "  rUV *= min(1.0, 80.0 / (rUV.x * pc.sz.x));\n"
                 "  if (rUV.x * pc.sz.x < 1.0) { o = vec4(1.0); return; }\n"
                 "  float falloffRange = 0.615 * radius, falloffFrom = radius * (1.0 - 0.615);\n"
                 "  float falloffMul = -1.0 / falloffRange, falloffAdd = falloffFrom / falloffRange + 1.0;\n"
@@ -893,6 +897,10 @@ static const char *builtin_src(const char *name, int *stage) {
                 "}\n"
                 "float caustic(vec2 p, float t) { return 0.65 * caustic_layer(p * 1.8, t) + 0.35 * caustic_layer(p * 3.1 + 5.0, t * 1.2); }\n"
                 // (water there - the depth changed - and level, by the same test as main's)
+                // (the sky there drawn yet: Scarlet / Violet's cutscenes draw it after the water - the lit image before the
+                // water is still cleared, black, where it goes. Reflected, the sky came out black: streaks down the sea. The
+                // cube's sky instead)
+                "bool sky_drawn(vec2 u) { return dot(textureLod(t2, u, 0.0).rgb, vec3(1.0)) > 1e-5; }\n"
                 "bool level_px(vec2 u) {\n"
                 "  float a = depth_at(t0, u);\n"
                 "  if (!(a > depth_at(t1, u) + 1e-7)) return false;\n"
@@ -935,6 +943,12 @@ static const char *builtin_src(const char *name, int *stage) {
                 "    ws = 1.0;\n"
                 "  }\n"
                 "  vec3 V = normalize(pc.cam.xyz - P);\n"
+                // (seen from below - a cutscene's camera down at the waterline, Quaxly's fountain in Scarlet / Violet's first
+                // scene: the far water's surface a few cm above the camera - a mirror ray goes down, into the pool's dark
+                // floor at the bottom of the picture: the water went black. No reflection there, faded over the last
+                // degree: the game's own water)
+                "  ws *= smoothstep(0.0, 0.02, V.y);\n"
+                "  if (ws <= 0.0) { if (pc.prj.z > 2.5) { o = vec4(0.0, 0.0, 1.0, 1.0); return; } discard; }\n"
                 // (Z-A's water is level: straight up - the depth's own slope left thin lines at its triangles' seams -
                 // tilted by gentle moving ripples, prm.w the time)
                 "  float tm = pc.prm.w;\n"
@@ -1019,7 +1033,7 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  float hidden = found == 0.0 && n_after > 0.0 ? smoothstep(0.5, 0.9, n_hidden / n_after) : 0.0;\n"
                 "  if (found == 0.0 && hidden < 0.5 && !mir) {\n"  // (nothing hit: the sky, where the far end of the ray is on screen and is sky)
                 "    vec2 q = to_uv(vp, P + R * 5000.0, dz);\n"
-                "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0))) && depth_at(t1, q) <= 0.0) { found = 1.0; hit = q; }\n"
+                "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0))) && depth_at(t1, q) <= 0.0 && sky_drawn(q)) { found = 1.0; hit = q; }\n"
                 "  }\n"
                 "  vec2 e = min(hit, 1.0 - hit);\n"
                 "  float edge = found * clamp(min(e.x, e.y) * 12.0, 0.0, 1.0);\n"
@@ -1155,6 +1169,9 @@ static const char *builtin_src(const char *name, int *stage) {
                 "    for (int i = 0; i < 48; i++) {\n"
                 "      vec2 uv = (vec2(i, j) + 0.5) / vec2(48.0, 27.0);\n"
                 "      if (depth_at(t0, uv) > 0.0) continue;\n"
+                // (not drawn yet - a cutscene draws its sky after the water: cleared black, it pulled the cube to x0.001
+                // and the water went black)
+                "      if (dot(textureLod(t2, uv, 0.0).rgb, vec3(1.0)) <= 1e-5) continue;\n"
                 "      vec3 d = normalize(wpos(uv, 1e-5) - pc.cam.xyz);\n"  // (a point far along the pixel's ray)
                 "      sp += dot(textureLod(t2, uv, 0.0).rgb, lw);\n"
                 "      sc += dot(textureLod(t3, d, 3.0).rgb, lw);\n"
