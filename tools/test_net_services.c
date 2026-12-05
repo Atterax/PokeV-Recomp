@@ -2818,12 +2818,36 @@ static void test_error_applet_code_log(void) {
     capture_begin();
     rc = hipc(creator, 4, acc_id, 100, NULL, 0, 0, sto_id, NULL);  // PushInData(domain IStorage)
     capture_end(log, sizeof log);
-    unsetenv("LARECOMP_NET_TRACE");
     if (rc || !strstr(log, "[am] error applet arg: header 0x100, Result 0x27a (2122-0001)") || strstr(log, "deadbeef")) {
+        unsetenv("LARECOMP_NET_TRACE");
         printf("[test] FAILED: error applet Result via domain: rc 0x%x, %s\n", rc, log);
         exit(1);
     }
-    printf("[test] error applet argument (ErrorCode via moved session, Result via domain) logged as codes only\n");
+
+    // (3) ApplicationErrorArg (0x1014 bytes, header 0x102 at +0, u32 code at +8; dialog/fullscreen strings never logged)
+    int64_t app_sz = 0x1014;
+    uint32_t app_sto_id = 0;
+    assert(hipc(creator, 4, 1, 10, &app_sz, sizeof app_sz, 0, 0, &app_sto_id) == 0 && app_sto_id);
+    uint8_t *app_arg = calloc(1, 0x1014);
+    assert(app_arg != NULL);
+    uint16_t hdr16 = 0x102;
+    uint32_t app_code = 26180513u;
+    memcpy(app_arg, &hdr16, 2);
+    memcpy(app_arg + 8, &app_code, 4);
+    memcpy(app_arg + 0x14, "SECRET_DIALOG_TEXT", 19);
+    memcpy(app_arg + 0x814, "SECRET_FULLSCREEN_TEXT", 23);
+    fill_storage(((KSession *)handle_get(creator))->domain->objs[app_sto_id], app_arg, 0x1014);
+    free(app_arg);
+    capture_begin();
+    rc = hipc(creator, 4, acc_id, 100, NULL, 0, 0, app_sto_id, NULL);
+    capture_end(log, sizeof log);
+    unsetenv("LARECOMP_NET_TRACE");
+    if (rc || !strstr(log, "[am] error applet arg: header 0x102, ApplicationErrorCode 26180513 (0x18f7ba1)") ||
+        strstr(log, "SECRET_DIALOG_TEXT") || strstr(log, "SECRET_FULLSCREEN_TEXT")) {
+        printf("[test] FAILED: error applet ApplicationErrorArg: rc 0x%x, %s\n", rc, log);
+        exit(1);
+    }
+    printf("[test] error applet argument (ErrorCode, Result, ApplicationErrorArg) logged as codes only\n");
 }
 
 static void test_web_applet_terminated(void) {
