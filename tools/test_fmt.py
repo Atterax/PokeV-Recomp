@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as directory:
     subprocess.run(shlex.split(os.environ.get('CC', 'clang')) + ['-std=gnu11', '-O1', '-w', f'-I{d}', '-o', str(exe),
                    str(d / 'test_fmt.c')], check=True, cwd=d)
     env = {k: v for k, v in os.environ.items() if not k.startswith('LARECOMP_')}  # (fmt.c reads LARECOMP_FMT*)
-    run = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
+    run = subprocess.run([str(exe)], capture_output=True, text=True, errors='replace', env=env)
 
 out = run.stdout + run.stderr
 m = re.search(r'^fmt: (\d+) cases, (\d+) differences, (\d+) fallbacks$', out, re.M)
