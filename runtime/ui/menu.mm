@@ -1083,24 +1083,23 @@ extern "C" bool race_overlay_key(char *out, size_t cap);
 // render thread. Their drawing is described by a key (the text shown, the window size); while it stays the same, the
 // last frame's draw data (ImGui keeps it until the next NewFrame) is drawn again. Only after three frames in a row
 // built with that key: an auto-sized window (the FPS counter) settles over the frames after its text changes.
-// The FPS counter then shows the same average as ImGui's io.Framerate (the last 60 frame times), sampled twice a
-// second instead of every frame.
 static int g_ov_cache = -1;
-static char g_ov_key[96];
+static char g_ov_key[160];
 static int g_ov_same;  // frames built in a row with g_ov_key
-static float g_fps_dt[60];
-static int g_fps_n, g_fps_i;
-static double g_fps_sum, g_fps_shown, g_fps_at;
-static void fps_note(double now, float dt) {
-    if (g_fps_n == 60) g_fps_sum -= g_fps_dt[g_fps_i];
-    else g_fps_n++;
-    g_fps_dt[g_fps_i] = dt;
-    g_fps_sum += dt;
-    g_fps_i = (g_fps_i + 1) % 60;
-    if (now - g_fps_at >= 0.5 || now < g_fps_at) {
-        g_fps_at = now;
-        g_fps_shown = g_fps_sum > 0 ? g_fps_n / g_fps_sum : 0;
-    }
+// The FPS pill's text (perfmon_draw), also the overlay cache's key: the cache must key on the very text it shows.
+// (It used to key on its own 60-frame average while the pill drew perfmon's 1-second one: when the key settled on
+// "30" while perfmon still read 29.4 after a loading hitch, the cached "29 FPS" was reused for the rest of the run.)
+// The text is refreshed twice a second (as the old counter was), so the cache is still reused between refreshes.
+static void fps_pill_text(const PerfStats &s, char *buf, size_t n) {
+    static char shown[64];
+    static double at;
+    double now = SDL_GetTicks() / 1000.0;
+    if (shown[0] && now >= at && now - at < 0.5) { snprintf(buf, n, "%s", shown); return; }
+    at = now;
+    float cur_fps = s.fps > 0 ? s.fps : ImGui::GetIO().Framerate;
+    float cur_ms = s.frame_ms_avg > 0 ? s.frame_ms_avg : (cur_fps > 0 ? 1000.0f / cur_fps : 16.6f);
+    snprintf(shown, sizeof shown, "%.0f FPS  %.1f ms", cur_fps, cur_ms);
+    snprintf(buf, n, "%s", shown);
 }
 
 // Reboot (runtime/main.c): the game is gone - menu and name dialog close; the ImGui context stays.
@@ -1431,9 +1430,7 @@ static void perfmon_draw(const ImVec2 &display, float scale) {
     if (mode == 1 || (mode == 0 && g_settings.show_fps)) {
         // Mode 1: Compact FPS pill in the top-right corner (TotK style)
         char buf[64];
-        float cur_fps = s.fps > 0 ? s.fps : ImGui::GetIO().Framerate;
-        float cur_ms = s.frame_ms_avg > 0 ? s.frame_ms_avg : (cur_fps > 0 ? 1000.0f / cur_fps : 16.6f);
-        snprintf(buf, sizeof buf, "%.0f FPS  %.1f ms", cur_fps, cur_ms);
+        fps_pill_text(s, buf, sizeof buf);
         ImDrawList *dl = g_open.load() ? ImGui::GetBackgroundDrawList() : ImGui::GetForegroundDrawList();
         ImVec2 sz = ImGui::CalcTextSize(buf);
         float pad = 6.0f * scale;
@@ -1619,15 +1616,19 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     char key[sizeof g_ov_key];
     key[0] = 0;
     if (g_ov_cache) {
-        fps_note(now, io.DeltaTime);
         char rk[64];
         // (only the FPS counter and the run timer; input only reaches ImGui while the menu or the name entry is up)
         if (!open && !kbd && !inv && !trk && !trkd && !chaos && !flyin && !perfmon_get_mode() && race_overlay_key(rk, sizeof rk)) {
             pthread_mutex_lock(&q_lock);
             bool events = !q_events.empty();
             pthread_mutex_unlock(&q_lock);
-            if (!events) snprintf(key, sizeof key, "%.0fx%.0f fps %d %.0f | %s", tw, th, (int)g_settings.show_fps,
-                                  g_settings.show_fps ? g_fps_shown : 0.0, rk);
+            char pill[64] = "";
+            if (g_settings.show_fps) {
+                PerfStats ps;
+                perfmon_snapshot(&ps);
+                fps_pill_text(ps, pill, sizeof pill);
+            }
+            if (!events) snprintf(key, sizeof key, "%.0fx%.0f %s | %s", tw, th, pill, rk);
         }
         ImDrawData *dd = ImGui::GetDrawData();
         if (key[0] && g_ov_same >= 3 && !strcmp(key, g_ov_key) && dd && dd->Valid) {
