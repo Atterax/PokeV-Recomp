@@ -93,6 +93,19 @@ int main(void) {
     both(0, "%*.3f", "wd", 10, 3.14159);
     both(11, "%*.3f", "wd", 10, 3.14159);  // exactly full (needs the NUL: 10 chars + NUL)
     both(64, "%*.*f|%10.3f|%.3f|%-10.3f|%010.3f|%.3s", "wwdddddp", 10, 3, 3.14159, 3.14159, 3.14159, 3.14159, 3.14159, s);
+    // a starred width of -1 is a width like any other (left-justified, 1): an empty string is padded to it
+    both(64, "%*s|", "wp", -1, e);
+    both(64, "%*s|%-*s|", "wpwp", -1, s, 3, e);
+    both(64, "%*.2s|", "wp", -1, e);
+    both(64, "%*d|", "ww", -1, 5);
+    // not text a game builds, or written differently by each C library: left to the game's own (counted, not compared)
+    both(64, "%*d", "ww", (int)0x80000000, 1);                // INT_MIN: its negation doesn't fit
+    both(1000, "%*s", "wp", 70000, s);                        // a width that would allocate megabytes for one string
+    both(64, "%f", "d", 1.0 / 0.0); both(64, "%e", "d", -1.0 / 0.0); both(64, "%g", "d", 0.0 / 0.0);
+    // the override is registered once per address, however many times the game boots in this process
+    n_override = 0;
+    rt_fmt_boot(); rt_fmt_boot(); rt_fmt_boot();
+    if (n_override != 1) { fails++; printf("DIFF: %d override entries after 3 boots (1 expected)\n", n_override); }
     printf("fmt: %d cases, %d differences, %d fallbacks\n", total, fails, fbs);
     return fails != 0;
 }

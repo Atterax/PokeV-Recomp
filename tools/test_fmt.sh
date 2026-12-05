@@ -20,7 +20,8 @@ typedef void (*HostFn)(Cpu *);
 static void game_own(Cpu *c) { c->x[0] = (uint64_t)(int64_t)-12345; }  // (the marker for "left to the game's own")
 static GuestFn dispatch_lookup(uint64_t a) { (void)a; return game_own; }
 static uint64_t loader_find_symbol(const char *s) { (void)s; return 1; }
-static void hle_override(uint64_t a, HostFn f, const char *n) { (void)a; (void)f; (void)n; }
+static int n_override;  // (how many times fmt.c registered its override)
+static void hle_override(uint64_t a, HostFn f, const char *n) { (void)a; (void)f; (void)n; n_override++; }
 H
 ${CC:-cc} -O1 -w -I"$OUT" -o "$OUT/test_fmt" tools/test_fmt.c
 "$OUT/test_fmt"

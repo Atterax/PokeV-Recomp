@@ -9,6 +9,8 @@
 // LARECOMP_FMT_CHECK=1: every call made both ways, any difference in the text or the count logged ([fmt] lines), and
 // the most used formats at the end of each 600 frames' worth of calls. LARECOMP_FMT=0: the game's own.
 #include "../rt.h"
+#include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -59,18 +61,22 @@ static bool format(Cpu *c, const char *f, Out *o) {
         size_t k = 1;
         while (*f && strchr("-+ #0", *f) && k < 8) spec[k++] = *f++;
         if (*f == '\'') return false;  // (thousands grouping: locale-dependent)
-        int width = -1, prec = -1;
+        int width = 0, prec = -1;
+        bool starw = false;  // (a width taken from the arguments: any int, -1 included, so not a sentinel)
         char lit[24];  // (a literal precision: written after a starred width, which goes in below)
         size_t lk = 0;
-        if (*f == '*') { width = (int)(int32_t)arg_int(&a); f++; }
+        if (*f == '*') {
+            width = (int)(int32_t)arg_int(&a), starw = true, f++;
+            if (width == INT_MIN) return false;  // (its negation doesn't fit)
+        }
         else while (*f >= '0' && *f <= '9' && k < 16) spec[k++] = *f++;
         if (*f == '.') {
             f++;
             if (*f == '*') { prec = (int)(int32_t)arg_int(&a); f++; }
             else { lit[lk++] = '.'; while (*f >= '0' && *f <= '9' && lk < 23) lit[lk++] = *f++; }
         }
-        if (width != -1 || prec != -1) {  // (the starred values written in: the host call takes fixed arguments)
-            if (width != -1) { if (width < 0) { spec[k++] = '-'; width = -width; } k += snprintf(spec + k, 12, "%d", width); }
+        if (starw || prec != -1) {  // (the starred values written in: the host call takes fixed arguments)
+            if (starw) { if (width < 0) { spec[k++] = '-'; width = -width; } k += snprintf(spec + k, 12, "%d", width); }
             if (prec >= 0) k += snprintf(spec + k, 13, ".%d", prec);
         }
         memcpy(spec + k, lit, lk), k += lk;
@@ -106,7 +112,9 @@ static bool format(Cpu *c, const char *f, Out *o) {
             break;
         case 'f': case 'F': case 'e': case 'E': case 'g': case 'G':
             spec[k] = conv, spec[k + 1] = 0;
-            n = snprintf(buf, sizeof buf, spec, arg_dbl(&a));
+            double d = arg_dbl(&a);
+            if (!isfinite(d)) return false;  // ("inf" / "nan" are written differently by each C library: the game's own text)
+            n = snprintf(buf, sizeof buf, spec, d);
             break;
         case 's': {
             if (len) return false;
@@ -115,7 +123,7 @@ static bool format(Cpu *c, const char *f, Out *o) {
             spec[k] = 's', spec[k + 1] = 0;
             if (k == 1) { out_put(o, s, strlen(s)); continue; }
             n = snprintf(NULL, 0, spec, s);
-            if (n < 0) return false;
+            if (n < 0 || n > 65535) return false;  // (a starred width this large is not text a game builds: its own function)
             char *t = malloc((size_t)n + 1);
             snprintf(t, (size_t)n + 1, spec, s);
             out_put(o, t, (size_t)n);
@@ -189,11 +197,12 @@ static void snp(Cpu *c) {
 }
 
 void rt_fmt_boot(void) {
+    static uint64_t registered;  // (the override table is never emptied: one entry per address, not one per in-place reboot)
     const char *e = getenv("LARECOMP_FMT");
     if (e && !atoi(e)) return;
     check = getenv("LARECOMP_FMT_CHECK") && atoi(getenv("LARECOMP_FMT_CHECK"));
     snp_addr = loader_find_symbol("_ZN2nn4util8SNPrintfEPcmPKcz");
     if (!snp_addr || !dispatch_lookup(snp_addr)) { LOG("[fmt] no nn::util::SNPrintf: the game's own\n"); return; }
-    hle_override(snp_addr, snp, "nn_util_SNPrintf");
+    if (registered != snp_addr) hle_override(snp_addr, snp, "nn_util_SNPrintf"), registered = snp_addr;
     LOG("[fmt] nn::util::SNPrintf on the host%s\n", check ? " (checked against the game's own: LARECOMP_FMT_CHECK)" : "");
 }
