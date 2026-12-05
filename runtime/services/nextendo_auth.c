@@ -48,6 +48,8 @@ typedef socklen_t auth_socklen_t;
 #define HTTP_LIMIT (256u * 1024u)
 #define CALLBACK_LIMIT 8192u
 #define FLOW_TIMEOUT 180
+#define HTTP_CONNECT_TIMEOUT_SEC 15
+#define HTTP_IO_TIMEOUT_SEC 30
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
 typedef struct AuthState {
@@ -209,6 +211,7 @@ static int http_body_state(const char *raw,size_t used,const HttpHead *h,const c
 static int https_read_response(SSL *ssl,const char *path,HttpResponse *out,const char **failure){
     char *raw=malloc(HTTP_LIMIT+1);if(!raw){*failure="HTTP response allocation failed";return 0;}
     size_t used=0;HttpHead h;int hs=-1,bs=-1,ok=0;const char *ending="complete framing",*f=NULL;raw[0]=0;
+    time_t deadline=time(NULL)+HTTP_IO_TIMEOUT_SEC;
     for(;;){
         if(hs<0){hs=http_parse_head(raw,used,&h,&f);if(!hs)goto fail;}
         if(hs>0){bs=http_body_state(raw,used,&h,&f);if(!bs)goto fail;if(bs>0)break;}
@@ -217,6 +220,13 @@ static int https_read_response(SSL *ssl,const char *path,HttpResponse *out,const
         if(k>0){used+=(size_t)k;raw[used]=0;continue;}
         int e=SSL_get_error(ssl,k);
         if(e==SSL_ERROR_ZERO_RETURN){ending="clean TLS close";break;}
+#ifndef _WIN32
+        if(e==SSL_ERROR_SYSCALL&&AUTH_ERR()==EINTR&&time(NULL)<deadline)continue;
+#endif
+        if(e==SSL_ERROR_WANT_READ||e==SSL_ERROR_WANT_WRITE){
+            if(!AUTH_TIMED_OUT()&&time(NULL)<deadline)continue;
+            ending="read timed out";f="TLS response timed out";goto fail;
+        }
         /* (the EOF reason is not always the queue's last entry: a system error such as EPIPE can follow it) */
         int unexpected_eof=(e==SSL_ERROR_SYSCALL&&k==0&&!ERR_peek_error());
 #ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
@@ -226,7 +236,8 @@ static int https_read_response(SSL *ssl,const char *path,HttpResponse *out,const
             if(hs<=0){f=used?"HTTP response headers were incomplete":"Connection closed before any HTTP response";goto fail;}
             if(h.chunked||h.have_length){f="HTTP response was truncated (connection closed before its declared end)";goto fail;}
             f="HTTP response without length ended without TLS close_notify (possibly truncated)";goto fail;}
-        ending=e==SSL_ERROR_SYSCALL?(AUTH_TIMED_OUT()?"read timed out":"socket error"):e==SSL_ERROR_SSL?"TLS protocol error":"other TLS error";
+        if(e==SSL_ERROR_SYSCALL&&AUTH_TIMED_OUT()){ending="read timed out";f="TLS response timed out";goto fail;}
+        ending=e==SSL_ERROR_SYSCALL?"socket error":e==SSL_ERROR_SSL?"TLS protocol error":"other TLS error";
         f="TLS response read failed";goto fail;
     }
     if(hs<=0){f=used?"HTTP response headers were incomplete":"Connection closed before any HTTP response";goto fail;}
@@ -246,7 +257,20 @@ int nextendo_auth_test_read_response(SSL *ssl,int *status,char **body,size_t *bo
     HttpResponse r;memset(&r,0,sizeof r);int ok=https_read_response(ssl,"/test",&r,failure);*status=r.status;*body=r.body;*body_len=r.body_len;return ok;}
 #endif
 static int wait_socket(net_sock_t s,int write_side,int seconds){fd_set f;FD_ZERO(&f);FD_SET(s,&f);struct timeval tv={seconds,0};int r=select((int)(s+1),write_side?NULL:&f,write_side?&f:NULL,NULL,&tv);return r>0;}
-static int tls_write_all(SSL*ssl,const char*b,size_t n){while(n){int k=SSL_write(ssl,b,(int)(n>INT_MAX?INT_MAX:n));if(k<=0)return 0;b+=k;n-=(size_t)k;}return 1;}
+static int tls_write_all(SSL*ssl,const char*b,size_t n){
+    time_t deadline=time(NULL)+HTTP_IO_TIMEOUT_SEC;
+    while(n){
+        int k=SSL_write(ssl,b,(int)(n>INT_MAX?INT_MAX:n));
+        if(k>0){b+=k;n-=(size_t)k;continue;}
+        int e=SSL_get_error(ssl,k);
+#ifndef _WIN32
+        if(e==SSL_ERROR_SYSCALL&&AUTH_ERR()==EINTR&&time(NULL)<deadline)continue;
+#endif
+        if((e==SSL_ERROR_WANT_WRITE||e==SSL_ERROR_WANT_READ)&&!AUTH_TIMED_OUT()&&time(NULL)<deadline)continue;
+        return 0;
+    }
+    return 1;
+}
 static int https_request(const char*method,const char*path,const char*content_type,const char*body,const char*bearer,HttpResponse*out){
     memset(out,0,sizeof *out); /* Account sign-in is independent of the game-network opt-in. */
     net_platform_init();struct addrinfo hints={0},*res=NULL;hints.ai_socktype=SOCK_STREAM;hints.ai_family=AF_UNSPEC;
@@ -258,19 +282,19 @@ static int https_request(const char*method,const char*path,const char*content_ty
 #else
         int fl=fcntl(s,F_GETFL,0);if(fl>=0)fcntl(s,F_SETFL,fl|O_NONBLOCK);
 #endif
-        int cr=connect(s,it->ai_addr,(auth_socklen_t)it->ai_addrlen);if(cr!=0 && !wait_socket(s,1,12)){AUTH_CLOSE(s);s=NET_BAD_SOCK;continue;}
+        int cr=connect(s,it->ai_addr,(auth_socklen_t)it->ai_addrlen);if(cr!=0 && !wait_socket(s,1,HTTP_CONNECT_TIMEOUT_SEC)){AUTH_CLOSE(s);s=NET_BAD_SOCK;continue;}
         int soerr=0;auth_socklen_t sl=sizeof soerr;if(getsockopt(s,SOL_SOCKET,SO_ERROR,(char*)&soerr,&sl)!=0||soerr){AUTH_CLOSE(s);s=NET_BAD_SOCK;continue;}
 #ifdef _WIN32
         nb=0;ioctlsocket(s,FIONBIO,&nb);
-        DWORD timeout=12000;setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(const char*)&timeout,sizeof timeout);setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(const char*)&timeout,sizeof timeout);
+        DWORD timeout=HTTP_IO_TIMEOUT_SEC*1000u;setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(const char*)&timeout,sizeof timeout);setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(const char*)&timeout,sizeof timeout);
 #else
         if(fl>=0)fcntl(s,F_SETFL,fl);
-        struct timeval tv={12,0};setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof tv);setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof tv);
+        struct timeval tv={HTTP_IO_TIMEOUT_SEC,0};setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof tv);setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof tv);
 #endif
         break;
     }freeaddrinfo(res);if(s==NET_BAD_SOCK){out->failure="TCP connection to nextendo.network:443 failed";return 0;}
     SSL_CTX*ctx=SSL_CTX_new(TLS_client_method());SSL*ssl=NULL;int ok=0;char *wire=NULL;const char *failure="TLS setup failed";
-    if(!ctx)goto done;SSL_CTX_set_min_proto_version(ctx,TLS1_2_VERSION);SSL_CTX_set_verify(ctx,SSL_VERIFY_PEER,NULL);
+    if(!ctx)goto done;SSL_CTX_set_mode(ctx,SSL_MODE_AUTO_RETRY);SSL_CTX_set_min_proto_version(ctx,TLS1_2_VERSION);SSL_CTX_set_verify(ctx,SSL_VERIFY_PEER,NULL);
     int trust_ok=SSL_CTX_set_default_verify_paths(ctx)==1;
 #ifdef __linux__
     static const char *const ca_files[]={"/etc/ssl/cert.pem","/etc/ssl/certs/ca-certificates.crt","/etc/pki/tls/certs/ca-bundle.crt","/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"};
