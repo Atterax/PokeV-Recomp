@@ -3316,9 +3316,126 @@ static void test_ldn_u_service(void) {
     printf("[test] ldn:u factory (normal + domain), lifecycle, event handles, and error codes passed\n");
 }
 
+static void test_online_beta_toggle(void) {
+    uint64_t now = (uint64_t)time(NULL);
+    Service *acc = service_lookup("acc:u0");
+    Service *mgr = call_svc(acc, 101, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0).objects[0];
+    Service *bsd = service_lookup("bsd:u");
+    Service *dns = service_lookup("sfdnsres");
+    char url[NEXTENDO_AUTH_URL_CAP] = {0};
+    NextendoAuthSession copy;
+    NextendoAuthSnapshot snap;
+
+    // Scenario 1: Disable before login (default OFF: net_enabled = 0)
+    nextendo_auth_signout();
+    g_settings.net_enabled = false;
+    assert(!net_is_enabled());
+    assert(nextendo_auth_begin(url, sizeof url) == 0);
+    assert(url[0] == '\0');
+    assert(nextendo_auth_copy_session(&copy) == 0);
+    assert(nextendo_id_token_state(now) == NEXTENDO_SESSION_NONE);
+    assert(acc_load_result(mgr) == MAKE_RESULT(124, 300));  // ACC_ERR_OFFLINE
+
+    // Scenario 2: Disable during in-flight OAuth flow (worker active on loopback listener)
+    g_settings.net_enabled = true;
+    assert(nextendo_auth_begin(url, sizeof url) == 1);
+    assert(strstr(url, "https://nextendo.network/api/oauth/authorize") == url);
+    nextendo_auth_get_status(&snap);
+    assert(snap.status == NEXTENDO_AUTH_WAITING_CALLBACK);
+    g_settings.net_enabled = false;
+    nextendo_auth_signout();
+    // Give the detached callback_wait worker a brief moment to observe cancel/close and exit cleanly
+    for (int i = 0; i < 30; i++) {
+        usleep(20000);
+        nextendo_auth_get_status(&snap);
+        if (snap.status == NEXTENDO_AUTH_IDLE || snap.status == NEXTENDO_AUTH_CANCELLED) break;
+    }
+    assert(nextendo_auth_copy_session(&copy) == 0);
+    assert(nextendo_id_token_state(now) == NEXTENDO_SESSION_NONE);
+    assert(nextendo_auth_publish_to_runtime() == 0);
+
+    // Scenario 3: Disable after login, BEFORE publish to runtime
+    g_settings.net_enabled = true;
+    fix_session(FIX_TOKEN, 86400);
+    assert(nextendo_auth_copy_session(&copy) == 1);
+    nextendo_auth_secure_clear(&copy, sizeof copy);
+    g_settings.net_enabled = false;
+    nextendo_auth_signout();
+    assert(nextendo_auth_copy_session(&copy) == 0);
+    assert(nextendo_auth_publish_to_runtime() == 0);
+    assert(nextendo_id_token_state(now) == NEXTENDO_SESSION_NONE);
+    assert(nextendo_auth_refresh() == 0);
+
+    // Scenario 4: Disable AFTER session publication (including network config & gRPC roots)
+    g_settings.net_enabled = true;
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "npln-reference", 1);
+    fix_session(FIX_TOKEN, 86400);
+    assert(nextendo_auth_publish_to_runtime() == 1);
+    assert(nextendo_id_token_state(now) == NEXTENDO_SESSION_READY);
+    nxe_set_network("nex.example", "nat.example", "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n");
+    assert(nxe_network_active() == 1);
+    char ngr_dir[] = "/tmp/pokev_ngr_toggle_XXXXXX";
+    assert(mkdtemp(ngr_dir) != NULL);
+    char ngr_layer[512] = {0};
+    assert(ngr_prepare_layer(ngr_dir, ngr_layer, sizeof ngr_layer));
+    assert(ngr_getenv_value(NGR_ENV_NAME) != NULL);
+    g_settings.net_enabled = false;
+    nextendo_auth_signout();
+    assert(nextendo_auth_copy_session(&copy) == 0);
+    assert(nextendo_id_token_state(now) == NEXTENDO_SESSION_NONE);
+    assert(nxe_network_active() == 0);
+    assert(ngr_getenv_value(NGR_ENV_NAME) == NULL);
+    assert(nextendo_auth_refresh() == 0);
+    assert(acc_load_result(mgr) == MAKE_RESULT(124, 300));
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+
+    // Scenario 5: Disable while game has active BSD sockets open (simulated connected TCP/UDP session)
+    g_settings.net_enabled = true;
+    fix_session(FIX_TOKEN, 86400);
+    assert(nextendo_auth_publish_to_runtime() == 1);
+    int32_t udp_args[3] = {BSD_AF_INET, BSD_SOCK_DGRAM, 0};
+    IpcResp sresp = call_svc(bsd, 2, udp_args, sizeof udp_args, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    int32_t gfd = *(int32_t *)sresp.data;
+    assert(gfd >= 0 && net_bsd_get_host_socket(gfd) != NET_BAD_SOCK);
+    // Flip toggle OFF + signout while socket is open
+    g_settings.net_enabled = false;
+    nextendo_auth_signout();
+    // Existing socket I/O and DNS must immediately fail closed with BSD_ENETDOWN / SFDNS_EAI_FAIL
+    int32_t send_args[2] = {gfd, 0};
+    char payload[4] = {'p', 'i', 'n', 'g'};
+    IpcResp tx = call_svc(bsd, 10, send_args, sizeof send_args, payload, sizeof payload, NULL, 0, NULL, 0, NULL, 0);
+    assert(*(int32_t *)tx.data == -1 && *(int32_t *)(tx.data + 4) == BSD_ENETDOWN);
+    char host[] = "t-50e39f8f-lp1.lp1.t.npln.srv.nintendo.net";
+    uint8_t dns_out[256] = {0};
+    IpcResp dr = call_svc(dns, 6, NULL, 0, host, sizeof host, NULL, 0, dns_out, sizeof dns_out, NULL, 0);
+    assert(*(int32_t *)dr.data != 0);
+    assert(acc_load_result(mgr) == MAKE_RESULT(124, 300));
+    // Close guest fd cleanly (re-enable briefly just to release descriptor slot, or close directly)
+    g_settings.net_enabled = true;
+    call_svc(bsd, 26, &gfd, sizeof gfd, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    g_settings.net_enabled = false;
+
+    // Scenario 6: Re-enable after deactivation — old session MUST NOT resurrect
+    g_settings.net_enabled = true;
+    assert(nextendo_auth_copy_session(&copy) == 0);
+    assert(nextendo_id_token_state(now) == NEXTENDO_SESSION_NONE);
+    assert(nextendo_auth_publish_to_runtime() == 0);
+    assert(nextendo_auth_refresh() == 0);
+
+    // Scenario 8: Offline mode regression check
+    g_settings.net_enabled = false;
+    nextendo_auth_signout();
+    assert(!net_is_enabled());
+    assert(nextendo_auth_begin(url, sizeof url) == 0);
+    assert(url[0] == '\0');
+    assert(acc_load_result(mgr) == MAKE_RESULT(124, 300));
+    printf("[test] Nextendo Online (BETA) toggle lifecycle (scenarios 1-6, 8) passed\n");
+}
+
 int main(int argc, char **argv) {
     test_tls_time();  // (first: it needs the TLS trace switch unread)
     test_offline_defaults();
+    test_online_beta_toggle();
     test_nifm_get_current_ip_config_info();
     test_ldn_u_service();
     test_bsd_tcp_udp();

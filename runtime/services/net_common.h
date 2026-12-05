@@ -173,3 +173,5 @@ int net_host_sockaddr_to_bsd(const struct sockaddr *sa, socklen_t sa_len, void *
 net_sock_t net_bsd_get_host_socket(int32_t bsd_fd);
 bool net_bsd_is_nonblocking(int32_t bsd_fd);
 int net_bsd_set_nonblocking(int32_t bsd_fd, bool nonblocking);
+// Shut down all active guest BSD network sockets (e.g. when Nextendo Online is disabled).
+void net_bsd_shutdown_all(void);

@@ -14,8 +14,10 @@ bool ngr_active(void);
 // fs.c, when it builds its layers: writes the CA to <root>/NGR_LAYER_ROOT/NGR_REL_PATH and returns the layer root
 // to add; inactive, it removes that one file (only it: a regular file at that exact path) and returns false.
 bool ngr_prepare_layer(const char *root, char *layer_out, size_t cap);
-// The value the game's getenv(name) gets in place of its own: NGR_GUEST_PATH for NGR_ENV_NAME while the layer
-// holds the file, otherwise NULL (the game's own getenv answers).
+// The value the game's getenv(name) gets in place of its own: NGR_GUEST_PATH for NGR_ENV_NAME while active and
+// prepared, otherwise NULL (the game's own getenv answers).
 const char *ngr_getenv_value(const char *name);
+// Clears the ready state and removes any staged CA file (e.g. when Nextendo Online is disabled).
+void ngr_clear(void);
 // main.c, after dispatch_init: routes the game's calls to getenv through ngr_getenv_value (only when active).
 void ngr_install_getenv_hook(void);
