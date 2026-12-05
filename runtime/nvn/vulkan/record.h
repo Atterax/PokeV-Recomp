@@ -30,7 +30,7 @@ void rec_QueueSubmit2(const VkSubmitInfo2 *si, uint64_t seq);
 // driver (FIFO: until the display) is the recorder's, counted in g_vk_frame_waits[2]. present_id (VK_KHR_present_id, 0:
 // none): after a successful present, the recorder runs vk_present_watch(present_id) - vkWaitForPresentKHR needs the
 // swapchain synchronised with the presents (device.c).
-void rec_QueuePresentKHR(VkSemaphore wait, VkSwapchainKHR swapchain, uint32_t image, uint64_t present_id);
+void rec_QueuePresentKHR(VkSemaphore wait, VkSwapchainKHR swapchain, uint32_t image, uint64_t present_id, const uint64_t lat[4]);  // lat: the game's poll / present / pacer stamps (device.c vk_lat_add), the frame's last submission
 bool rec_present_recreate(void);  // (and clears it) the last present asked for a new swapchain (OUT_OF_DATE / SUBOPTIMAL)
 
 // ---- descriptor sets (the translating thread only)

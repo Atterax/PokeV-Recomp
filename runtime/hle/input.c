@@ -16,6 +16,7 @@
 #include "../settings.h"
 #include "../input_bind.h"
 #include "../rumble.h"
+#include "../kernel.h"
 #include "../led.h"
 #include "../ui/menu.h"
 #include "../perfmon.h"
@@ -889,6 +890,30 @@ static void fill_state(Cpu *c) {
     static int nlog;
     if (nlog < 6 && (sampling % 600) == 1) { nlog++; LOG("[input] GetNpadState id %#x lr %llx\n", id, c->x[30]); }
     if (id != 0) return;  // docked: only player 1 (FullKey); Handheld stays disconnected
+    {   // (the "[pc] latency" line: the first poll since the game's last present - objects.c nvnQueuePresentTexture)
+        // (the frame's first read, on whichever game thread: with a controller connected the read is one of the game's
+        // jobs, run by the main thread or either job thread - on a player's route the main thread had ~20% of them. It
+        // may wait first: objects.c lat_main_read, low latency)
+        extern _Atomic uint64_t g_lat_poll_first;
+        KThread *kt = kernel_current_thread();
+        extern bool lat_main_read(void);
+        if (kt && lat_main_read()) atomic_store_explicit(&g_lat_poll_first, plat_now_ns(), memory_order_relaxed);
+        static uint32_t who[4];
+        static int nwho, npoll;
+        if (npoll < 300) {  // (which threads poll, said once: the first 300 polls)
+            uint32_t me = plat_thread_id();
+            bool seen = false;
+            for (int k = 0; k < nwho; k++) seen |= who[k] == me;
+            if (!seen && nwho < 4) who[nwho++] = me;
+            if (++npoll == 300) {
+                extern bool kernel_thread_label(uint32_t tid, char *out, size_t n);
+                char l[4][64] = {"", "", "", ""};
+                for (int k = 0; k < nwho; k++) if (!kernel_thread_label(who[k], l[k], 64)) snprintf(l[k], 64, "tid %u", who[k]);
+                LOG("[input] the controller is polled by %d thread(s): %s%s%s%s%s%s%s\n", nwho, l[0], nwho > 1 ? ", " : "", l[1],
+                    nwho > 2 ? ", " : "", l[2], nwho > 3 ? ", " : "", l[3]);
+            }
+        }
+    }
     if (g_game_is_la) {
     extern void warp_game_tick(Cpu *c);
     warp_game_tick(c);  // game main thread, once per frame: apply a queued warp

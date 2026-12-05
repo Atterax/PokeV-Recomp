@@ -11,7 +11,8 @@
 //   immediate present mode. Anything else - 75 / 120 / 144 / 165 / 240 Hz, no VK_KHR_present_wait, a hidden window,
 //   LARECOMP_PRESENT_LOCK=0 - is the plain timer, exactly as before: plock_period30() says 0.
 // - Locked, a frame is two measured periods (a 59.94 Hz display: 29.97 fps, every image on its own two vsyncs - not
-//   30.00 with a 50 / 17 pair every 17 s), and each image's phase (present to shown, folded into one period) is
+//   30.00 with a 50 / 17 pair every 17 s), and each image's phase (ready to shown, folded into one period: ready is
+//   the GPU finishing it, as the image goes out before its last work - objects.c low_latency) is
 //   steered toward half a period - the most room either way - by moving the next frame at most 0.25 ms (a tenth of
 //   the error). A late image (a vsync late) still gives its phase: the fold makes it.
 // - A display that isn't a fixed grid of vsyncs (VRR, a compositor that shows each image as it comes) can look like

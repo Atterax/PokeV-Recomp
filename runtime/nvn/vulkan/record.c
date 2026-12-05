@@ -655,9 +655,9 @@ void rec_QueueSubmit2(const VkSubmitInfo2 *si, uint64_t seq) {
     ENQ_END();
 }
 
-typedef struct { VkSemaphore wait; VkSwapchainKHR swapchain; uint32_t image; uint64_t id; } PresentArgs;
+typedef struct { VkSemaphore wait; VkSwapchainKHR swapchain; uint32_t image; uint64_t id, lat[4]; } PresentArgs;
 void vk_present_watch(uint64_t id);  // (device.c)
-void vk_present_shown(uint64_t id, VkSwapchainKHR sc);
+void vk_present_shown(uint64_t id, VkSwapchainKHR sc, const uint64_t lat[4]);
 static void present_run(const void *p) {
     const PresentArgs *a = p;
     VkPresentIdKHR pid = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &a->id};
@@ -678,7 +678,7 @@ static void present_run(const void *p) {
     __atomic_fetch_add(&g_vk_frame_waits[3], 1, __ATOMIC_RELAXED);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) atomic_store_explicit(&present_recreate, 1, memory_order_release);
     else if (r == VK_SUCCESS) {
-        vk_present_shown(a->id, a->swapchain);  // (device.c: the 30 fps display lock's measure, on a thread of its own)
+        vk_present_shown(a->id, a->swapchain, a->lat);  // (device.c: the 30 fps display lock's measure and "[pc] latency", on a thread of its own)
     }
     else {
         static int n;
@@ -692,8 +692,8 @@ static void present_run(const void *p) {
         pthread_mutex_unlock(&mu);
     }
 }
-void rec_QueuePresentKHR(VkSemaphore wait, VkSwapchainKHR swapchain, uint32_t image, uint64_t present_id) {
-    PresentArgs a = {wait, swapchain, image, present_id};
+void rec_QueuePresentKHR(VkSemaphore wait, VkSwapchainKHR swapchain, uint32_t image, uint64_t present_id, const uint64_t lat[4]) {
+    PresentArgs a = {wait, swapchain, image, present_id, {lat[0], lat[1], lat[2], lat[3]}};
     presents_queued++;
     if (on <= 0) {  // (the wait is this thread's: idle for the pacer, as before)
         uint64_t t0 = NOW();
