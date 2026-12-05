@@ -50,6 +50,7 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-vulkan-memory-allocator
             mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-openssl
 
       - name: Configure Windows UCRT64 PATH
         shell: bash
