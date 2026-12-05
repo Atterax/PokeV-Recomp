@@ -6,6 +6,8 @@ typedef struct {
     uint64_t addr, size;
 } IpcBuf;
 
+typedef struct Service Service;
+
 typedef struct IpcReq {
     uint32_t type;      // 4 = request, 5 = control, 2 = close, 6/7 = with context
     uint32_t cmd;
@@ -19,9 +21,9 @@ typedef struct IpcReq {
     uint32_t domain_obj;  // 0 if not a domain message
     uint32_t domain_in_objs[8];
     int ndomain_in;
+    Service *in_objs[8];  // the objects passed in (domain objects, or moved sessions), resolved; NULL if unknown
+    int nin_objs;
 } IpcReq;
-
-typedef struct Service Service;
 
 typedef struct IpcResp {
     uint32_t result;

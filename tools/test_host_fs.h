@@ -88,6 +88,8 @@ void rt_fatal_msg(const char *fmt, ...) { abort(); }
 void rt_fatal_trace(void) { abort(); }
 void save_editor_file_read(const char *p, uint64_t a, int64_t o, int64_t n) {}
 void pace_hitch(const char *why) {}  // (runtime/nvn/pace.c: a save commit is a stall)
+bool ngr_prepare_layer(const char *root, char *layer_out, size_t cap) { (void)root, (void)layer_out, (void)cap; return false; }
+bool net_trace_enabled(void) { return false; }
 static int notices;  // save-failed warnings shown (fs.c tells the player once per run)
 void plat_notice(const char *text) { notices++; }
 #include "../runtime/game_addresses.h"

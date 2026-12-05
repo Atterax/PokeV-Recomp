@@ -17,8 +17,13 @@ __attribute__((section(".svc$z"), used)) static const ServiceDef __stop_services
 #endif
 
 static void stub_handler(Service *s, IpcReq *req, IpcResp *resp) {
-    LOG("[ipc] STUB %s cmd %u (in %u bytes, x%d a%d b%d c%d) -> ok\n", s->name, req->cmd, req->data_size, req->nx,
-        req->na, req->nb, req->nc);
+    if (ENV("LARECOMP_NET_TRACE")) {
+        LOG("[ipc-trace] STUB %s cmd %u (in %u bytes, x%d a%d b%d c%d, pid %llu)\n", s->name, req->cmd,
+            req->data_size, req->nx, req->na, req->nb, req->nc, (unsigned long long)req->pid);
+    } else {
+        LOG("[ipc] STUB %s cmd %u (in %u bytes, x%d a%d b%d c%d) -> ok\n", s->name, req->cmd, req->data_size, req->nx,
+            req->na, req->nb, req->nc);
+    }
     resp->result = 0;
     resp_size(resp, 0x40);  // zeroed outputs
 }
@@ -198,6 +203,16 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
         if (sess->domain) {
             target = req.domain_obj < 256 ? sess->domain->objs[req.domain_obj] : NULL;
             if (!target) { LOG("[ipc] domain object %u missing\n", req.domain_obj); return 0xE401; }
+        }
+        // objects passed in (PushInData's IStorage...): a domain's by id, otherwise moved sessions
+        if (sess->domain) {
+            for (int i = 0; i < req.ndomain_in && i < 8; i++)
+                req.in_objs[req.nin_objs++] = req.domain_in_objs[i] < 256 ? sess->domain->objs[req.domain_in_objs[i]] : NULL;
+        } else {
+            for (int i = 0; i < req.nmove && i < 8; i++) {
+                KObject *o = handle_get(req.move_handles[i]);
+                req.in_objs[req.nin_objs++] = o && o->type == KOBJ_SESSION ? ((KSession *)o)->svc : NULL;
+            }
         }
         target->handler(target, &req, &resp);
     } else if (req.type == 5 || req.type == 7) {  // control

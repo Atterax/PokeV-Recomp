@@ -8,14 +8,14 @@
 
 **Port nativo para PC e recompilador estático de *Pokémon Violet* e *Pokémon Scarlet* (v4.0.0), rodando diretamente sobre Vulkan.**
 
-[![Release v0.9.0](https://img.shields.io/badge/release-v0.9.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.9.0)
+[![Release v0.10.0](https://img.shields.io/badge/release-v0.10.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.10.0)
 [![Plataformas](https://img.shields.io/badge/plataformas-Windows%20x64%20%7C%20Linux%20x86__64-2563eb?style=flat-square)](#downloads)
 [![Licença: MIT](https://img.shields.io/badge/licen%C3%A7a-MIT-10b981?style=flat-square)](LICENSE)
 
 [English](README.md) · **Português (Brasil)**
 
 [Downloads](#downloads) ·
-[Novidades](#novidades--v090) ·
+[Novidades](#novidades--v0100) ·
 [Recursos](#recursos) ·
 [Como jogar](#como-jogar) ·
 [Relatar um problema](../../issues) ·
@@ -35,23 +35,27 @@
 > **O desenvolvimento vai andar mais devagar por um tempo**, porque meu foco principal agora é o
 > [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp).
 
-## Novidades — v0.9.0
+## Novidades — v0.10.0
 
-O **PokeV-Recomp v0.9.0** ([notas da release](docs/releases/v0.9.0.md)) adiciona controle determinístico de data para testes roteirizados e melhora a distribuição de draws de água entre as shadow workers do Vulkan:
+O **PokeV-Recomp v0.10.0** ([notas da release](docs/releases/v0.10.0.md)) introduz o **Nextendo Online (BETA)** junto com suporte a cache local BCAT, prevenção mínima de crash em `ldn:u` no modo offline e as melhorias mais recentes da `main`:
 
-- **Relógio fixo para testes:** `LARECOMP_CLOCK` aceita `HH:MM` ou data e hora local completas (`YYYY-MM-DD HH:MM` / `YYYY-MM-DDTHH:MM`), valida todo o valor e registra se foi aplicado ou rejeitado.
-- **Distribuição do trabalho de renderização da água:** depois que a primeira superfície prepara os dados compartilhados do quadro, draws seguintes podem rodar nas shadow workers. A thread de renderização espera os trabalhos assíncronos anteriores antes de consumir seus resultados.
+- **Nextendo Online (BETA):** modo online experimental opcional (**o modo offline continua sendo o padrão**, `net_enabled=0`), com login OAuth2 PKCE no launcher (sessão somente em memória, verificação TLS preservada) e serviços HLE de rede do Horizon (`acc:u0`, `nifm`, `nsd`, `ntc`, `sfdnsres`, `bsd`, `ssl`, raízes CA para gRPC).
+  - **Validado (Pokémon Violet 4.0.0, LAN):** duas instâncias independentes com duas contas Nextendo criando e entrando em **Union Circle**, descoberta mútua de jogadores, interação no mundo, sincronização de ações e batalhas e comunicação UDP P2P direta na LAN.
+  - **Ainda não validado:** multiplayer entre redes diferentes (WAN), NAT traversal fora da mesma LAN, relay TURN, Surprise Trade, Tera Raid online, Link Trade/Link Battle, mais de 2 participantes e outras versões/Scarlet. Veja o [Marco Técnico do Multiplayer Online Nextendo](docs/NEXTENDO_ONLINE_MULTIPLAYER_MILESTONE.md).
+- **Cache local BCAT (`bcat:u/s/a/m`):** leitura local offline verificada por manifesto e MD5 ([`docs/BCAT_LOCAL_CACHE.md`](docs/BCAT_LOCAL_CACHE.md)), isolada de downloads remotos.
+- **Correção de crash em `ldn:u` offline:** serviço mínimo `ldn:u` evita `SIGSEGV` ao abrir comunicação local offline (wireless local completo permanece como trabalho futuro).
+- **Atualizações da `main` incluídas:** log leve de desempenho `[pc]`/`[slow]` (#78) e suporte a `prod.keys`/`title.keys` no RecompLauncher (#88).
 
-*(Os recursos anteriores, incluindo o toggle de evolução por level-up da `v0.8.0`, continuam incluídos.)*
+*(Recursos anteriores da `v0.9.0` e versões prévias continuam incluídos; `GAMELIB_ID` permanece inalterado, sem exigir recompilação do código do jogo.)*
 
 ## Downloads
 
 | Plataforma | Pacote | Observações |
 |---|---|---|
-| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.9.0/PokeV-Recomp-linux-x86_64.AppImage) | AppImage portátil (base `GLIBC_2.35`), inclui `zaimport` e `zaprompts` |
-| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.9.0/PokeV-Recomp-windows-x64.zip) | ZIP portátil compilado com MSYS2 UCRT64 e .NET 8 |
-| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.9.0/SHA256SUMS) | Verificação de integridade dos downloads |
-| **Notas da Release** | [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md) | Changelog candidato; a release do GitHub ainda não foi publicada |
+| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.10.0/PokeV-Recomp-linux-x86_64.AppImage) | AppImage portátil (base `GLIBC_2.35`), inclui `zaimport` e `zaprompts` |
+| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.10.0/PokeV-Recomp-windows-x64.zip) | ZIP portátil compilado com MSYS2 UCRT64 e .NET 8 |
+| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.10.0/SHA256SUMS) | Verificação de integridade dos downloads |
+| **Notas da Release** | [`docs/releases/v0.10.0.md`](docs/releases/v0.10.0.md) | Notas da release e guia do Nextendo Online (BETA) |
 
 > [!NOTE]
 > Os downloads oficiais são publicados para **Linux x86_64** e **Windows x64**. Compilações de macOS (Apple Silicon) são validadas no CI, mas ainda não há pacote de release para macOS.
