@@ -276,6 +276,7 @@ jobs:
             tools/test_fence_sequence.py
             tools/test_field_regions.py
             tools/test_flagfuse.py
+            tools/test_fmt.py
             tools/test_gamebuild_resume.py
             tools/test_game_identity.py
             tools/test_kernel_spin.py
