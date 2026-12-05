@@ -206,10 +206,12 @@ static void library_applet_accessor(Service *s, IpcReq *req, IpcResp *resp) {
         break;
     case 100:  // PushInData
         // The error applet's (0xe) argument: which error the game shows, numbers only (with LARECOMP_NET_TRACE). The
-        // SDK builds it as 0x14 bytes with a header word 0x100 at +0 (Violet 4.0.0 SDK): nn::err::ShowError(Result)
+        // SDK builds 0x14 bytes with a header word 0x100 at +0 (Violet 4.0.0 SDK): nn::err::ShowError(Result)
         // (0x7008182920) puts the Result at +0x10 and leaves +5..+7 zero; ShowError(ErrorCode) (0x70081829b0) puts
         // the ErrorCode (u32 category, u32 number) at +8 and a 1 at +6. (ShowError(ErrorResultVariant), 0x7008182a90,
-        // the one Violet calls, picks one of the two by the variant's kind.) Nothing else of the storage is logged.
+        // the one Violet calls, picks one of the two by the variant's kind.) ShowApplicationError (0x7008182c30) passes
+        // a 0x1014-byte ApplicationErrorArg (ctor 0x70081837bc/d4: u16 header 0x102 at +0, u32 error_code_number at +8,
+        // dialog/fullscreen text at +0x14/+0x814). Only the numeric codes are logged; message text is never logged.
         if (applet_id == 0xe && ENV("LARECOMP_NET_TRACE") && req->nin_objs > 0 && req->in_objs[0] &&
             req->in_objs[0]->handler == am_storage) {
             const AmStorage *st = req->in_objs[0]->state;
@@ -222,6 +224,11 @@ static void library_applet_accessor(Service *s, IpcReq *req, IpcResp *resp) {
                 else
                     LOG("[am] error applet arg: header 0x%x, Result 0x%x (%04u-%04u)\n", hdr, w10, 2000 + (w10 & 0x1ff),
                         (w10 >> 9) & 0x1fff);
+            } else if (st->size == 0x1014) {
+                uint16_t hdr16;
+                uint32_t code;
+                memcpy(&hdr16, st->data, 2), memcpy(&code, st->data + 8, 4);
+                LOG("[am] error applet arg: header 0x%x, ApplicationErrorCode %u (0x%x)\n", hdr16, code, code);
             } else {
                 LOG("[am] error applet arg: storage of 0x%llx bytes (not the 0x14 error form)\n",
                     (unsigned long long)st->size);
