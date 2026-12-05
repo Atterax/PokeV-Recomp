@@ -78,6 +78,19 @@ int main(void) {
     both(64, "%y", "w", 1);
     both(600, "%600d", "w", 1);
     both(64, "%c", "w", 0);
+    // output past the 256 bytes of snp()'s stack buffer: out_put() moves it to the heap (and again, heap to heap, when it
+    // outgrows that); the strings are 300 bytes of a pattern, so a lost, repeated or shifted byte shows
+    char big[301];
+    for (int i = 0; i < 300; i++) big[i] = (char)('a' + i % 26);
+    big[300] = 0;
+    both(400, "%s", "p", big);                // the bare %s copy: stack -> heap (256 -> 512)
+    both(64, "%s", "p", big);                 // formatted whole on the heap, then truncated into the buffer (63 + NUL)
+    both(1000, "<%s|%s|%s>", "ppp", big, big, big);  // 904 bytes: 256 -> 512 -> 1024, the second growth from the heap
+    both(1000, "%-*s|%*s|", "wpwp", 301, big, 305, big);  // %s with a width: its text built apart, then appended
+    char huge[701];  // one piece longer than the doubled buffer (512): the capacity doubles until it fits
+    for (int i = 0; i < 700; i++) huge[i] = (char)('A' + i % 26);
+    huge[700] = 0;
+    both(800, "%s", "p", huge);
     // starred width with a literal precision (the specifier was built with the precision before the width)
     both(64, "%*.3f|", "wd", 10, 3.14159);
     both(64, "%*.2s|", "wp", 10, s);

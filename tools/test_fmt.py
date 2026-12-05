@@ -2,7 +2,7 @@
 every byte of the buffer (plus 8 past its end) for widths, precisions, stars, stack spills and truncation; a starred
 width of -1 and a literal precision after a starred width (the cases the first version got wrong); INT_MIN, a 70000
 wide %s and infinity / NaN left to the game's own function; and the override registered once however many boots.
-Exactly 68 cases, no differences and 13 left to the game's own (all three numbers are pinned: a case dropped, or a
+Exactly 73 cases, no differences and 13 left to the game's own (all three numbers are pinned: a case dropped, or a
 conversion that stopped falling back, is a failure too). fmt.c is compiled from a copy whose only change is its runtime
 include, a stub taken from tools/test_fmt.sh (no copy to drift). This checks the formatting, not the AArch64 variadic
 ABI. No game files.
@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-CASES, DIFFS, FALLBACKS = 68, 0, 13
+CASES, DIFFS, FALLBACKS = 73, 0, 13
 
 fmt_c = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'runtime/hle/fmt.c'
 stub = re.search(r"<<'H'\n(.*?)\nH\n", (ROOT / 'tools/test_fmt.sh').read_text(encoding='utf-8'), re.S)
