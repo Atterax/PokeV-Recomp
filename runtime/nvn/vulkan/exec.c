@@ -3712,6 +3712,7 @@ static float mv_vp[2][16];
 static float fsr2_jx, fsr2_jy;
 static uint64_t fsr2_jit_frame = ~0ull, fsr2_ok_frame = ~0ull;
 static NvnTexture *fsr2_pic;  // the picture resolved last (fsr2_copy: its interface's first draw starts the early resolve)
+static NvnTexture *fsr2_scol;  // the scene's light: the HDR image drawn with the scene's depth (fsr2_scene_on)
 static uint32_t fsr2_scene_w, fsr2_scene_h;  // (the scene depth's size: mv_note_draw)
 static bool fsr2_wanted(void) {  // (F1 > Video > Temporal anti-aliasing; LARECOMP_FSR2=0 / 1 overrides it)
     static int env = -2;
@@ -3756,6 +3757,7 @@ void vk_exec_texture_destroyed(NvnTexture *t) {
     if (hdr_game && hdr_game == t->backend) hdr_game = NULL;
     if (mv_depth == t) mv_depth = NULL;
     if (fsr2_pic == t) fsr2_pic = NULL;
+    if (fsr2_scol == t) fsr2_scol = NULL;
     gtao_forget(t);
 }
 void vk_alias_reset(void) { naliases = 0; }  // (reboot: every texture goes)
@@ -10087,9 +10089,9 @@ static VkImageView post_view(TexBackend *d) {
 // is copied into the shown image. Only at the scene's own size for now (no upscaling), not with Dynamic resolution.
 
 // Its images (kept until the size changes): 0 motion vectors (RG16F), 1 reactive mask (R8), 2 FSR 2's output (RGBA8)
-// (3: DLAA's output as sRGB, dlaa_raw_in)
+// (3: DLAA's output as sRGB, dlaa_raw_in; 4: its output of the scene's light, fsr2_scene_on)
 static TexBackend *fsr2_image(int i, VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags usage) {
-    static TexBackend img[4];
+    static TexBackend img[5];
     TexBackend *d = &img[i];
     if (d->image && (d->width != w || d->height != h)) {
         vk_views_forget(d);
@@ -10187,6 +10189,26 @@ static bool fsr2_early_on(void) {
     if (on < 0) on = !ENV("LARECOMP_DLAA_EARLY") || atoi(ENV("LARECOMP_DLAA_EARLY")) != 0;
     return on && g_settings.taa == TAA_DLAA && vk_dlaa_available();
 }
+// DLAA before the game's post-processing. Resolved at the picture, DLSS got the scene after the game's depth of field
+// and bloom: in a cutscene's close-up the background is blurred and a face glows, both spread over the character's
+// edge - pixels that move with the background (their depth's) but show the character, so DLSS's history of them
+// didn't match and it blended the two: a halo around the faces and bodies, the out-of-focus tail of the starter in
+// front of the camera left behind in squares (game AA: none). Now the scene's own light (fsr2_scol: the float image
+// drawn with the scene's depth - lit, water, transparents) is resolved in place, as HDR with DLSS's own exposure, at
+// the first full-size draw that reads it into another image without a depth target: the game's post-processing pass
+// (depth of field, bloom and the lens: 7442358400; with nothing to compose, the tone map itself). Its smaller reads
+// before that (the depth of field's blur, the bloom's chain, at a quarter / half size) still see the jittered light:
+// blurred, the sub-pixel offset doesn't show. The picture's own resolve (fsr2_early_on, the copy) then has nothing left
+// to do. LARECOMP_DLAA_SCENE=0: resolved at the picture, as before
+static bool fsr2_scene_on(void) {
+    static int on = -1;
+    if (on < 0) on = !ENV("LARECOMP_DLAA_SCENE") || atoi(ENV("LARECOMP_DLAA_SCENE")) != 0;
+    return on && g_settings.taa == TAA_DLAA && vk_dlaa_available();
+}
+static bool fsr2_reads(Prog *pr, NvnTexture *t) {
+    for (int i = 0; t && pr && pr->fi && i < pr->fi->ntex; i++) if (frag_tex(pr, i) == t) return true;
+    return false;
+}
 static bool fsr2_copy(Prog *pr) {
     extern uint64_t vk_frame_counter(void);
     uint64_t f = vk_frame_counter();
@@ -10194,12 +10216,35 @@ static bool fsr2_copy(Prog *pr) {
     {   // (debug) LARECOMP_TAA_TRACE=<frame>: that frame's draws into the picture / shown image, against the resolve
         static long tr = -2;
         if (tr == -2) tr = ENV("LARECOMP_TAA_TRACE") ? atol(ENV("LARECOMP_TAA_TRACE")) : -1;
-        if (tr >= 0 && (long)f >= tr && (long)f < tr + 2 && rt && pr)
-            LOG("[taa] f%llu rt %p%s fmt %#x %ux%u depth %d blend %d fs %llx ntex %d tex0 %p%s; resolved %d early %d mv %d\n",
+        if (tr >= 0 && (long)f >= tr && (long)f < tr + 2 && rt && pr) {
+            char tx[200] = "";
+            for (int i = 1, n = 0; pr->fi && i < pr->fi->ntex && i < 10; i++)
+                n += snprintf(tx + n, sizeof tx - n, " %p", (void *)frag_tex(pr, i));
+            LOG("[taa] f%llu rt %p%s fmt %#x %ux%u depth %p%s blend %d fs %llx ntex %d tex0 %p%s; resolved %d early %d mv %d; tex%s\n",
                 (unsigned long long)f, (void *)rt, rt == fsr2_pic ? " (picture)" : "", rt->format, rt->width, rt->height,
-                st.rt.depth != NULL, st.color_state[0] & 1, (unsigned long long)(pr->code[1] ? pr->code[1] : pr->prep_fh),
-                pr->fi ? pr->fi->ntex : -1, (void *)frag_tex(pr, 0), frag_tex(pr, 0) == fsr2_pic && fsr2_pic ? " (picture)" : "",
-                fsr2_ok_frame == f, fsr2_early_frame == f, mv_frame[0] == f);
+                (void *)st.rt.depth, st.rt.depth && st.rt.depth == mv_depth ? " (scene)" : "", st.color_state[0] & 1,
+                (unsigned long long)(pr->code[1] ? pr->code[1] : pr->prep_fh), pr->fi ? pr->fi->ntex : -1, (void *)frag_tex(pr, 0),
+                frag_tex(pr, 0) == fsr2_pic && fsr2_pic ? " (picture)" : "", fsr2_ok_frame == f, fsr2_early_frame == f,
+                mv_frame[0] == f, tx);
+        }
+    }
+    if (fsr2_scene_on() && rt && rt->backend && mv_frame[0] == f) {
+        TexBackend *rb = rt->backend;
+        if (st.rt.depth && st.rt.depth == mv_depth) {
+            // (the scene's light: a float image drawn with the scene's depth - not the G-buffer's, 8-bit)
+            if (rb->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || rb->format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+                static int nlate;
+                if (fsr2_ok_frame == f && rt == fsr2_scol && nlate++ < 5)
+                    LOG("[dlaa] frame %llu: the scene's light drawn again after its resolve (fs %llx)\n", (unsigned long long)f,
+                        (unsigned long long)(pr->code[1] ? pr->code[1] : pr->prep_fh));
+                fsr2_scol = rt;
+            }
+        } else if (!st.rt.depth && fsr2_ok_frame != f && fsr2_scol && rt != fsr2_scol && fsr2_scol->backend &&
+                   rb->width == ((TexBackend *)fsr2_scol->backend)->width && rb->height == ((TexBackend *)fsr2_scol->backend)->height &&
+                   fsr2_reads(pr, fsr2_scol)) {
+            fsr2_copy_(pr, fsr2_scol);  // (resolved in place; the draw goes on, reading it)
+            return false;
+        }
     }
     if (fsr2_early_frame == f && fsr2_ok_frame == f && rt && rt != fsr2_pic && frag_tex(pr, 0) == fsr2_pic && fsr2_pic) {
         // the copy of a picture resolved early: brought over as it is (decoded: the blit), and the draw skipped
@@ -10245,7 +10290,16 @@ static bool fsr2_copy_(Prog *pr, NvnTexture *early) {
     vk_end_pass();
     TexBackend *mvb = fsr2_image(0, VK_FORMAT_R16G16_SFLOAT, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     TexBackend *rb = fsr2_image(1, VK_FORMAT_R8_UNORM, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-    TexBackend *ob = fsr2_image(2, VK_FORMAT_R8G8B8A8_UNORM, w, h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    // (the scene's light - fsr2_scene_on: DLSS writes its own format when it can be a storage image, copied back as it
+    // is; else half floats, blitted back)
+    bool hdr = early && early == fsr2_scol && fsr2_scene_on();
+    VkFormat ofmt = VK_FORMAT_R8G8B8A8_UNORM;
+    if (hdr) {
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, sb->format, &fp);
+        ofmt = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ? sb->format : VK_FORMAT_R16G16B16A16_SFLOAT;
+    }
+    TexBackend *ob = fsr2_image(hdr ? 4 : 2, ofmt, w, h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     if (!mvb || !rb || !ob) return false;
     static const VkComponentMapping id = {0};
     VkImageView zv = vk_image_view(zb, VK_IMAGE_VIEW_TYPE_2D, zb->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -10368,7 +10422,7 @@ static bool fsr2_copy_(Prog *pr, NvnTexture *early) {
     float p11 = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);  // (the projection's y scale: the y row's length)
     VkFsr2Frame fr = {.color = sb->image, .depth = zb->image, .mv = mvb->image, .reactive = rb->image, .out = ob->image,
                       .color_view = cv, .depth_view = zv, .mv_view = post_view(mvb), .reactive_view = post_view(rb), .out_view = post_view(ob),
-                      .color_format = cfmt, .depth_format = zb->format, .out_format = VK_FORMAT_R8G8B8A8_UNORM,
+                      .color_format = cfmt, .depth_format = zb->format, .out_format = ofmt, .hdr = hdr,
                       .w = w, .h = h, .ow = w, .oh = h, .jx = fsr2_jx, .jy = fsr2_jy, .dt_ms = fminf(fmaxf(dt, 1), 100),
                       .near_z = m[14] > 0 ? m[14] : 0.1f, .fov_y = p11 > 0 ? 2 * atanf(1 / p11) : 1.0f, .sharpness = 0, .reset = reset};
     VkCommandBuffer sec = fsr2_cmd();
@@ -10384,7 +10438,7 @@ static bool fsr2_copy_(Prog *pr, NvnTexture *early) {
     VkImageCopy c = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                      .extent = {w, h, 1}};
     if (early) {  // (back into the picture: encoded values copied as they are, linear ones encoded by a blit)
-        if (dlaa_raw) rec_CmdCopyImage(cb, ob->image, VK_IMAGE_LAYOUT_GENERAL, sb->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        if (dlaa_raw || ofmt == sb->format) rec_CmdCopyImage(cb, ob->image, VK_IMAGE_LAYOUT_GENERAL, sb->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
         else {
             VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}},
                               .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}}};
@@ -10409,13 +10463,13 @@ static bool fsr2_copy_(Prog *pr, NvnTexture *early) {
         }
     }
     static int nlog;
-    if (nlog++ < 3 || (early && !fsr2_logged_early))
+    if (nlog++ < 3 || (early && !hdr && !fsr2_logged_early))
         LOG("[%s] frame %llu: %ux%u, jitter %.3f %.3f%s; picture format %d, shown image's %d%s\n", dlaa ? "dlaa" : "fsr2",
             (unsigned long long)f, w, h, fsr2_jx, fsr2_jy, reset ? ", reset" : "", (int)sb->format, (int)db->format,
-            early ? "; resolved before the interface drawn over it" : "");
-    if (early) fsr2_logged_early = true;
+            hdr ? "; the scene's light, before the game's post-processing" : early ? "; resolved before the interface drawn over it" : "");
+    if (early && !hdr) fsr2_logged_early = true;
     fsr2_ok_frame = f;
-    fsr2_pic = src;
+    if (!hdr) fsr2_pic = src;  // (the scene's light isn't the picture: an unresolved frame's picture is still found)
     return true;
 }
 
@@ -12385,6 +12439,9 @@ static bool sw_walk_risky_(void) {
     if (fsr2_wanted() && fsr2_ok_frame != vk_frame_counter() && st.rt.ncolor && st.rt.color[0] && !st.rt.depth) {
         NvnTexture *r0 = st.rt.color[0];
         if (r0 == fsr2_pic && (st.color_state[0] & 1) && fsr2_early_on()) return true;
+        // (and the scene's light's resolve - fsr2_scene_on: a full-size draw without depth target into another image)
+        NvnTexture *sc = fsr2_scol;
+        if (sc && r0 != sc && r0->width == sc->width && r0->height == sc->height && fsr2_scene_on()) return true;
         if (!(st.color_state[0] & 1) && r0->backend && ((TexBackend *)r0->backend)->presented) return true;
     }
     if (!st.tpool || !st.program) return false;

@@ -27,8 +27,11 @@ typedef int NgxResult;  // NVSDK_NGX_Result: 1 success, 0xBAD00000 | n failures
 #define NGX_FEATURE_SUPERSAMPLING 1
 #define NGX_PERFQ_MAXQUALITY 2
 #define NGX_PERFQ_DLAA 5
-// NVSDK_NGX_DLSS_Feature_Flags: motion vectors at the render size, reversed depth (the game's picture is tone-mapped
-// already: no IsHDR, no auto exposure)
+// NVSDK_NGX_DLSS_Feature_Flags: motion vectors at the render size, reversed depth. The game's picture is tone-mapped
+// already: no IsHDR, no auto exposure; the scene's light before its post-processing (VkFsr2Frame.hdr) is HDR, its
+// exposure the game's own after it: DLSS measures one itself
+#define NGX_FLAG_IS_HDR (1 << 0)
+#define NGX_FLAG_AUTO_EXPOSURE (1 << 6)
 #define NGX_FLAG_MV_LOWRES (1 << 1)
 #define NGX_FLAG_DEPTH_INVERTED (1 << 3)
 
@@ -71,6 +74,7 @@ static struct {
     NgxParam *params;
     NgxHandle *feat;  // the DLSS feature, at the scene's size (made again when that changes)
     uint32_t fw, fh;
+    bool fhdr;
 } N;
 
 typedef void (*SetI)(NgxParam *, const char *, int);
@@ -233,7 +237,7 @@ bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f) {
     if (!N.params && !NGX_OK(N.alloc_params(&N.params))) return fail("parameter allocation", 0);
     NgxParam *p = N.params;
     bool reset = f->reset;
-    if (N.feat && (N.fw != f->w || N.fh != f->h)) {  // (another size: a new feature)
+    if (N.feat && (N.fw != f->w || N.fh != f->h || N.fhdr != f->hdr)) {  // (another size or kind of input: a new feature)
         vkDeviceWaitIdle(dev);
         N.release(N.feat);
         N.feat = NULL;
@@ -245,7 +249,7 @@ bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f) {
         p_setu(p, "Height", f->h);
         p_setu(p, "OutWidth", f->ow);
         p_setu(p, "OutHeight", f->oh);
-        p_seti(p, "DLSS.Feature.Create.Flags", NGX_FLAG_MV_LOWRES | NGX_FLAG_DEPTH_INVERTED);
+        p_seti(p, "DLSS.Feature.Create.Flags", NGX_FLAG_MV_LOWRES | NGX_FLAG_DEPTH_INVERTED | (f->hdr ? NGX_FLAG_IS_HDR | NGX_FLAG_AUTO_EXPOSURE : 0));
         p_seti(p, "DLSS.Enable.Output.Subrects", 0);
         // the model: LARECOMP_DLAA_PRESET=<n> (NVSDK_NGX_DLSS_Hint_Render_Preset: 0 the DLL's default, 6 F, 10 J, 11 K
         // transformer...), as a hint for every quality value; unset: K (an older DLSS ignores what it doesn't know)
@@ -269,9 +273,9 @@ bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f) {
             }
             LOG("[dlaa] this DLSS has no DLAA quality value: Max Quality at the scene's size\n");
         }
-        N.fw = f->w, N.fh = f->h;
+        N.fw = f->w, N.fh = f->h, N.fhdr = f->hdr;
         reset = true;
-        LOG("[dlaa] DLSS feature created at %ux%u -> %ux%u\n", f->w, f->h, f->ow, f->oh);
+        LOG("[dlaa] DLSS feature created at %ux%u -> %ux%u%s\n", f->w, f->h, f->ow, f->oh, f->hdr ? " (HDR, auto exposure)" : "");
     }
     NgxResourceVK rc = res_image(f->color_view, f->color, f->color_format, f->w, f->h, VK_IMAGE_ASPECT_COLOR_BIT, false);
     NgxResourceVK ro = res_image(f->out_view, f->out, f->out_format, f->ow, f->oh, VK_IMAGE_ASPECT_COLOR_BIT, true);
