@@ -146,6 +146,10 @@ typedef struct {
     char mods_off[1024];
     char mods_violet_off[1024];
     char mods_scarlet_off[1024];
+    // online multiplayer (opt-in, off by default; runtime/services/net_common.h, bsd.c, nifm.c, sfdnsres.c, nsd.c, ssl.c)
+    bool net_enabled;             // false: offline state and coherent network errors; true: native sockets/DNS/TLS
+    char net_redirect_host[128];  // optional hostname/endpoint redirect for NPLN/Nintendo hosts (only when net_enabled)
+    char net_ca_file[512];        // optional additional CA PEM file for TLS verification (never disables verification)
 } Settings;
 
 

@@ -863,6 +863,29 @@ static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc) {
         }
         return;
     }
+    // [tls-wait] (LARECOMP_NET_TLS_TRACE=1): a wait of 50 ms or more - sleep, WaitSynchronization, mutex, condvar,
+    // address arbiter - on a thread that has sent or read on a TLS stream (bsd.c's [tls-time] number), with the guest
+    // return address and the result. For the ~10 s between the server's last handshake flight and the client's
+    // ClientKeyExchange: [tls-time] shows the thread is not in poll then (timeout 0, 0 ms), so where is it? Only
+    // those threads, and only long waits: a few lines a connection. (The svc's numbers only: no socket data.)
+    static int tls_wait = -1;
+    if (tls_wait < 0) { const char *e = getenv("LARECOMP_NET_TLS_TRACE"); tls_wait = e && *e && strcmp(e, "0"); }
+    if (tls_wait && (imm == 0x0b || imm == 0x18 || imm == 0x1a || imm == 0x1c || imm == 0x34)) {
+        extern int bsd_tls_thread_tag(void);
+        int tag = bsd_tls_thread_tag();
+        if (tag) {
+            uint64_t lr = c->x[30], t0 = plat_now_ns();
+            int64_t timeout = imm == 0x0b ? (int64_t)c->x[0] : imm == 0x18 || imm == 0x1c ? (int64_t)c->x[3]
+                              : imm == 0x34 ? (int64_t)c->x[3] : -1;
+            svc_impl(c, imm, pc);
+            uint64_t ms = (plat_now_ns() - t0) / 1000000;
+            if (ms >= 50)
+                LOG("[tls-wait] thread %d svc %02x waited %llu ms (timeout %lld ms) -> 0x%x, from %llx\n", tag, imm,
+                    (unsigned long long)ms, (long long)(timeout < 0 ? -1 : timeout / 1000000), (unsigned)c->x[0],
+                    (unsigned long long)lr);
+            return;
+        }
+    }
     if (trace_svc < 0) trace_svc = getenv("LARECOMP_TRACE_SVC") != NULL;
     if (!trace_svc) return svc_impl(c, imm, pc);
     uint64_t in[4] = {c->x[0], c->x[1], c->x[2], c->x[3]};

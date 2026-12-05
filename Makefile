@@ -50,7 +50,7 @@ GEN_SRC  := $(strip $(wildcard $(GEN)/main/*.c) $(wildcard $(GEN)/sdk/*.c) $(wil
 GEN_OBJ  := $(patsubst %.c,$(B)/obj/%.o,$(patsubst $(GEN)/%,%,$(GEN_SRC))) $(B)/obj/tools/gamelib_entry.o
 RT_SRC   := $(wildcard runtime/*.c runtime/*.cpp) $(wildcard runtime/hle/*.c) $(wildcard runtime/services/*.c) \
             $(wildcard runtime/nvn/*.c) $(wildcard runtime/nvn/maxwell/*.c) runtime/platform/$(PLATFORM).c
-RT_HDRS  := $(wildcard runtime/*.h runtime/game_addresses/*.h) $(wildcard runtime/platform/*.h) $(wildcard runtime/nvn/*.h) \
+RT_HDRS  := $(wildcard runtime/*.h runtime/game_addresses/*.h runtime/services/*.h) $(wildcard runtime/platform/*.h) $(wildcard runtime/nvn/*.h) \
             $(wildcard runtime/nvn/maxwell/*.h) $(wildcard runtime/nvn/vulkan/*.h) $(wildcard runtime/ui/*.h)
 UI_SRC   := $(wildcard runtime/ui/*.mm) $(wildcard runtime/ui/*.cpp)
 UI_OBJ   := $(patsubst runtime/%.mm,$(B)/rt/%.o,$(wildcard runtime/ui/*.mm)) \
@@ -142,6 +142,12 @@ RT_OBJ   := $(patsubst runtime/%.cpp,$(B)/rt/%.o,$(patsubst runtime/%.c,$(B)/rt/
 # an RTEXTRA=-fprofile-instr-generate build with LARECOMP_PGO_DUMP_AT=<frame> (llvm-profdata merge): ~6 % less render
 # thread per draw in a Scarlet / Violet town at World detail 4x
 RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Iruntime -Iruntime/nvn $(DEPINC) $(OSFLAGS) $(RTEXTRA)
+# OpenSSL (TLS for runtime/services/ssl.c): auto-detected via pkg-config when available (override with HAVE_OPENSSL=0/1)
+HAVE_OPENSSL ?= $(shell pkg-config --exists openssl 2>/dev/null && echo 1 || echo 0)
+ifeq ($(HAVE_OPENSSL),1)
+RTFLAGS += -DHAVE_OPENSSL $(shell pkg-config --cflags openssl 2>/dev/null)
+LDFLAGS += $(shell pkg-config --libs openssl 2>/dev/null || echo -lssl -lcrypto)
+endif
 CXXFLAGS := -O2 -g -std=c++17 -I$(IMGUI) -I$(IMGUI)/backends -Iruntime -Iruntime/nvn $(DEPINC)
 
 all: $(EXE) $(if $(GEN_SRC),$(GAMELIB))

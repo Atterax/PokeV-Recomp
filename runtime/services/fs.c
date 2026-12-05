@@ -24,6 +24,8 @@
 #include "../romfs_build.h"
 #include "../input_bind.h"
 #include "../xbox_attack_layout.h"
+#include "nextendo_grpc_roots.h"
+#include "net_common.h"
 
 #ifndef O_BINARY
 #define O_BINARY 0
@@ -263,7 +265,7 @@ static void rom_dir_path(const uint8_t *dmeta, uint32_t dsize, uint32_t dir, cha
 // Pokémon Z-A keeps its files in packs (arc/data.trpfs) listed by arc/data.trpfd, and reads a file from the RomFS
 // only when the list doesn't have it: so the game's data.trpfd is served without the layered files' entries
 // (trpfd_unlist). A mod's own data.trpfd is never used (it's made for the mod's game version).
-static char layer_root[17][1100];  // seed + optional Xbox presentation + 15 user mods
+static char layer_root[18][1100];  // seed + optional Xbox presentation + Nextendo gRPC roots + 15 user mods
 static int nlayers = -1;
 static bool trinity;  // the RomFS has arc/data.trpfd
 static uint8_t *xbox_arc;
@@ -339,6 +341,9 @@ static void layer_init(void) {
     if (xbox_layer_prepare()) strlcpy(layer_root[nlayers++], XBOX_ATTACK_ROOT, sizeof *layer_root);
     const char *seed = rando_seed_dir();
     if (seed) snprintf(layer_root[nlayers++], sizeof *layer_root, "%s/romfs", seed);
+    // npln-reference only: network-config's CA as data:/pokev_nextendo/grpc_roots.pem (nextendo_grpc_roots.c; a
+    // path of its own, so it shadows nothing). Off: no layer, and an earlier run's file is removed.
+    if (ngr_prepare_layer(NULL, layer_root[nlayers], sizeof *layer_root)) nlayers++;
     DIR *d = opendir("mods");
     if (!d) return;
     char names[15][256];
@@ -866,6 +871,12 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
             if (path && path != last) {
                 last = path;
                 if (getenv("LARECOMP_LOG_FILES")) LOG("[fs] read %s\n", path);
+                // npln-reference: proof that gRPC really opened the CA it was offered (getenv answered is not
+                // proof of it) - the read's size only, never the PEM
+                if (net_trace_enabled() && strlen(path) >= strlen(NGR_REL_PATH) &&
+                    !strcmp(path + strlen(path) - strlen(NGR_REL_PATH), NGR_REL_PATH))
+                    LOG("[nextendo-exp] gRPC roots: the game read the CA file from its RomFS (%llu bytes)\n",
+                        (unsigned long long)size);
                 romfs_file_read_hook(path);
             }
         }

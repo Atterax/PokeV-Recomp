@@ -13,6 +13,19 @@ W=$PWD/build/linux/$ARCH/deps-build
 mkdir -p "$S" "$P/include" "$W"
 JOBS=$(nproc)
 
+# The native Nextendo OAuth client uses OpenSSL. Copy the target runtime
+# libraries into deps so package.sh includes them in the AppImage; for a
+# cross-build, use the target architecture's container sysroot.
+if [ "$ARCH" = "$(uname -m)" ]; then
+    SSL_LIBDIR=/usr/lib/$(uname -m)-linux-gnu
+else
+    : "${SYSROOT:?cross build: SYSROOT (the arm64 root filesystem)}"
+    SSL_LIBDIR=$SYSROOT/usr/lib/$ARCH-linux-gnu
+fi
+for lib in libssl.so.3 libcrypto.so.3; do
+    [ -f "$P/lib/$lib" ] || cp -L "$SSL_LIBDIR/$lib" "$P/lib/$lib"
+done
+
 fetch() {  # url sha256 file
     [ -f "$S/$3" ] || { curl -fsSL -o "$S/$3.part" "$1" && mv "$S/$3.part" "$S/$3"; }
     echo "$2  $S/$3" | sha256sum -c --quiet
