@@ -60,17 +60,20 @@ static bool format(Cpu *c, const char *f, Out *o) {
         while (*f && strchr("-+ #0", *f) && k < 8) spec[k++] = *f++;
         if (*f == '\'') return false;  // (thousands grouping: locale-dependent)
         int width = -1, prec = -1;
+        char lit[24];  // (a literal precision: written after a starred width, which goes in below)
+        size_t lk = 0;
         if (*f == '*') { width = (int)(int32_t)arg_int(&a); f++; }
         else while (*f >= '0' && *f <= '9' && k < 16) spec[k++] = *f++;
         if (*f == '.') {
             f++;
             if (*f == '*') { prec = (int)(int32_t)arg_int(&a); f++; }
-            else { spec[k++] = '.'; while (*f >= '0' && *f <= '9' && k < 24) spec[k++] = *f++; }
+            else { lit[lk++] = '.'; while (*f >= '0' && *f <= '9' && lk < 23) lit[lk++] = *f++; }
         }
         if (width != -1 || prec != -1) {  // (the starred values written in: the host call takes fixed arguments)
             if (width != -1) { if (width < 0) { spec[k++] = '-'; width = -width; } k += snprintf(spec + k, 12, "%d", width); }
             if (prec >= 0) k += snprintf(spec + k, 13, ".%d", prec);
         }
+        memcpy(spec + k, lit, lk), k += lk;
         int len = 0;  // 1 h, 2 hh, 3 l, 4 ll / j / z / t
         if (f[0] == 'h' && f[1] == 'h') len = 2, f += 2;
         else if (*f == 'h') len = 1, f++;
