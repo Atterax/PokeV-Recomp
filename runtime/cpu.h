@@ -49,6 +49,17 @@ _Static_assert(offsetof(Cpu, fpsr) == 328, "fpsr");
 _Static_assert(offsetof(Cpu, v) == 512, "v");
 _Static_assert(offsetof(Cpu, dcache) == 1024, "dcache");
 
+// A guest indirect call (blr): rt_dispatch's cache probe at the call site, so each site's host indirect call has its
+// own branch-prediction history (through rt_dispatch every virtual call in the game shared one indirect jump). A miss
+// goes to rt_dispatch as before.
+void rt_dispatch(Cpu *c);
+static inline __attribute__((always_inline)) void rt_call(Cpu *c) {
+    uint64_t p = c->pc;
+    const DispatchCacheEntry *e = &c->dcache[(p >> 2) & (DCACHE - 1)];
+    if (__builtin_expect(e->addr == p, 1)) e->fn(c);
+    else rt_dispatch(c);
+}
+
 // ---- runtime services (runtime/*.c)
 void rt_dispatch(Cpu *c);                 // call function at c->pc
 RtJmp *rt_setjmp_site(Cpu *c, uint64_t ret);

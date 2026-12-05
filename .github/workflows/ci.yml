@@ -285,6 +285,7 @@ jobs:
             tools/test_recomplauncher.py
             tools/test_regpromote.py
             tools/test_save.py
+            tools/test_scratchpromote.py
             tools/test_settings.py
             tools/test_sw_water.py
             tools/test_updater.py

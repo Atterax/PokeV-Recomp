@@ -340,7 +340,11 @@ SI float simd_d2s(Cpu *c, double x) {
     x = fv_d(u);
     if (__builtin_expect(c->fpcr & FPCR_SLOW, 0)) {
         if ((c->fpcr & FPCR_FZ) && __builtin_fabs(x) < 0x1p-126 && x != 0) return fv_s((uint32_t)(u >> 63) << 31);
-        return simd_d2s_slow(c, x);
+        // FZ alone (round to nearest: how games run, Scarlet / Violet's job and physics threads) needs no rounding
+        // switch: below the smallest normal was flushed above (ARM's tininess, before rounding), and anything else
+        // rounds to a normal float. (Every FCVT of a thread under FZ went through the MXCSR switches: a frame's
+        // transform code 5x slower on a MainThread that picked FZ up.)
+        if (c->fpcr & FPCR_RM) return simd_d2s_slow(c, x);
     }
     return (float)x;
 }
