@@ -21,6 +21,7 @@
 // game's).
 #include "../rt.h"
 #include "../settings.h"
+#include "panim.h"
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -649,8 +650,10 @@ static void *clod_thread(void *unused) {
 // says which is in use: 1 on the field) of two tables of three {distance, distance^2, rate} - profile 0's 64 / 256 /
 // 576 and 8 / 16 / 24, profile 1's 24 / 32 / 40 and 32 / 46 / 60 m - and from +0xc8 the quota, four {count, slowest
 // rate}. Each game frame every distance there is set to the game's times the setting (its square times the square),
-// and every count to the game's times the setting; values the game wrote again (a new manager) are the game's own
-// again. Found with write watches on a person's rate and the job that carries it (2026-12-03).
+// and every count to the game's times the setting; each entry keeps the game's own value and what was written over it
+// (hle/panim.h): one the game wrote since (a new manager, a load that rewrites only some of them - f_7001748ba8 writes
+// a profile's tables and the quota in separate steps, 12 distances and 4 counts) is the game's own again, the others
+// are left as they are. Found with write watches on a person's rate and the job that carries it (2026-12-03).
 // LARECOMP_PEOPLE_ANIM=<n> overrides the setting (1: the game's); LARECOMP_PEOPLE_ANIM_LOG=1 logs each second how
 // many people's updates ran at each rate.
 #define PANIM_GLOBAL 0x473af30ull     // main + : -> the characters' animation rate manager
@@ -658,21 +661,9 @@ static void *clod_thread(void *unused) {
 #define PANIM_TABLES 0x38             // 4 tables x 3 entries of {float distance, float distance^2, int rate}
 #define PANIM_QUOTA  0xc8             // 4 x {int count, int rate}: how many people may be at most that rate a frame
 #define PANIM_JOB    0x7001ea6880ull  // f_: a person's rate callback (hooked only to count, LARECOMP_PEOPLE_ANIM_LOG)
-typedef struct { float d, d2; int rate; } AnimStep;
 static int people_anim_mul(void) {
     static int env = -2;
     return mul_of("LARECOMP_PEOPLE_ANIM", &env, g_settings.people_anim_distance);
-}
-static bool panim_tables_ok(volatile const AnimStep *t, volatile const int *q) {
-    for (int i = 0; i < 4; i++)
-        for (int j = 0; j < 3; j++) {
-            volatile const AnimStep *s = &t[3 * i + j];
-            float d = s->d, d2 = s->d2;
-            if (!(d > 0 && d < 10000 && fabsf(d2 - d * d) <= d * d * 0.001f && s->rate >= 0 && s->rate <= 60)) return false;
-            if (j && !(d > t[3 * i + j - 1].d)) return false;
-        }
-    for (int i = 0; i < 4; i++) if (q[2 * i] < 0 || q[2 * i] > 4096 || q[2 * i + 1] < 0 || q[2 * i + 1] > 60) return false;
-    return true;
 }
 static _Atomic unsigned panim_rates[8];
 static void panim_job(Cpu *c) {
@@ -682,10 +673,7 @@ static void panim_job(Cpu *c) {
     dispatch_lookup(PANIM_JOB)(c);
 }
 static void people_anim(Module *m) {
-    static uint64_t mgr;    // the manager written to
-    static float game[12];  // its own distances
-    static int gq[8];       // its own quota
-    static float wrote = 1; // the factor on them now
+    static PanimState st;   // the manager written to, each entry's own value and what was written (panim.h)
     static int logged = -1, logn = -2;
     if (logn == -2) logn = getenv("LARECOMP_PEOPLE_ANIM_LOG") ? 0 : -1;  // (the counting hook: rt_sv_anim_boot)
     if (logn >= 0 && ++logn % 60 == 0) {
@@ -700,29 +688,17 @@ static void people_anim(Module *m) {
     volatile AnimStep *t = (volatile AnimStep *)(uintptr_t)(p + PANIM_TABLES);
     volatile int *q = (volatile int *)(uintptr_t)(p + PANIM_QUOTA);
     int n = people_anim_mul();
-    bool ours = p == mgr;
-    for (int i = 0; i < 12 && ours; i++) ours = t[i].d == game[i] * wrote && t[i].d2 == game[i] * wrote * game[i] * wrote;
-    for (int i = 0; i < 4 && ours; i++) ours = q[2 * i] == gq[2 * i] * (int)wrote && q[2 * i + 1] == gq[2 * i + 1];
-    if (!ours) {  // (a new manager, or the game set its values again: those are the game's)
-        if (!panim_tables_ok(t, q)) return;
-        mgr = p, wrote = 1, logged = -1;
-        for (int i = 0; i < 12; i++) game[i] = t[i].d;
-        for (int i = 0; i < 8; i++) gq[i] = q[i];
-    }
-    if (wrote != (float)n) {
-        for (int i = 0; i < 12; i++) {
-            float d = game[i] * (float)n;
-            t[i].d = d, t[i].d2 = d * d;
-        }
-        for (int i = 0; i < 4; i++) q[2 * i] = gq[2 * i] * n;
-        wrote = (float)n;
-    }
+    int r = panim_apply(&st, p, t, q, n);
+    if (!(r & PANIM_ACTIVE)) { logged = -1; return; }
+    if (r & (PANIM_NEW | PANIM_ADOPT)) logged = -1;  // (the game's own values are new: said again)
     if (logged != n) {
         logged = n;
+        const float *game = st.game;
+        const int *gq = st.gq;
         LOG("[npc] far people animation: on the field full rate within %g / %g m, slower past %g / %g / %g m (the game's: "
             "%g / %g / %g m); at full rate %d people at once, then %d at rate %d, %d at %d, %d at %d (the game's: %d / %d / %d "
             "/ %d)\n", game[6] * n, game[9] * n, game[6] * n, game[7] * n, game[8] * n, game[6], game[7], game[8], gq[0] * n,
-            gq[2] * n, gq[3], gq[4] * n, gq[5], gq[6] * n, gq[7], gq[0], gq[2], gq[4], gq[6]);
+            gq[1] * n, q[3], gq[2] * n, q[5], gq[3] * n, q[7], gq[0], gq[1], gq[2], gq[3]);
     }
 }
 
