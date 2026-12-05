@@ -26,6 +26,8 @@ typedef struct {
     double fps;
     bool locked, main_slips, no_short;
     bool phase_moved;  // a brief lock leaves the plain timer at another phase: its short frames are that phase's luck
+    double ready_ms;   // the image ready (the GPU done) 0.5 ms + 0 to this after the present timer (0: 2)
+    bool busy;         // after each load 300 frames of 25-45 ms work (a fast travel's arrival: images off the beat)
 } Case;
 
 static const Case cases[] = {
@@ -44,6 +46,8 @@ static const Case cases[] = {
     {"VRR up to 144 Hz, its mode saying 60", VRR, 144, 60, 0, 0, 0, false, false, false},
     {"immediate, 60 Hz", IMMEDIATE, 60, 60, 0, 0, 0, false, false, false},
     {"120 Hz, its mode saying 60", FIXED, 120, 60, 0, 0, 0, false, false, false, true},
+    // (a player's route, 2026-12-04: the lock turned off as "VRR" on a fixed 60 Hz display after a fast travel)
+    {"60 Hz, GPU done 0.5-12 ms, busy after loads", FIXED, 60.012, 60, 6, 0, -1, true, true, false, false, 12, true},
 };
 #define NCASES (int)(sizeof cases / sizeof cases[0])
 
@@ -67,6 +71,10 @@ static Result run(const Case *c, bool lock) {
         double work = 4e6 + rnd() * 20e6;
         if (c->hitches && f % (FRAMES / c->hitches) == FRAMES / c->hitches / 2) work = 45e6;
         if (c->hitches && f % (FRAMES / c->hitches) == FRAMES / c->hitches / 4) work = 400e6;  // (a load)
+        if (c->busy && c->hitches) {
+            int since_load = f % (FRAMES / c->hitches) - FRAMES / c->hitches / 4;
+            if (since_load > 0 && since_load <= 300) work = 25e6 + rnd() * 20e6;
+        }
         t += (uint64_t)work;
         // ---- objects.c present_pace, interval 2
         uint64_t period = 33333334ull, now = t;
@@ -75,7 +83,7 @@ static Result run(const Case *c, bool lock) {
         else { next = now; if (lock) plock_rephase(); }
         next += period;
         // ---- the present and the display
-        double present = (double)t + 0.5e6 + rnd() * 2e6, shown;
+        double present = (double)t + 0.5e6 + rnd() * (c->ready_ms > 0 ? c->ready_ms : 2) * 1e6, shown;
         if (c->kind == FIXED) shown = phase0 + ceil((present + 0.2e6 - phase0) / vsync) * vsync;
         else if (c->kind == VRR) shown = fmax(present + 0.2e6, last_shown + vsync);
         else shown = present + 0.1e6;
