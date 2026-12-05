@@ -51,6 +51,7 @@
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_ready;  // the layer holds this run's file
+static char g_staged_file[1024];  // tracked so ngr_clear() can remove it on disable
 
 bool ngr_active(void) {
     if (nxe_profile() != NXE_NPLN_REFERENCE || !net_is_enabled() || !nxe_network_active()) return false;
@@ -114,11 +115,13 @@ bool ngr_prepare_layer(const char *root, char *layer_out, size_t cap) {
     }
     if (ok) {
         snprintf(layer_out, cap, "%s", layer);
+        snprintf(g_staged_file, sizeof g_staged_file, "%s", file);
         g_ready = true;
         LOG("[nextendo-exp] gRPC roots: network-config CA (%zu bytes) offered as %s through %s; no built-in certificate "
             "changed, verification unchanged\n", strlen(pem), NGR_GUEST_PATH, NGR_ENV_NAME);
     } else {
         remove_own_file(file);
+        g_staged_file[0] = 0;
         LOG("[nextendo-exp] gRPC roots: the CA file could not be prepared; the game's own lookup runs as before\n");
     }
     if (pem) free(pem);
@@ -126,8 +129,19 @@ bool ngr_prepare_layer(const char *root, char *layer_out, size_t cap) {
     return ok;
 }
 
+void ngr_clear(void) {
+    pthread_mutex_lock(&g_lock);
+    g_ready = false;
+    if (g_staged_file[0]) {
+        remove_own_file(g_staged_file);
+        g_staged_file[0] = 0;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
 const char *ngr_getenv_value(const char *name) {
     if (!name || strcmp(name, NGR_ENV_NAME)) return NULL;
+    if (!ngr_active()) return NULL;
     pthread_mutex_lock(&g_lock);
     bool ready = g_ready;
     pthread_mutex_unlock(&g_lock);

@@ -1412,6 +1412,20 @@ static void bsd_handler(Service *s, IpcReq *req, IpcResp *resp) {
     put_fd(bs);
 }
 
+void net_bsd_shutdown_all(void) {
+#ifdef _WIN32
+    int how = SD_BOTH;
+#else
+    int how = SHUT_RDWR;
+#endif
+    pthread_mutex_lock(&g_bsd_lock);
+    for (int i = 0; i < MAX_BSD_FDS; i++) {
+        BsdSocket *bs = g_fds[i];
+        if (bs && !bs->ev && bs->sock != NET_BAD_SOCK) shutdown(bs->sock, how);
+    }
+    pthread_mutex_unlock(&g_bsd_lock);
+}
+
 SERVICE("bsd:u", bsd_u) { bsd_handler(s, req, resp); }
 SERVICE("bsd:s", bsd_s) { bsd_handler(s, req, resp); }
 SERVICE("bsdcfg", bsdcfg) {

@@ -5,6 +5,7 @@
 #include "net_common.h"
 #include "nextendo_id_token.h"
 #include "nextendo_experiment.h"
+#include "nextendo_grpc_roots.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <ctype.h>
@@ -416,11 +417,11 @@ static int fetch_network(NextendoAuthSession*s){HttpResponse r;JsonDoc d;if(!htt
     if(ok){size_t n=(size_t)(d.t[np].end-d.t[np].start);if(n>=sizeof s->npln_json)ok=0;else{memcpy(s->npln_json,d.s+d.t[np].start,n);s->npln_json[n]=0;}}
     http_response_free(&r);return ok;}
 
-static void *auth_worker(void*unused){(void)unused;char code[4096]={0};int cr=callback_wait(code,sizeof code);pthread_mutex_lock(&g.lock);net_sock_t ls=g.listener;g.listener=NET_BAD_SOCK;if(ls!=NET_BAD_SOCK)AUTH_CLOSE(ls);if(g.cancel){g.status=NEXTENDO_AUTH_CANCELLED;pthread_mutex_unlock(&g.lock);goto done;}if(cr==-2){set_error_locked("Authorization was denied or cancelled in the browser");pthread_mutex_unlock(&g.lock);goto done;}if(cr!=1){set_error_locked(cr==0?"Authorization callback timed out or was invalid":"Authorization was cancelled");pthread_mutex_unlock(&g.lock);goto done;}g.status=NEXTENDO_AUTH_EXCHANGING;pthread_mutex_unlock(&g.lock);
-    NextendoAuthSession s;memset(&s,0,sizeof s);char token_error[256]={0};if(!token_exchange(code,&s,token_error,sizeof token_error)){pthread_mutex_lock(&g.lock);set_error_locked(token_error);pthread_mutex_unlock(&g.lock);goto fail;}
-    pthread_mutex_lock(&g.lock);if(g.cancel){g.status=NEXTENDO_AUTH_CANCELLED;pthread_mutex_unlock(&g.lock);goto fail;}g.status=NEXTENDO_AUTH_FETCHING_PROFILE;pthread_mutex_unlock(&g.lock);
-    {char diag[256]="Nextendo profile or network configuration was incomplete";if(!fetch_profile(&s)||fetch_nex_token(&s,diag,sizeof diag)!=1||!fetch_network(&s)){pthread_mutex_lock(&g.lock);set_error_locked(diag);pthread_mutex_unlock(&g.lock);goto fail;}}
-    s.config_valid=1;pthread_mutex_lock(&g.lock);if(g.cancel){g.status=NEXTENDO_AUTH_CANCELLED;pthread_mutex_unlock(&g.lock);goto fail;}nextendo_auth_secure_clear(&g.session,sizeof g.session);memcpy(&g.session,&s,sizeof s);g.status=NEXTENDO_AUTH_READY;g.error[0]=0;pthread_mutex_unlock(&g.lock);
+static void *auth_worker(void*unused){(void)unused;char code[4096]={0};int cr=callback_wait(code,sizeof code);pthread_mutex_lock(&g.lock);net_sock_t ls=g.listener;g.listener=NET_BAD_SOCK;if(ls!=NET_BAD_SOCK)AUTH_CLOSE(ls);if(g.cancel||!net_is_enabled()){if(g.status!=NEXTENDO_AUTH_IDLE)g.status=NEXTENDO_AUTH_CANCELLED;pthread_mutex_unlock(&g.lock);goto done;}if(cr==-2){set_error_locked("Authorization was denied or cancelled in the browser");pthread_mutex_unlock(&g.lock);goto done;}if(cr!=1){set_error_locked(cr==0?"Authorization callback timed out or was invalid":"Authorization was cancelled");pthread_mutex_unlock(&g.lock);goto done;}g.status=NEXTENDO_AUTH_EXCHANGING;pthread_mutex_unlock(&g.lock);
+    NextendoAuthSession s;memset(&s,0,sizeof s);char token_error[256]={0};if(!token_exchange(code,&s,token_error,sizeof token_error)){pthread_mutex_lock(&g.lock);if(!g.cancel&&net_is_enabled())set_error_locked(token_error);pthread_mutex_unlock(&g.lock);goto fail;}
+    pthread_mutex_lock(&g.lock);if(g.cancel||!net_is_enabled()){if(g.status!=NEXTENDO_AUTH_IDLE)g.status=NEXTENDO_AUTH_CANCELLED;pthread_mutex_unlock(&g.lock);goto fail;}g.status=NEXTENDO_AUTH_FETCHING_PROFILE;pthread_mutex_unlock(&g.lock);
+    {char diag[256]="Nextendo profile or network configuration was incomplete";if(!fetch_profile(&s)||fetch_nex_token(&s,diag,sizeof diag)!=1||!fetch_network(&s)){pthread_mutex_lock(&g.lock);if(!g.cancel&&net_is_enabled())set_error_locked(diag);pthread_mutex_unlock(&g.lock);goto fail;}}
+    s.config_valid=1;pthread_mutex_lock(&g.lock);if(g.cancel||!net_is_enabled()){if(g.status!=NEXTENDO_AUTH_IDLE)g.status=NEXTENDO_AUTH_CANCELLED;pthread_mutex_unlock(&g.lock);goto fail;}nextendo_auth_secure_clear(&g.session,sizeof g.session);memcpy(&g.session,&s,sizeof s);g.status=NEXTENDO_AUTH_READY;g.error[0]=0;pthread_mutex_unlock(&g.lock);
 fail: nextendo_auth_secure_clear(&s,sizeof s);
 done: nextendo_auth_secure_clear(code,sizeof code);pthread_mutex_lock(&g.lock);nextendo_auth_secure_clear(g.verifier,sizeof g.verifier);nextendo_auth_secure_clear(g.state,sizeof g.state);g.worker_running=0;pthread_mutex_unlock(&g.lock);return NULL;}
 #endif /* HAVE_OPENSSL */
@@ -444,7 +445,7 @@ void nextendo_auth_get_status(NextendoAuthSnapshot*out){if(!out)return;pthread_m
 int nextendo_auth_copy_session(NextendoAuthSession*out){if(!out)return 0;pthread_mutex_lock(&g.lock);int ok=g.status==NEXTENDO_AUTH_READY&&g.session.pid&&g.session.access_token[0]&&g.session.refresh_token[0]&&g.session.nex_token[0]&&g.session.config_valid;if(ok)memcpy(out,&g.session,sizeof *out);else memset(out,0,sizeof *out);pthread_mutex_unlock(&g.lock);return ok;}
 int nextendo_auth_copy_config(NextendoAuthSession*out){if(!out)return 0;pthread_mutex_lock(&g.lock);int ok=g.status==NEXTENDO_AUTH_READY&&g.session.config_valid;if(ok)memcpy(out,&g.session,sizeof *out);else memset(out,0,sizeof *out);pthread_mutex_unlock(&g.lock);return ok;}
 void nextendo_auth_cancel(void){pthread_mutex_lock(&g.lock);g.cancel=1;if(g.status==NEXTENDO_AUTH_WAITING_CALLBACK)g.status=NEXTENDO_AUTH_CANCELLED;pthread_mutex_unlock(&g.lock);}
-void nextendo_auth_signout(void){nextendo_auth_cancel();pthread_mutex_lock(&g.lock);if(g.listener!=NET_BAD_SOCK){AUTH_CLOSE(g.listener);g.listener=NET_BAD_SOCK;}nextendo_auth_secure_clear(&g.session,sizeof g.session);nextendo_auth_secure_clear(g.state,sizeof g.state);nextendo_auth_secure_clear(g.verifier,sizeof g.verifier);g.error[0]=0;g.status=NEXTENDO_AUTH_IDLE;pthread_mutex_unlock(&g.lock);nextendo_id_token_clear();nxe_clear_network();}
+void nextendo_auth_signout(void){nextendo_auth_cancel();pthread_mutex_lock(&g.lock);if(g.listener!=NET_BAD_SOCK){AUTH_CLOSE(g.listener);g.listener=NET_BAD_SOCK;}nextendo_auth_secure_clear(&g.session,sizeof g.session);nextendo_auth_secure_clear(g.state,sizeof g.state);nextendo_auth_secure_clear(g.verifier,sizeof g.verifier);g.error[0]=0;g.status=NEXTENDO_AUTH_IDLE;pthread_mutex_unlock(&g.lock);nextendo_id_token_clear();nxe_clear_network();ngr_clear();net_bsd_shutdown_all();}
 
 /* ---- launcher -> runtime handoff (same process) and renewal ------------------------------------------------------ */
 static void experiment_network(const NextendoAuthSession*s);
@@ -460,21 +461,24 @@ int nextendo_auth_refresh(void){
 #else
     static pthread_mutex_t once=PTHREAD_MUTEX_INITIALIZER;  /* one renewal at a time (acc may ask from several threads) */
     pthread_mutex_lock(&once);
-    NextendoAuthSession s;int ok=0,refused=0;
+    NextendoAuthSession s;memset(&s,0,sizeof s);int ok=0,refused=0;
+    if(!net_is_enabled()){nextendo_id_token_clear();goto out;}
     if(!nextendo_auth_copy_session(&s))goto out;
     uint64_t now=unix_seconds();
-    if(s.nex_expires_at>now+3600){ok=publish_locked_copy(&s);if(!ok)fprintf(stderr,"[nextendo] runtime store refused the session: %s\n",nextendo_id_token_last_reject());goto out;}  /* renewed by another caller, or acc pulling a session it never got */
+    if(s.nex_expires_at>now+3600){ok=net_is_enabled()&&publish_locked_copy(&s);if(!ok)fprintf(stderr,"[nextendo] runtime store refused the session: %s\n",nextendo_id_token_last_reject());goto out;}  /* renewed by another caller, or acc pulling a session it never got */
     if(s.access_expires_at<=now+60){int r=refresh_access(&s);if(r<0)refused=1;if(r!=1)goto out;}
     {char diag[256];int r=fetch_nex_token(&s,diag,sizeof diag);
      if(r==-1&&s.access_expires_at>now+60){int a=refresh_access(&s);if(a<0)refused=1;else if(a==1)r=fetch_nex_token(&s,diag,sizeof diag);}
      if(r==-1)refused=1;if(r!=1)goto out;}
+    if(!net_is_enabled()){nextendo_id_token_clear();goto out;}
     pthread_mutex_lock(&g.lock);
-    if(g.status==NEXTENDO_AUTH_READY&&g.session.pid==s.pid){
+    if(g.status==NEXTENDO_AUTH_READY&&g.session.pid==s.pid&&net_is_enabled()){
         memcpy(g.session.access_token,s.access_token,sizeof s.access_token);memcpy(g.session.refresh_token,s.refresh_token,sizeof s.refresh_token);
         memcpy(g.session.nex_token,s.nex_token,sizeof s.nex_token);g.session.access_expires_at=s.access_expires_at;g.session.nex_expires_at=s.nex_expires_at;ok=1;
     }
     pthread_mutex_unlock(&g.lock);
-    if(ok)ok=publish_locked_copy(&s);
+    if(ok&&net_is_enabled())ok=publish_locked_copy(&s);
+    else{ok=0;nextendo_id_token_clear();}
 out:
     if(refused){  /* revoked consent / expired refresh token: this run is signed out; the game sees no session */
         nextendo_auth_signout();
