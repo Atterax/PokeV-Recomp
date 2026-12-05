@@ -647,6 +647,9 @@ typedef struct {
     int nf;
     float ft[4096];
 } PcJob;
+// The vertex cache's state for the line (vulkan/exec.c vk_vcache_stats, set when the Vulkan backend loads; NULL on
+// Metal - a weak reference instead didn't link on macOS)
+void (*perfmon_vcache_stats)(char *out, size_t n, int frames);
 static void pc_line(PcJob *J) {
     double t = J->t, target_fps = J->target_fps, span = J->span;
     uint64_t gpu_ns = J->gpu_ns, render_ns = J->render_ns, game_ns = J->game_ns, now = J->now;
@@ -889,9 +892,11 @@ static void pc_line(PcJob *J) {
             }
         }
     }
+    char vcs[160] = "";  // (the vertex cache: exec.c)
+    if (perfmon_vcache_stats) perfmon_vcache_stats(vcs, sizeof vcs, nf);
     LOG("[pc] t=%.0f %.1f fps (median %.1f ms, 1%% low %.1f, worst %.0f ms, %d hitches) | per frame %.1f ms: GPU %.1f, render %.1f,"
-        " present thread %.1f -> limit: %s | threads ms/frame: %s | %s | %s\n", t, fps, median, p99 > 0 ? 1000.0 / p99 : 0, worst,
-        hitches, frame_ms, g, r, m, lim, thr[0] ? thr : "-", mach, cam);
+        " present thread %.1f -> limit: %s | threads ms/frame: %s | %s | %s | %s\n", t, fps, median, p99 > 0 ? 1000.0 / p99 : 0,
+        worst, hitches, frame_ms, g, r, m, lim, thr[0] ? thr : "-", mach, cam, vcs[0] ? vcs : "vcache -");
 }
 static PcJob pc_job;
 static pthread_mutex_t pc_mu = PTHREAD_MUTEX_INITIALIZER;
