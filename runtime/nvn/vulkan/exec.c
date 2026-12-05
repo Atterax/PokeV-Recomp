@@ -1132,6 +1132,7 @@ uint64_t renderer_shader_builds(void) {
 }
 
 static void *worker(void *a) {
+    { extern void plat_thread_name(const char *); plat_thread_name("pipeline build"); }  // (the "[pc]" log line's busiest threads)
     int me = (int)(intptr_t)a;
     for (;;) {
         pthread_mutex_lock(&jobs_lock);
@@ -1161,6 +1162,7 @@ static Job *tjobs_head, *tjobs_tail;
 static pthread_mutex_t tjobs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t tjobs_cond = PTHREAD_COND_INITIALIZER;
 static void *translator(void *a) {
+    { extern void plat_thread_name(const char *); plat_thread_name("shader translate"); }  // (the "[pc]" log line's busiest threads)
     (void)a;
     for (;;) {
         pthread_mutex_lock(&tjobs_lock);
@@ -10529,6 +10531,8 @@ static void gtao_before_lighting(Prog *pr) {
     TexBackend *db = de->tex->backend;
     if (!dv || !db) return;
     const float *c = (const float *)(uintptr_t)cam->addr;
+    extern void perfmon_set_camera(const float *pos, uint64_t frame);  // (the "[pc]" log line's camera: where it was)
+    perfmon_set_camera(c + 19 * 4, frame);
     float *pc = gtao.pc;
     memcpy(pc, c + 12 * 4, 16 * sizeof(float));  // m0..m3
     memcpy(pc + 16, c + 19 * 4, 4 * sizeof(float));  // cam
@@ -12134,6 +12138,7 @@ static bool sw_async_op_ok(const CmdRec *r) {
 
 #include "../../platform.h"
 static void *sw_thread(void *arg) {
+    { extern void plat_thread_name(const char *); plat_thread_name("shadow worker"); }  // (the "[pc]" log line's busiest threads)
     int w = (int)(intptr_t)arg;
     plat_thread_perf_core(PLAT_PERF_RENDER);
     extern void rq_helper_thread(void);
