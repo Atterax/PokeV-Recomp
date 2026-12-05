@@ -38,7 +38,7 @@ static void both(size_t n, const char *f, const char *sig, ...) {
 int main(void) {
     const char *s = "hello", *e = "";
     both(64, "%d %i %u %x %X %o", "wwwwww", -5, 7, -1, 255, 255, 8);
-    both(64, "%s|%s|%c|%%|%5s|%-5s|%.2s|%5.1s", "pppwpppp", s, e, 'Z', s, s, s, s);
+    both(64, "%s|%s|%c|%%|%5s|%-5s|%.2s|%5.1s", "ppwpppp", s, e, 'Z', s, s, s, s);
     both(64, "%ld %lld %zu %hd %hhd %hu %hhu", "llllwww", -1LL, -2LL, 3LL, -4, -5, 6, 7);
     both(64, "%f %e %g %E %G %F", "dddddd", 3.14159, 1234.5, 0.0001, 1e10, 1e-10, 2.5);
     both(64, "%.2f %8.3f %-8.1f| %+d % d %05d %#x %#o", "dddwwwww", 2.675, 3.14159, 2.5, 5, 5, 42, 255, 8);
