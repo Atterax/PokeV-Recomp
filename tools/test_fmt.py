@@ -31,14 +31,15 @@ with tempfile.TemporaryDirectory() as directory:
     (d / 'rt_stub.h').write_text(stub.group(1) + '\n', encoding='utf-8')
     (d / 'fmt_copy.c').write_text(source.replace('#include "../rt.h"', '#include "rt_stub.h"'), encoding='utf-8')
     exe = d / ('test_fmt.exe' if os.name == 'nt' else 'test_fmt')
-    subprocess.run(shlex.split(os.environ.get('CC', 'clang')) + ['-O1', '-w', f'-I{d}', '-o', str(exe),
+    subprocess.run(shlex.split(os.environ.get('CC', 'clang')) + ['-std=gnu11', '-O1', '-w', f'-I{d}', '-o', str(exe),
                    str(ROOT / 'tools/test_fmt.c')], check=True, cwd=d)
-    run = subprocess.run([str(exe)], capture_output=True, text=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('LARECOMP_')}  # (fmt.c reads LARECOMP_FMT*)
+    run = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
 
 out = run.stdout + run.stderr
 m = re.search(r'^fmt: (\d+) cases, (\d+) differences, (\d+) fallbacks$', out, re.M)
 if not m:
-    sys.exit('test_fmt: no result line\n' + out)
+    sys.exit(f'test_fmt: no result line (exit status {run.returncode}, {len(out)} bytes of output)\n' + out)
 cases, diffs, fallbacks = map(int, m.groups())
 problems = []
 if run.returncode != 0:
