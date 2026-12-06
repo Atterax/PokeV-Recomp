@@ -2683,7 +2683,9 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
 
     static int runs;  // (test: =once - only the first time, so a "Title screen" reboot lands on the start screen)
     const char *ap = getenv("LARECOMP_LAUNCHER_AUTOPLAY");
-    if (ap && status.empty() && !(runs && !strcmp(ap, "once"))) play = true;  // (test: PLAY at once)
+    if (ap && status.empty() && !(runs && !strcmp(ap, "once")) &&
+        !updater_is_recovery_blocked() && nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_ALLOWED)
+        play = true;  // (test: PLAY at once, still subject to recovery and Nextendo launch gates)
     runs++;
     if (const char *t = getenv("LARECOMP_LAUNCHER_EXTRACT")) {  // (test) <folder>: set the game files up, log, exit
         g_src = t;
@@ -3148,6 +3150,9 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                     if (play_save_t) chip(dl, cx, ty, IC_SAVE, std::string(TR("Save from ", "Save de ")) + fmt_time(play_save_t));
                     ty += 34 + 34;
                     bool rec_blocked = updater_is_recovery_blocked();
+                    NextendoLaunchBlock online_block = nextendo_auth_check_launch_gate();
+                    bool online_blocked = online_block != NEXTENDO_LAUNCH_ALLOWED;
+                    bool launch_blocked = rec_blocked || online_blocked;
                     if (rec_blocked) {
                         UpdaterSnapshot rs = updater_get_snapshot();
                         float bh = 112;
@@ -3162,9 +3167,46 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                                              "Uma atualização interrompida deixou esta instalação incompleta. Restaure .PokeV-Recomp.update.bak ou reinstale."));
                         text(dl, F_BODY, 14, x + 20, ty + 24, C_TEXT, rmsg.c_str(), w - 40);
                         ty += bh + 10;
+                    } else if (online_blocked) {
+                        const char *otitle = online_block == NEXTENDO_LAUNCH_AUTH_IN_PROGRESS
+                            ? TR("NEXTENDO SIGN-IN IN PROGRESS · PLAY WAITING",
+                                 "LOGIN NEXTENDO EM ANDAMENTO · AGUARDE PARA JOGAR")
+                            : online_block == NEXTENDO_LAUNCH_PROFILE_INCOMPATIBLE
+                            ? TR("NEXTENDO ONLINE PROFILE INCOMPATIBLE · PLAY DISABLED",
+                                 "PERFIL NEXTENDO ONLINE INCOMPATÍVEL · JOGAR DESATIVADO")
+                            : online_block == NEXTENDO_LAUNCH_CONFIG_INCOMPLETE
+                            ? TR("NEXTENDO SESSION INCOMPLETE · SIGN IN AGAIN",
+                                 "SESSÃO NEXTENDO INCOMPLETA · FAÇA LOGIN NOVAMENTE")
+                            : TR("NEXTENDO ONLINE ENABLED · SIGN IN REQUIRED",
+                                 "NEXTENDO ONLINE ATIVADO · LOGIN NECESSÁRIO");
+                        const char *omsg = online_block == NEXTENDO_LAUNCH_AUTH_IN_PROGRESS
+                            ? TR("Wait for Nextendo sign-in to finish before starting the game, or turn Nextendo Online OFF to play offline.",
+                                 "Aguarde o login do Nextendo terminar antes de iniciar o jogo, ou desative o Nextendo Online para jogar offline.")
+                            : online_block == NEXTENDO_LAUNCH_PROFILE_INCOMPATIBLE
+                            ? TR("LARECOMP_NEXTENDO_EXPERIMENT overrides the profile away from npln-reference. Clear the override or turn Online OFF.",
+                                 "LARECOMP_NEXTENDO_EXPERIMENT sobrescreveu o perfil fora de npln-reference. Remova o override ou desative o Online.")
+                            : TR("Sign in on the Online tab so the game receives your session and TLS roots, or turn Nextendo Online OFF to play offline.",
+                                 "Faça login na aba Online para o jogo receber sua sessão e certificados TLS, ou desative o Nextendo Online para jogar offline.");
+                        float bh = 122;
+                        panel(dl, x, ty - 12, w, bh);
+                        dl->AddRect(P(x, ty - 12), P(x + w, ty - 12 + bh), IM_COL32(255, 196, 86, 185), 14 * g_s, 0, 1.5f * g_s);
+                        text(dl, F_LABEL, 14, x + 20, ty, C_GOLD_HI, otitle);
+                        text(dl, F_BODY, 13.5f, x + 20, ty + 22, C_TEXT, omsg, w - 40);
+                        if (button("##go_online_tab", TR("Open Online tab", "Abrir aba Online"), x + 20, ty + 66, 180, 34, BTN_SECONDARY))
+                            g_tab = TAB_ONLINE;
+                        if (button("##play_offline_off", TR("Turn Online OFF (play offline)", "Desligar Online (jogar offline)"),
+                                   x + 212, ty + 66, 250, 34, BTN_SECONDARY)) {
+                            g_settings.net_enabled = false;
+                            nextendo_auth_signout();
+                            settings_save();
+                            online_block = NEXTENDO_LAUNCH_ALLOWED;
+                            online_blocked = false;
+                            launch_blocked = rec_blocked;
+                        }
+                        ty += bh + 10;
                     }
-                    bool pressed = button("##play", TR("PLAY", "JOGAR"), x, ty, 0, 68, BTN_PRIMARY, !rec_blocked, IC_PLAY, F_BTN, 26);
-                    if (g_focus_play && !rec_blocked) ImGui::SetKeyboardFocusHere(-1), g_focus_play = false;
+                    bool pressed = button("##play", TR("PLAY", "JOGAR"), x, ty, 0, 68, BTN_PRIMARY, !launch_blocked, IC_PLAY, F_BTN, 26);
+                    if (g_focus_play && !launch_blocked) ImGui::SetKeyboardFocusHere(-1), g_focus_play = false;
                     float pw = ImGui::GetItemRectSize().x / g_s;
                     if (button("##chg", TR("Change game folder", "Trocar pasta do jogo"), x + pw + 14, ty + 8, 0, 52, BTN_SECONDARY,
                                true, IC_FOLDER)) {
@@ -3189,18 +3231,24 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                     }
                     party_icons_kick();
                     party_panel(dl, x, ty + 68 + 34, w);
-                    if (rec_blocked) {
+                    if (launch_blocked) {
                         pressed = false;
                         g_play_pending = false;
-                        bar = {C_RED, TR("Update recovery required — Play disabled",
-                                         "Recuperação de atualização necessária — Jogar desativado")};
+                        bar = rec_blocked
+                            ? Status{C_RED, TR("Update recovery required — Play disabled",
+                                               "Recuperação de atualização necessária — Jogar desativado")}
+                            : Status{C_GOLD, online_block == NEXTENDO_LAUNCH_AUTH_IN_PROGRESS
+                                                 ? TR("Nextendo sign-in in progress — Play waiting",
+                                                      "Login Nextendo em andamento — aguardando")
+                                                 : TR("Nextendo Online enabled — sign in or turn Online OFF to play",
+                                                      "Nextendo Online ativado — faça login ou desligue o Online para jogar")};
                     }
-                    if (!rec_blocked && g_play_pending) pressed = true, g_play_pending = false;
+                    if (!launch_blocked && g_play_pending) pressed = true, g_play_pending = false;
                     // (a settings file from before the recommendation that already holds it: nothing to offer)
                     if (g_settings.video_rec == VREC_ASK && g_video_rec.known && settings_video_matches_recommended())
                         g_settings.video_rec = VREC_DONE, settings_save();
                     bool offer_video = g_settings.video_rec == VREC_ASK && g_video_rec.known;
-                    if (pressed) {  // first PLAY ever: this PC's video settings, the aspect ratio question, how to reach our menu
+                    if (pressed && !launch_blocked) {  // first PLAY ever: this PC's video settings, the aspect ratio question, how to reach our menu
                         if (offer_video) ImGui::OpenPopup("##videorec");
                         else if (!g_settings.aspect_asked) ImGui::OpenPopup("##aspect");
                         else if (!g_settings.menu_tip_seen) ImGui::OpenPopup("##menutip");
@@ -3211,13 +3259,13 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                     if (video_prompt(s)) {
                         if (!g_settings.aspect_asked) ImGui::OpenPopup("##aspect");
                         else if (!g_settings.menu_tip_seen) ImGui::OpenPopup("##menutip");
-                        else play = true;
+                        else if (!launch_blocked) play = true;
                     }
                     if (aspect_prompt(s)) {
-                        if (g_settings.menu_tip_seen) play = true;
+                        if (g_settings.menu_tip_seen) { if (!launch_blocked) play = true; }
                         else ImGui::OpenPopup("##menutip");
                     }
-                    if (menu_tip(s)) play = true;
+                    if (menu_tip(s) && !launch_blocked) play = true;
                 }
             }
 
@@ -4571,6 +4619,10 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
             ImGui::PopStyleColor();
             osk_draw(g_font_menu, s * 0.7f);  // (a text field activated with the controller)
             typed_before = ui_text_busy();
+            // Final launch gate: no indirect path (popups, g_play_pending, autoplay) can exit launcher_run() in an
+            // incompatible Nextendo Online state or during update recovery.
+            if (play && (updater_is_recovery_blocked() || nextendo_auth_check_launch_gate() != NEXTENDO_LAUNCH_ALLOWED))
+                play = false;
 
             ImGui::Render();
 #ifdef __APPLE__

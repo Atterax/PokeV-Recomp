@@ -74,6 +74,23 @@ void nextendo_auth_attach_runtime(void);
 /* One line on stderr: the launcher's sign-in status and a generic reason (no PID, name or token). */
 void nextendo_auth_log_status(const char *where);
 
+/* Reason why the launcher must block starting the game while Nextendo Online is enabled. */
+typedef enum NextendoLaunchBlock {
+    NEXTENDO_LAUNCH_ALLOWED = 0,
+    NEXTENDO_LAUNCH_AUTH_IN_PROGRESS = 1,     /* OAuth callback, token exchange, or profile fetch running */
+    NEXTENDO_LAUNCH_SIGNIN_REQUIRED = 2,      /* idle, cancelled, or failed while Online is ON */
+    NEXTENDO_LAUNCH_PROFILE_INCOMPATIBLE = 3, /* READY, but effective profile is not npln-reference (e.g. env=off) */
+    NEXTENDO_LAUNCH_CONFIG_INCOMPLETE = 4     /* READY, but session/hosts/CA required for boot are incomplete */
+} NextendoLaunchBlock;
+
+/* Pure decision helper (unit-testable without global state). Offline (net_enabled == 0) is always allowed. */
+NextendoLaunchBlock nextendo_auth_launch_block_reason(int net_enabled,
+                                                      NextendoAuthStatus status,
+                                                      int profile_compatible,
+                                                      int session_complete);
+/* Live launcher gate: evaluates net_is_enabled(), nxe_profile(), auth status, and session/CA completeness. */
+NextendoLaunchBlock nextendo_auth_check_launch_gate(void);
+
 #ifdef __cplusplus
 }
 #endif
