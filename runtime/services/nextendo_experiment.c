@@ -1,6 +1,7 @@
 // Opt-in Nextendo experiment (nextendo_experiment.h): candidate id_token envelopes and routing. Independent
 // implementation; MKWMP (GPL-3.0) and Nextendo's PolyForm repositories were read for protocol facts only.
 #include "nextendo_experiment.h"
+#include "net_common.h"
 
 #include <ctype.h>
 #include <pthread.h>
@@ -25,12 +26,15 @@ NxeProfile nxe_profile_from_name(const char *name) {
 }
 
 NxeProfile nxe_profile(void) {
+    if (!net_is_enabled()) return NXE_OFF;
     const char *e = getenv("LARECOMP_NEXTENDO_EXPERIMENT");
+    if (!e || !*e) return NXE_NPLN_REFERENCE;
+    if (!strcmp(e, "off")) return NXE_OFF;
     NxeProfile p = nxe_profile_from_name(e);
     static int warned;
-    if (e && *e && p == NXE_OFF && !warned) {
+    if (p == NXE_OFF && !warned) {
         warned = 1;
-        fprintf(stderr, "[nextendo-exp] unknown profile (known: npln-reference, mkwmp-envelope, nnex-tv): experiment off\n");
+        fprintf(stderr, "[nextendo-exp] unknown profile (known: npln-reference, mkwmp-envelope, nnex-tv, off): experiment off\n");
     }
     return p;
 }

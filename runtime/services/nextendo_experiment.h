@@ -1,6 +1,7 @@
-// Opt-in experiment: candidate BAAS id_token envelopes and Nextendo network routing for Scarlet/Violet, to find
-// out what Nextendo's NPLN service accepts. OFF unless LARECOMP_NEXTENDO_EXPERIMENT names a profile; off, nothing
-// here changes acc, DNS or TLS (acc keeps answering 0xca7c).
+// Opt-in experiment: candidate BAAS id_token envelopes and Nextendo network routing for Scarlet/Violet.
+// Controlled by net_enabled (the Launcher's Enable Nextendo Online BETA toggle): OFF -> NXE_OFF regardless of
+// environment; ON -> NXE_NPLN_REFERENCE by default, unless LARECOMP_NEXTENDO_EXPERIMENT overrides it ("off",
+// "npln-reference", "mkwmp-envelope", "nnex-tv"). Off, nothing here changes acc, DNS or TLS.
 //
 // Evidence (docs/investigations/NEXTENDO_BAAS_AUTH_BLOCKER.md, "Candidate harness"):
 //   - MKWMP v1.5.0 (GPL-3.0; facts only, no code): its mod gives Mario Kart World a JWT {"alg":"RS256","typ":"JWT"}
@@ -30,7 +31,7 @@ typedef enum NxeProfile {
     NXE_NPLN_REFERENCE,
 } NxeProfile;
 
-NxeProfile nxe_profile(void);                 // from LARECOMP_NEXTENDO_EXPERIMENT (unknown name: OFF, logged once)
+NxeProfile nxe_profile(void);                 // NXE_OFF when !net_is_enabled(); else NXE_NPLN_REFERENCE or LARECOMP_NEXTENDO_EXPERIMENT override
 NxeProfile nxe_profile_from_name(const char *name);
 const char *nxe_profile_name(NxeProfile p);
 
