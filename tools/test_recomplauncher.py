@@ -124,6 +124,39 @@ def test_packaging_and_readme():
         text = (ROOT / readme).read_text(encoding="utf-8")
         assert "https://recomplauncher.com/assets/press/launcher/badge-light.svg" in text
         assert "https://recomplauncher.com/assets/press/launcher/badge-dark.svg" in text
+        # (the game's own catalog page, not the homepage: id "pokev-recomp" in recomplauncher.com/pc-catalog-web.json)
+        assert re.search(r'<a href="https://recomplauncher\.com/game/pokev-recomp"><picture>', text), readme
+
+
+def test_verified_copies_ids():
+    """Verified Copies (issue #98): the game input names Scarlet's and Violet's title IDs, the same ones the importer
+    (tools/zaimport/ZaImportLogic.cs SupportedGames, the one source of truth) sets up. No dumps (no verifiable CRC32s
+    for Switch packages) and no nup_build_id (one build only, and never read from an NSP/XCI)."""
+    data = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
+    game = {x["id"]: x for x in data["inputs"]}["game"]
+    assert set(game["check"]) == {"ids"}, game["check"]
+    assert "dumps" not in game and "nup_build_id" not in game["check"]
+    ids = game["check"]["ids"]
+    assert len(ids) == len(set(ids)) == 2
+    assert all(re.fullmatch(r"[0-9A-F]{16}", i) for i in ids), ids  # (the schema's pattern is looser: 3-16 chars)
+
+    cs = (ROOT / "tools/zaimport/ZaImportLogic.cs").read_text(encoding="utf-8")
+    # (comments out first: a commented-out `new(0x..., "name")` is no longer a supported game. A string literal is
+    # matched first and kept, so a "//" inside one - a URL, say - is not taken for a comment)
+    cs = re.sub(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|/\*.*?\*/',
+                lambda m: m.group(0) if m.group(0)[0] == '"' else " ", cs, flags=re.S)
+    supported = {name: f"{int(h, 16):016X}"
+                 for h, name in re.findall(r'new\(\s*0x([0-9A-Fa-f]+)\s*,\s*"([^"]+)"\s*\)', cs)}
+    assert len(supported) >= 4, supported  # (the pattern still finds the table)
+    sv = {supported["Pokémon Violet"], supported["Pokémon Scarlet"]}
+    assert set(ids) == sv, f"manifest {sorted(ids)} vs importer {sorted(sv)}"
+    for other in ("Pokémon Legends Z-A", "Pokémon Legends Arceus"):
+        assert supported[other] not in ids
+
+    # the update and DLC rows and the keys stay unchecked (the base game's check is the only one)
+    for x in data["inputs"]:
+        if x["id"] != "game":
+            assert "check" not in x and "dumps" not in x, x["id"]
 
 
 def test_runtime_cli_and_env_helpers():
@@ -723,6 +756,7 @@ if __name__ == "__main__":
     test_manifest_and_schema()
     test_settings_match_za_default_and_settings_c()
     test_packaging_and_readme()
+    test_verified_copies_ids()
     test_runtime_cli_and_env_helpers()
     test_path_overlap_guard()
     test_aoc_cleanup_and_save_preservation()
