@@ -124,6 +124,8 @@ def test_packaging_and_readme():
         text = (ROOT / readme).read_text(encoding="utf-8")
         assert "https://recomplauncher.com/assets/press/launcher/badge-light.svg" in text
         assert "https://recomplauncher.com/assets/press/launcher/badge-dark.svg" in text
+        # (the game's own catalog page, not the homepage: id "pokev-recomp" in recomplauncher.com/pc-catalog-web.json)
+        assert re.search(r'<a href="https://recomplauncher\.com/game/pokev-recomp"><picture>', text), readme
 
 
 def test_verified_copies_ids():
