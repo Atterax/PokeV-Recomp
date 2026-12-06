@@ -141,6 +141,10 @@ def test_verified_copies_ids():
     assert all(re.fullmatch(r"[0-9A-F]{16}", i) for i in ids), ids  # (the schema's pattern is looser: 3-16 chars)
 
     cs = (ROOT / "tools/zaimport/ZaImportLogic.cs").read_text(encoding="utf-8")
+    # (comments out first: a commented-out `new(0x..., "name")` is no longer a supported game. A string literal is
+    # matched first and kept, so a "//" inside one - a URL, say - is not taken for a comment)
+    cs = re.sub(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|/\*.*?\*/',
+                lambda m: m.group(0) if m.group(0)[0] == '"' else " ", cs, flags=re.S)
     supported = {name: f"{int(h, 16):016X}"
                  for h, name in re.findall(r'new\(\s*0x([0-9A-Fa-f]+)\s*,\s*"([^"]+)"\s*\)', cs)}
     assert len(supported) >= 4, supported  # (the pattern still finds the table)
