@@ -509,6 +509,28 @@ void nextendo_auth_log_status(const char *where){
     if(!p)fprintf(stderr,"; game token %s",exp>now+3600?"valid (>1 h left)":exp>now?"valid (<1 h left: renews)":"expired (renews)");
     fprintf(stderr,"\n");
 }
+NextendoLaunchBlock nextendo_auth_launch_block_reason(int net_enabled,NextendoAuthStatus status,int profile_compatible,int session_complete){
+    if(!net_enabled)return NEXTENDO_LAUNCH_ALLOWED;
+    if(status==NEXTENDO_AUTH_WAITING_CALLBACK||status==NEXTENDO_AUTH_EXCHANGING||status==NEXTENDO_AUTH_FETCHING_PROFILE)
+        return NEXTENDO_LAUNCH_AUTH_IN_PROGRESS;
+    if(status!=NEXTENDO_AUTH_READY)return NEXTENDO_LAUNCH_SIGNIN_REQUIRED;
+    if(!profile_compatible)return NEXTENDO_LAUNCH_PROFILE_INCOMPATIBLE;
+    if(!session_complete)return NEXTENDO_LAUNCH_CONFIG_INCOMPLETE;
+    return NEXTENDO_LAUNCH_ALLOWED;
+}
+NextendoLaunchBlock nextendo_auth_check_launch_gate(void){
+    if(!net_is_enabled())return NEXTENDO_LAUNCH_ALLOWED;
+    int profile_ok=(nxe_profile()==NXE_NPLN_REFERENCE)?1:0;
+    pthread_mutex_lock(&g.lock);
+    NextendoAuthStatus st=g.status;
+    /* Coherent with launcher_run() -> nextendo_auth_publish_to_runtime() -> boot() -> fs_init() -> ngr_prepare_layer():
+     * all tokens, network hosts, and CA PEM must be present before the game boots so gRPC roots are staged in RomFS. */
+    int complete=(st==NEXTENDO_AUTH_READY&&g.session.pid!=0&&g.session.access_token[0]!=0&&
+                  g.session.refresh_token[0]!=0&&g.session.nex_token[0]!=0&&g.session.config_valid!=0&&
+                  g.session.server_host[0]!=0&&g.session.nat_host[0]!=0&&g.session.ca_pem[0]!=0)?1:0;
+    pthread_mutex_unlock(&g.lock);
+    return nextendo_auth_launch_block_reason(1,st,profile_ok,complete);
+}
 void nextendo_auth_attach_runtime(void){nextendo_id_token_set_refresher(nextendo_auth_refresh);}
 /* LARECOMP_NEXTENDO_EXPERIMENT only: network-config's hosts and CA to the runtime's routing (nextendo_experiment.h),
  * and the npln block's key NAMES (never values) to the log, to learn its schema. */

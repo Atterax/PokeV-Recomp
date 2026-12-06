@@ -947,6 +947,7 @@ static void test_acc_with_session(void) {
     IpcResp r = call_svc(acc, 101, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
     Service *mgr = r.objects[0];
     g_settings.net_enabled = true;
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "off", 1);  // test baseline acc behaviour with experiment explicitly off
     setenv("LARECOMP_NET_TRACE", "1", 1);
 
     fflush(stderr);
@@ -998,6 +999,7 @@ static void test_acc_with_session(void) {
     assert(n > 0 && strstr(logbuf, "[acc] id token: session ready"));
     assert(!strstr(logbuf, "nx2.") && !strstr(logbuf, "Zml4dHVyZS") && !strstr(logbuf, "fixtureuser"));
 
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
     unsetenv("LARECOMP_NET_TRACE");
     nextendo_id_token_set_refresher(NULL);
     nextendo_id_token_clear();
@@ -1032,6 +1034,7 @@ static void test_publish_and_read(void) {
     assert(fd >= 0);
     int saved = dup(2);
     dup2(fd, 2);
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "off", 1);
     setenv("LARECOMP_NET_TRACE", "1", 1);
     Service *acc = service_lookup("acc:u0");
     Service *mgr = call_svc(acc, 101, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0).objects[0];
@@ -1072,6 +1075,7 @@ static void test_publish_and_read(void) {
     nextendo_auth_signout();
     assert(nextendo_id_token_state(now) == NEXTENDO_SESSION_NONE);
     nextendo_auth_log_status("test end");
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
 
     fflush(stderr);
     dup2(saved, 2);
@@ -1089,6 +1093,7 @@ static void test_publish_and_read(void) {
     assert(strstr(logbuf, "[nextendo] test end: launcher status idle; launcher account not linked in this run"));
     assert(!strstr(logbuf, "nx2.") && !strstr(logbuf, "Zml4dHVyZS") && !strstr(logbuf, "fixture") &&
            !strstr(logbuf, "1800000042"));
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
     unsetenv("LARECOMP_NET_TRACE");
     nextendo_id_token_set_refresher(NULL);
     nextendo_id_token_clear();
@@ -1220,8 +1225,8 @@ static void test_acc_experiment(void) {
     nxe_set_title_version("4.0.0");
     g_settings.net_enabled = true;
 
-    // experiment off: the session is ready but acc still answers 0xca7c and writes nothing
-    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+    // experiment explicitly off: the session is ready but acc still answers 0xca7c and writes nothing
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "off", 1);
     NextendoIdTokenIdentity id = {.pid = 1800000042, .account_username = "fixtureuser", .nex_token = FIX_TOKEN,
                                   .nex_token_expires_at = (uint64_t)time(NULL) + 86400};
     assert(nextendo_id_token_set_identity(&id) == NEXTENDO_ID_TOKEN_OK);
@@ -1302,7 +1307,7 @@ static void test_acc_license_kind(void) {
     Service *mgr = call_svc(acc, 101, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0).objects[0];
     IpcResp r;
     // off / other profile / offline: unchanged
-    const char *cases[][2] = {{NULL, "1"}, {"nnex-tv", "1"}, {"mkwmp-envelope", "0"}};
+    const char *cases[][2] = {{"off", "1"}, {"nnex-tv", "1"}, {"mkwmp-envelope", "0"}};
     for (int i = 0; i < 3; i++) {
         if (cases[i][0]) setenv("LARECOMP_NEXTENDO_EXPERIMENT", cases[i][0], 1); else unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
         g_settings.net_enabled = cases[i][1][0] == '1';
@@ -1406,7 +1411,7 @@ static void test_npln_reference(void) {
     int32_t ids[2] = {1, 2};
 
     // off: cmd 170 and ssl 2/3 answer exactly as before (success, no object / the unhandled 0x10 zeroes)
-    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "off", 1);
     nxe_set_network("server.fixture.invalid", "nat.fixture.invalid", pem);
     r = call_svc(mgr, 170, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
     assert(r.result == 0 && r.nobjects == 0);
@@ -2010,7 +2015,7 @@ static void test_ntc(void) {
 
     // cmd 0 needs its 8 bytes; it answers one object and no raw data
     g_settings.net_enabled = true;
-    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "off", 1);
     r = call_svc(ntc, 0, open_in, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
     assert(r.result != 0 && r.nobjects == 0);
     r = call_svc(ntc, 0, open_in, sizeof open_in, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
@@ -2183,8 +2188,9 @@ static void test_grpc_roots(void) {
     size_t n;
     char *got;
 
-    // off: another profile, networking off, no CA - no file, no value, no override
-    struct { const char *prof; bool net; bool ca; } off[] = {{NULL, true, true}, {"mkwmp-envelope", true, true},
+    // off: explicit off override, another profile, networking off, no CA - no file, no value, no override
+    struct { const char *prof; bool net; bool ca; } off[] = {{"off", true, true}, {NULL, false, true},
+                                                            {"mkwmp-envelope", true, true},
                                                             {"npln-reference", false, true}, {"npln-reference", true, false}};
     for (size_t i = 0; i < sizeof off / sizeof *off; i++) {
         if (off[i].prof) setenv("LARECOMP_NEXTENDO_EXPERIMENT", off[i].prof, 1); else unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
@@ -3432,10 +3438,113 @@ static void test_online_beta_toggle(void) {
     printf("[test] Nextendo Online (BETA) toggle lifecycle (scenarios 1-6, 8) passed\n");
 }
 
+static void test_plug_and_play_and_play_gate(void) {
+    char url[NEXTENDO_AUTH_URL_CAP] = {0};
+
+    // 1. Profile truth table (net_enabled is single source of truth; env var is dev override when ON)
+    nextendo_auth_signout();
+    g_settings.net_enabled = false;
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+    assert(nxe_profile() == NXE_OFF);
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "npln-reference", 1);
+    assert(nxe_profile() == NXE_OFF);  // toggle OFF always wins over env var
+
+    g_settings.net_enabled = true;
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+    assert(nxe_profile() == NXE_NPLN_REFERENCE);  // plug-and-play default without env var
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "npln-reference", 1);
+    assert(nxe_profile() == NXE_NPLN_REFERENCE);
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "off", 1);
+    assert(nxe_profile() == NXE_OFF);
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "mkwmp-envelope", 1);
+    assert(nxe_profile() == NXE_MKWMP_ENVELOPE);
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "nnex-tv", 1);
+    assert(nxe_profile() == NXE_NNEX_TV);
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "unknown-profile-name", 1);
+    assert(nxe_profile() == NXE_OFF);
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+    assert(nxe_profile() == NXE_NPLN_REFERENCE);
+
+    // Dynamic ON -> OFF immediately disables profile and gRPC roots without stale cache
+    nxe_set_network("nex.example", "nat.example", "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n");
+    assert(ngr_active());
+    g_settings.net_enabled = false;
+    assert(nxe_profile() == NXE_OFF);
+    assert(!ngr_active());
+    nxe_clear_network();
+
+    // 2. Pure Play launch gate decision matrix across all 7 NextendoAuthStatus values
+    const NextendoAuthStatus all_states[7] = {
+        NEXTENDO_AUTH_IDLE, NEXTENDO_AUTH_WAITING_CALLBACK, NEXTENDO_AUTH_EXCHANGING,
+        NEXTENDO_AUTH_FETCHING_PROFILE, NEXTENDO_AUTH_READY, NEXTENDO_AUTH_CANCELLED, NEXTENDO_AUTH_FAILED
+    };
+    for (int i = 0; i < 7; i++) {
+        // Offline: Play is ALWAYS allowed regardless of residual auth status, profile, or session completeness
+        assert(nextendo_auth_launch_block_reason(0, all_states[i], 0, 0) == NEXTENDO_LAUNCH_ALLOWED);
+        assert(nextendo_auth_launch_block_reason(0, all_states[i], 1, 1) == NEXTENDO_LAUNCH_ALLOWED);
+    }
+    assert(nextendo_auth_launch_block_reason(1, NEXTENDO_AUTH_IDLE, 1, 1) == NEXTENDO_LAUNCH_SIGNIN_REQUIRED);
+    assert(nextendo_auth_launch_block_reason(1, NEXTENDO_AUTH_CANCELLED, 1, 1) == NEXTENDO_LAUNCH_SIGNIN_REQUIRED);
+    assert(nextendo_auth_launch_block_reason(1, NEXTENDO_AUTH_FAILED, 1, 1) == NEXTENDO_LAUNCH_SIGNIN_REQUIRED);
+    assert(nextendo_auth_launch_block_reason(1, NEXTENDO_AUTH_WAITING_CALLBACK, 1, 1) == NEXTENDO_LAUNCH_AUTH_IN_PROGRESS);
+    assert(nextendo_auth_launch_block_reason(1, NEXTENDO_AUTH_EXCHANGING, 1, 1) == NEXTENDO_LAUNCH_AUTH_IN_PROGRESS);
+    assert(nextendo_auth_launch_block_reason(1, NEXTENDO_AUTH_FETCHING_PROFILE, 1, 1) == NEXTENDO_LAUNCH_AUTH_IN_PROGRESS);
+    assert(nextendo_auth_launch_block_reason(1, NEXTENDO_AUTH_READY, 0, 1) == NEXTENDO_LAUNCH_PROFILE_INCOMPATIBLE);
+    assert(nextendo_auth_launch_block_reason(1, NEXTENDO_AUTH_READY, 1, 0) == NEXTENDO_LAUNCH_CONFIG_INCOMPLETE);
+    assert(nextendo_auth_launch_block_reason(1, NEXTENDO_AUTH_READY, 1, 1) == NEXTENDO_LAUNCH_ALLOWED);
+
+    // 3. Live launcher gate (nextendo_auth_check_launch_gate) covering real READY completeness & profile override
+    g_settings.net_enabled = true;
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+    nextendo_auth_signout();
+    assert(nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_SIGNIN_REQUIRED);
+
+    // READY without server_host / nat_host / ca_pem: blocked as CONFIG_INCOMPLETE
+    fix_session(FIX_TOKEN, 86400);
+    assert(nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_CONFIG_INCOMPLETE);
+
+    // READY with full network config + CA PEM (plug-and-play, no env var): ALLOWED
+    strcpy(g_fix_session.server_host, "nex.nextendo.network");
+    strcpy(g_fix_session.nat_host, "nat.nextendo.network");
+    strcpy(g_fix_session.ca_pem, "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n");
+    nextendo_auth_test_set_session(&g_fix_session);
+    assert(nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_ALLOWED);
+
+    // READY with incompatible dev override (LARECOMP_NEXTENDO_EXPERIMENT=off or mkwmp-envelope): BLOCKED
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "off", 1);
+    assert(nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_PROFILE_INCOMPATIBLE);
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "mkwmp-envelope", 1);
+    assert(nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_PROFILE_INCOMPATIBLE);
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+    assert(nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_ALLOWED);
+
+    // Toggle OFF + signout unlocks Play immediately for offline play and prevents session resurrection on re-enable
+    g_settings.net_enabled = false;
+    nextendo_auth_signout();
+    assert(nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_ALLOWED);
+    assert(nxe_profile() == NXE_OFF);
+    g_settings.net_enabled = true;
+    assert(nxe_profile() == NXE_NPLN_REFERENCE);
+    assert(nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_SIGNIN_REQUIRED);
+
+    // In-flight OAuth worker: Play MUST be blocked (AUTH_IN_PROGRESS); cancel keeps it blocked (SIGNIN_REQUIRED);
+    // signout + toggle OFF closes listener cleanly and unlocks Play offline.
+    assert(nextendo_auth_begin(url, sizeof url) == 1);
+    assert(nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_AUTH_IN_PROGRESS);
+    nextendo_auth_cancel();
+    assert(nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_SIGNIN_REQUIRED);
+    g_settings.net_enabled = false;
+    nextendo_auth_signout();
+    usleep(50000);
+    assert(nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_ALLOWED);
+    printf("[test] Nextendo plug-and-play profile and Play auth gate passed\n");
+}
+
 int main(int argc, char **argv) {
     test_tls_time();  // (first: it needs the TLS trace switch unread)
     test_offline_defaults();
     test_online_beta_toggle();
+    test_plug_and_play_and_play_gate();
     test_nifm_get_current_ip_config_info();
     test_ldn_u_service();
     test_bsd_tcp_udp();
