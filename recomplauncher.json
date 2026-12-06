@@ -5,11 +5,12 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Your Pokémon Violet 4.0.0 copy (.nsp, .xci, or extracted folder with exefs and romfs).",
+      "label": "Your Pokémon Scarlet or Violet 4.0.0 copy (.nsp, .xci, or extracted folder with exefs and romfs).",
       "formats": [
         { "type": "folder" },
         { "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys", "title-keys"] }
-      ]
+      ],
+      "check": { "ids": ["01008F6008C5E000", "0100A3D008C5C000"] }
     },
     {
       "id": "update",
