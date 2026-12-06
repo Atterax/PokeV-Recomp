@@ -8,14 +8,14 @@
 
 **A native PC port and static recompiler for *Pokémon Violet* and *Pokémon Scarlet* (v4.0.0), running directly on Vulkan.**
 
-[![Release v0.10.0](https://img.shields.io/badge/release-v0.10.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.10.0)
+[![Release v0.11.0](https://img.shields.io/badge/release-v0.11.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.11.0)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20x64%20%7C%20Linux%20x86__64-2563eb?style=flat-square)](#downloads)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
 
 **English** · [Português (Brasil)](README.pt-BR.md)
 
 [Downloads](#downloads) ·
-[What's New](#whats-new--v0100) ·
+[What's New](#whats-new--v0110) ·
 [Features](#features) ·
 [Getting Started](#quick-start) ·
 [Report an issue](../../issues) ·
@@ -34,27 +34,29 @@
 >
 > I inherited this project from [fabioschmidt01](https://github.com/fabioschmidt01), since he was going to focus on Legends Arceus. Big thanks @fabioschmidt01, it has been a great project.
 
-## What's New — v0.10.0
+## What's New — v0.11.0
 
-**PokeV-Recomp v0.10.0** ([release notes](docs/releases/v0.10.0.md)) introduces **Nextendo Online (BETA)** alongside local BCAT cache support, minimal offline `ldn:u` crash prevention, and the latest `main` improvements:
+**PokeV-Recomp v0.11.0** ([release notes](docs/releases/v0.11.0.md)) brings major performance improvements, granular World Detail controls, an FPS overlay fix, and **Nextendo Online (BETA)** opt-in/security hardening:
 
-- **Nextendo Online (BETA):** opt-in experimental online networking (**offline remains the default**, `net_enabled=0`), with launcher OAuth2 PKCE sign-in (in-memory session only, TLS verification preserved) and full Horizon network service HLE (`acc:u0`, `nifm`, `nsd`, `ntc`, `sfdnsres`, `bsd`, `ssl`, gRPC CA roots).
-  - **Validated (Pokémon Violet 4.0.0, LAN):** two independent instances with two separate Nextendo accounts creating and joining a **Union Circle**, mutual player discovery, world interaction, action & battle sync, and direct LAN UDP P2P communication.
-  - **Not yet validated:** cross-network (WAN) multiplayer, NAT traversal outside the same LAN, TURN relay, Surprise Trade, online Tera Raids, Link Trade/Link Battle, 3–4 players, or other game versions / Scarlet. See [Nextendo Online Multiplayer Milestone](docs/NEXTENDO_ONLINE_MULTIPLAYER_MILESTONE.md).
-- **Local BCAT cache (`bcat:u/s/a/m`):** manifest- and MD5-verified offline local cache reader ([`docs/BCAT_LOCAL_CACHE.md`](docs/BCAT_LOCAL_CACHE.md)), isolated from remote downloads.
-- **Offline `ldn:u` crash fix:** minimal `ldn:u` service prevents a `SIGSEGV` when opening Local Wireless offline (full local wireless remains future work).
-- **Mainline updates included:** lightweight `[pc]`/`[slow]` performance logging (#78) and RecompLauncher `prod.keys`/`title.keys` support (#88).
+- **Vertex Cache Optimization ([#83](../../pull/83)):** Expanded the vertex cache table to 32,768 ranges with 30-second idle expiration (framerate-aware), lock-free lookups, and DLAA per-object motion replay safety so long play sessions do not slow down.
+- **Granular World Detail Controls & Paced Far-View Scan ([#79](../../pull/79)):** Split World Detail in the F1 menu into independent settings (far objects, far buildings, detailed land, models, trees) and paced the far-view scan between loads to eliminate ~20 s post-load memory thrashing.
+- **FPS Counter Fix ([#91](../../pull/91)):** Fixed the FPS overlay getting stuck at `"29 FPS"` after a frame hitch by keying the overlay cache on the displayed text.
+- **Nextendo Online (BETA) Opt-In Toggle & Security Hardening ([#97](../../pull/97), [#94](../../pull/94)):**
+  - Explicit **Enable Nextendo Online (BETA)** toggle in the Launcher's Online tab (**OFF / `net_enabled = 0` by default**, including fresh installs — offline mode remains the default).
+  - Turning the toggle OFF immediately signs out, wipes in-memory credentials (`OPENSSL_cleanse`), removes staged gRPC root CA files, shuts down active guest TCP/UDP sockets, and prevents in-flight OAuth/refresh races.
+  - Raised Nextendo OAuth HTTPS I/O timeout to 30 s with `SSL_MODE_AUTO_RETRY` and clean `WANT_READ`/`EINTR` handling while keeping full TLS certificate verification intact.
+- **Diagnostics & Developer Tooling ([#95](../../pull/95), [#96](../../pull/96)):** Logs numeric `ApplicationErrorArg` (`0x1014`) error codes under `LARECOMP_NET_TRACE=1`, and adds passive Link Battle capture tooling (`tools/za/link_battle_exp.py`).
 
-*(Earlier features from `v0.9.0` and prior releases remain included; `GAMELIB_ID` is unchanged so existing generated game code does not need to be rebuilt.)*
+*(Earlier features from [`v0.10.0`](docs/releases/v0.10.0.md) and prior releases remain included; `GAMELIB_ID` (`65ac11c64c56a0bb`) is unchanged so existing generated game code does not need to be rebuilt.)*
 
 ## Downloads
 
 | Platform | Package | Notes |
 |---|---|---|
-| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.10.0/PokeV-Recomp-linux-x86_64.AppImage) | Portable AppImage (`GLIBC_2.35` baseline), includes `zaimport` & `zaprompts` |
-| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.10.0/PokeV-Recomp-windows-x64.zip) | Portable ZIP built with MSYS2 UCRT64 & .NET 8 |
-| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.10.0/SHA256SUMS) | Verify download integrity |
-| **Release Notes** | [`docs/releases/v0.10.0.md`](docs/releases/v0.10.0.md) | Release notes & Nextendo Online (BETA) guide |
+| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.11.0/PokeV-Recomp-linux-x86_64.AppImage) | Portable AppImage (`GLIBC_2.35` baseline), includes `zaimport` & `zaprompts` |
+| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.11.0/PokeV-Recomp-windows-x64.zip) | Portable ZIP built with MSYS2 UCRT64 & .NET 8 |
+| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.11.0/SHA256SUMS) | Verify download integrity |
+| **Release Notes** | [`docs/releases/v0.11.0.md`](docs/releases/v0.11.0.md) | Full changelog, BETA notice & known limitations |
 
 > [!NOTE]
 > Release downloads are published for **Linux x86_64** and **Windows x64**. macOS (Apple Silicon) builds are validated in CI, but no downloadable macOS release package is published yet.
