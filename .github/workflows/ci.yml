@@ -357,6 +357,23 @@ jobs:
           sys.exit(1 if failed else 0)
           PY
 
+      - name: Run BCAT Downloader Sanitizers (ASan+UBSan, TSan)
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          clang --version | head -n 1
+          echo "=== ASan + UBSan ==="
+          EXTRA_CFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -g -O1" \
+            ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+            python3 tools/test_nextendo_bcat.py
+          echo "=== TSan ==="
+          EXTRA_CFLAGS="-fsanitize=thread -fno-sanitize-recover=all -g -O1" \
+            TSAN_OPTIONS="halt_on_error=1" \
+            python3 tools/test_nextendo_bcat.py
+
       - name: Validate recomplauncher.json Against Official Schema
         shell: bash
         env:

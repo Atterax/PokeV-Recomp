@@ -310,7 +310,7 @@ def main():
             "runtime/services/nextendo_bcat.c",
             "tools/test_nextendo_bcat.c",
         ]
-        extra_cflags = []
+        extra_cflags = shlex.split(os.environ.get("EXTRA_CFLAGS", ""))
         extra_ldflags = []
         if is_win:
             extra_cflags.extend(["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"])

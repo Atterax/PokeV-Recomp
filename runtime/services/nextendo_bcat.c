@@ -1535,6 +1535,101 @@ static bool nb_load_windows_root_store(SSL_CTX *ctx) {
     FreeLibrary(hmod);
     return loaded > 0;
 }
+
+#ifdef NEXTENDO_BCAT_TESTING
+int nextendo_bcat_test_windows_root_store(const char *tls_probe_host, uint16_t tls_probe_port) {
+    net_platform_init();
+    ERR_clear_error();
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) return -1;
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    if (!nb_load_windows_root_store(ctx)) {
+        SSL_CTX_free(ctx);
+        return -1;
+    }
+    X509_STORE *xstore = SSL_CTX_get_cert_store(ctx);
+    int ncerts = xstore ? sk_X509_OBJECT_num(X509_STORE_get0_objects(xstore)) : 0;
+    if (ncerts <= 0) {
+        SSL_CTX_free(ctx);
+        return -1;
+    }
+    if (!tls_probe_host || !*tls_probe_host) {
+        SSL_CTX_free(ctx);
+        return ncerts;
+    }
+    // Optional TLS-only handshake probe (zero HTTP data, zero credentials) verifying peer + hostname/IP against ROOT.
+    char port_s[16];
+    snprintf(port_s, sizeof port_s, "%u", (unsigned)(tls_probe_port ? tls_probe_port : 443u));
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    if (getaddrinfo(tls_probe_host, port_s, &hints, &res) != 0 || !res) {
+        SSL_CTX_free(ctx);
+        return -3;
+    }
+    int64_t deadline = nb_now_ms() + 5000LL;
+    net_sock_t sock = NET_BAD_SOCK;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (sock == NET_BAD_SOCK) continue;
+        nb_set_nonblocking(sock, true);
+        int cr = connect(sock, ai->ai_addr, (nb_socklen_t)ai->ai_addrlen);
+        if (cr != 0) {
+            int werr = WSAGetLastError();
+            if (werr != WSAEWOULDBLOCK && werr != WSAEINPROGRESS) {
+                NB_CLOSE_SOCK(sock); sock = NET_BAD_SOCK; continue;
+            }
+            if (nb_wait_sock(sock, true, true, deadline, NULL) != 1) {
+                NB_CLOSE_SOCK(sock); sock = NET_BAD_SOCK; continue;
+            }
+            int soerr = 0;
+            nb_socklen_t sl = (nb_socklen_t)sizeof soerr;
+            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl) != 0 || soerr != 0) {
+                NB_CLOSE_SOCK(sock); sock = NET_BAD_SOCK; continue;
+            }
+        }
+        break;
+    }
+    freeaddrinfo(res);
+    if (sock == NET_BAD_SOCK) {
+        SSL_CTX_free(ctx);
+        return -3;
+    }
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) { NB_CLOSE_SOCK(sock); SSL_CTX_free(ctx); return -2; }
+    SSL_set_tlsext_host_name(ssl, tls_probe_host);
+    X509_VERIFY_PARAM *vp = SSL_get0_param(ssl);
+    if (!vp || (X509_VERIFY_PARAM_set1_ip_asc(vp, tls_probe_host) != 1 &&
+                X509_VERIFY_PARAM_set1_host(vp, tls_probe_host, 0) != 1)) {
+        SSL_free(ssl); NB_CLOSE_SOCK(sock); SSL_CTX_free(ctx); return -2;
+    }
+    SSL_set_fd(ssl, (int)sock);
+    int rc = -2;
+    for (;;) {
+        int hr = SSL_connect(ssl);
+        if (hr == 1) {
+            rc = (SSL_get_verify_result(ssl) == X509_V_OK) ? ncerts : -2;
+            break;
+        }
+        int e = SSL_get_error(ssl, hr);
+        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+            if (nb_wait_sock(sock, e == SSL_ERROR_WANT_WRITE, false, deadline, NULL) != 1) {
+                rc = -3;
+                break;
+            }
+            continue;
+        }
+        rc = -2;
+        break;
+    }
+    SSL_free(ssl);
+    NB_CLOSE_SOCK(sock);
+    SSL_CTX_free(ctx);
+    return rc;
+}
+#endif
 #endif
 
 static bool nb_parse_chunked(const uint8_t *in, size_t in_len, uint8_t **out_buf, size_t *out_len, size_t max_bytes) {

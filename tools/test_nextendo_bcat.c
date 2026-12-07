@@ -398,6 +398,21 @@ int main(int argc, char **argv) {
     assert(nextendo_bcat_fetch(NEXTENDO_BCAT_TITLE_VIOLET, dest_tmp, false) == NEXTENDO_BCAT_ERR_TLS);
     printf("[test] 4. untrusted TLS cert rejected passed\n");
 
+#ifdef _WIN32
+    // Windows ROOT CA store validation via crypt32.dll (CertOpenSystemStoreA("ROOT") -> OpenSSL X509_STORE)
+    {
+        int ncerts = nextendo_bcat_test_windows_root_store(NULL, 0);
+        assert(ncerts > 10);
+        // Untrusted self-signed cert must still be rejected when using ONLY the real Windows ROOT store
+        assert(nextendo_bcat_test_windows_root_store("127.0.0.1", port_untrusted) == -2);
+        // Optional live public TLS-only handshake probe (no credentials/HTTP sent; skips only if offline -3)
+        int pub_rc = nextendo_bcat_test_windows_root_store("github.com", 443);
+        assert(pub_rc > 10 || pub_rc == -3);
+        printf("[test] HIGH-4 (Windows). crypt32.dll ROOT store loaded %d CAs, rejected untrusted loopback, public TLS probe=%s passed\n",
+               ncerts, pub_rc > 0 ? "verified-ok" : "skipped-offline");
+    }
+#endif
+
     // 5. Timeout -> NEXTENDO_BCAT_ERR_NET
     nextendo_bcat_set_test_endpoint("127.0.0.1", port_timeout, ca_pem, 1);
     assert(nextendo_bcat_fetch(NEXTENDO_BCAT_TITLE_VIOLET, dest_tmp, false) == NEXTENDO_BCAT_ERR_NET);

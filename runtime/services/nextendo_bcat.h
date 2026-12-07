@@ -82,6 +82,11 @@ bool nextendo_bcat_test_normalize_dest_key(const char *path, char *out, size_t o
 NextendoBcatStatus nextendo_bcat_test_dest_acquire(const char *dest_dir, const volatile int *cancel_flag,
                                                    bool require_online, uint64_t *out_token);
 void nextendo_bcat_test_dest_release(uint64_t token);
+#ifdef _WIN32
+// Validate nb_load_windows_root_store() against the real Windows ROOT store (and optional TLS handshake probe).
+// Returns >0 (loaded cert count) on success, -1 on store load failure, -2 on TLS verify failure, -3 on DNS/TCP unreachable.
+int nextendo_bcat_test_windows_root_store(const char *tls_probe_host, uint16_t tls_probe_port);
+#endif
 #endif
 
 #ifdef __cplusplus
