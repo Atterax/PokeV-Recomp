@@ -1494,7 +1494,7 @@ static bool nb_load_windows_root_store(SSL_CTX *ctx) {
         void *pCertInfo;
         HCERTSTORE_T hCertStore;
     } CERT_CTX_T;
-    typedef HCERTSTORE_T (WINAPI *FnOpen)(HCRYPTPROV, LPCSTR);
+    typedef HCERTSTORE_T (WINAPI *FnOpen)(ULONG_PTR, LPCSTR);
     typedef const CERT_CTX_T *(WINAPI *FnEnum)(HCERTSTORE_T, const CERT_CTX_T *);
     typedef BOOL (WINAPI *FnClose)(HCERTSTORE_T, DWORD);
 
