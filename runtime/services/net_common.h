@@ -26,8 +26,18 @@ typedef int net_sock_t;
 #define net_sock_close close
 #endif
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // Opt-in multiplayer gate and configuration (single source of truth across bsd/nifm/sfdnsres/nsd/ssl).
 bool net_is_enabled(void);
+void net_set_enabled(bool enabled);
+// Synchronized commit gate for filesystem swaps that must not race with turning net_enabled OFF.
+// net_commit_begin() returns true with the internal state lock held iff net_is_enabled() is true;
+// caller MUST call net_commit_end() promptly after the atomic swap.
+bool net_commit_begin(void);
+void net_commit_end(void);
 bool net_trace_enabled(void);
 const char *net_redirect_target(void);
 const char *net_ca_path(void);
@@ -175,3 +185,7 @@ bool net_bsd_is_nonblocking(int32_t bsd_fd);
 int net_bsd_set_nonblocking(int32_t bsd_fd, bool nonblocking);
 // Shut down all active guest BSD network sockets (e.g. when Nextendo Online is disabled).
 void net_bsd_shutdown_all(void);
+
+#ifdef __cplusplus
+}
+#endif

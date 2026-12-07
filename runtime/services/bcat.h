@@ -18,6 +18,7 @@
 #define BCAT_RESULT_NOT_OPEN           MAKE_RESULT(122, 7)    // 0xe7a  (2122-0007)
 #define BCAT_RESULT_INTERNET_DENIED    MAKE_RESULT(122, 8)    // 0x107a (2122-0008): sync while networking is off
 #define BCAT_RESULT_NO_CACHE           MAKE_RESULT(122, 10)   // 0x147a (2122-0010): sync online with no local cache
+#define BCAT_RESULT_CANCELLED          MAKE_RESULT(122, 100)  // 0xc87a (2122-0100): sync cancelled by CancelSyncDeliveryCacheRequest / reset
 #define BCAT_RESULT_IO_ERROR           MAKE_RESULT(122, 200)  // 0x1907a (2122-0200): real I/O, integrity, or path/symlink error
 
 #define BCAT_NAME_SIZE         32u
@@ -50,3 +51,31 @@ bool bcat_filename_valid(const char raw[BCAT_NAME_SIZE], char out[BCAT_NAME_SIZE
 
 // Self-contained RFC 1321 MD5 helper (exposed for tests).
 void bcat_md5(const uint8_t *data, size_t len, uint8_t out[16]);
+
+// Full cache directory validation using bcat.c's exact manifest, symlink, size, and MD5 rules.
+bool bcat_cache_dir_valid(const char *root);
+
+// Optional opt-in cache fetch hook invoked ONLY when net_is_enabled() is true and no local cache is present.
+// Returns true if a validated cache was installed at dest_dir so bcat can load it.
+typedef bool (*BcatFetchHook)(uint64_t title_id, const char *dest_dir);
+void bcat_set_fetch_hook(BcatFetchHook fn);
+
+// Cancel-aware fetch hook distinguishing committed install, offline abort, cancellation, and error.
+typedef enum {
+    BCAT_FETCH_FAILED = 0,
+    BCAT_FETCH_OK = 1,
+    BCAT_FETCH_OFFLINE = 2,
+    BCAT_FETCH_CANCELLED = 3,
+} BcatFetchOutcome;
+typedef BcatFetchOutcome (*BcatFetchHookEx)(uint64_t title_id, const char *dest_dir, const volatile int *cancel_flag);
+void bcat_set_fetch_hook_ex(BcatFetchHookEx fn);
+
+// Local-only (never network) orphan backup recovery / tmp cleanup hook invoked when cache root is missing.
+typedef void (*BcatRecoverHook)(const char *dest_dir);
+void bcat_set_recover_hook(BcatRecoverHook fn);
+
+#ifdef NEXTENDO_BCAT_TESTING
+void bcat_test_reset(void);
+int bcat_test_active_worker_count(void);
+void bcat_test_set_spawn_fail(bool fail);
+#endif
