@@ -2882,6 +2882,17 @@ static void test_nextendo_auth_tls_trust_and_logs(void) {
     assert(run_auth_tls_case(leaf_key, valid_leaf, "nextendo.network", "/oauth/token", 0, ca_path, &ca_loaded, &failure) == 1);
     assert(ca_loaded == 1 && failure == NULL);
 
+    // 1b. Duplicate CA entries in bundle -> handled cleanly without error
+    char dup_ca_path[] = "/tmp/pokev_auth_dup_ca_XXXXXX";
+    int dupfd = mkstemp(dup_ca_path);
+    assert(dupfd >= 0);
+    FILE *dupf = fdopen(dupfd, "wb");
+    assert(dupf && PEM_write_X509(dupf, trusted_ca) == 1 && PEM_write_X509(dupf, trusted_ca) == 1);
+    fclose(dupf);
+    assert(run_auth_tls_case(leaf_key, valid_leaf, "nextendo.network", "/oauth/token", 0, dup_ca_path, &ca_loaded, &failure) == 1);
+    assert(ca_loaded == 1 && failure == NULL);
+    unlink(dup_ca_path);
+
     // 2. Self-signed certificate -> rejected
     assert(run_auth_tls_case(leaf_key, self_signed_leaf, "nextendo.network", secret_path, 0, ca_path, &ca_loaded, &failure) == 0);
     assert(failure && strstr(failure, "TLS handshake or certificate verification failed"));
