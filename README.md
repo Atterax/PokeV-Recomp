@@ -8,14 +8,14 @@
 
 **A native PC port and static recompiler for *Pokémon Violet* and *Pokémon Scarlet* (v4.0.0), running directly on Vulkan.**
 
-[![Release v0.12.0](https://img.shields.io/badge/release-v0.12.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.12.0)
+[![Release v0.13.0](https://img.shields.io/badge/release-v0.13.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.13.0)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20x64%20%7C%20Linux%20x86__64-2563eb?style=flat-square)](#downloads)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
 
 **English** · [Português (Brasil)](README.pt-BR.md)
 
 [Downloads](#downloads) ·
-[What's New](#whats-new--v0120) ·
+[What's New](#whats-new--v0130) ·
 [Features](#features) ·
 [Getting Started](#quick-start) ·
 [Report an issue](../../issues) ·
@@ -34,29 +34,30 @@
 >
 > I inherited this project from [fabioschmidt01](https://github.com/fabioschmidt01), since he was going to focus on Legends Arceus. Big thanks @fabioschmidt01, it has been a great project.
 
-## What's New — v0.12.0
+## What's New — v0.13.0
 
-**PokeV-Recomp v0.12.0** ([release notes](docs/releases/v0.12.0.md)) delivers **plug-and-play Nextendo Online (BETA)**, launcher **Play Gate** protection, **Union Circle multiplayer validation** in full quality, and **RecompLauncher Verified Copies**:
+**PokeV-Recomp v0.13.0** ([release notes](docs/releases/v0.13.0.md)) delivers **end-to-end Nextendo Online Tera Raid Battles** between two independent instances ([#106](../../pull/106)):
 
-- **Nextendo Online (BETA) Plug-and-Play & Play Gate ([#100](../../pull/100)):**
-  - Turning on **Enable Nextendo Online (BETA)** selects the `npln-reference` profile automatically — no manual `LARECOMP_NEXTENDO_EXPERIMENT` environment variable needed (**offline mode / `net_enabled = 0` remains the default**).
-  - Launcher **Play Gate** blocks starting the game while Nextendo sign-in is in progress, unlinked, incomplete, or overridden to an incompatible profile, with one-click **Open Online tab** and **Turn Online OFF (play offline)** actions.
-  - Preserves memory-only credentials, full TLS peer verification, and immediate session/CA/socket revocation on disable.
-- **Union Circle Multiplayer Validated (2 Local Instances, Full Quality):**
-  - Validated between two independent PokeV-Recomp instances with two separate Nextendo accounts using automatic `npln-reference` selection at full graphics settings (`1.5x` resolution, `60 FPS`, high shadows and world detail): host room creation, client join, mutual player visibility, and in-room interaction.
-  - *Not yet validated:* cross-network (WAN) multiplayer, 3–4 player groups, Surprise Trade, Poké Portal News, Link Trade, Link Battle, or Pokémon Scarlet online.
-- **RecompLauncher Verified Copies ([#101](../../pull/101)):** Added Pokémon Scarlet & Violet title IDs (`check.ids`) to `recomplauncher.json` and linked the RecompLauncher badge to the game page.
+- **Online Tera Raid Multiplayer Validated (2 Independent Instances, Link Code):**
+  - Validated end-to-end on Pokémon Violet 4.0.0 between two independent PokeV-Recomp instances with separate Nextendo accounts: private Link Code room creation, client join, synchronized battle start and completion, and Pokémon capture (**offline mode / `net_enabled = 0` remains the default**).
+  - *Not yet validated:* public/random matchmaking, 3–4 player groups, cross-network (WAN) multiplayer, Link Trade, Link Battle, Surprise Trade, Poké Portal News, or Pokémon Scarlet online.
+- **Networking & TLS/SNI Fixes (`sfdnsres`, `ssl`, `nsd`):**
+  - Implemented `sfdnsres` `GetHostByNameRequestWithOptions` (`cmd 10`) and `GetHostByNameRequest` (`cmd 2`) with Horizon OS `hostent` IPv4 serialization.
+  - Fixed `ssl:IConnection` ABI command IDs (`cmd 22/23` = `SetOption`/`GetOption`, `cmd 26/27` = `SetNextAlpnProto`/`GetNextAlpnProto`) while preserving full TLS peer and hostname verification.
+  - Added Horizon OS `%` → `lp1` expansion in `nsd:u` and preserved the original Nintendo SNI under Nextendo (`sni-router`).
+- **Clean-Room Synthetic `NgWord2` (`0100000000000823`) System Data Fallback (`fs`, `romfs_build`):**
+  - Eliminates the `2002-1001` / `svcBreak` abort in `nn::ngc::ProfanityFilter` at raid battle start by serving an in-memory 3,164-byte RomFS (`2,616 B <= 0x2000` mount cache) with `version.dat` and 51 shared 24-byte RFC 1952 GZIP empty Aho-Corasick automata — zero Nintendo copyrighted data, prioritizing any user-provided `systemdata/0100000000000823.bin`, and leaving DLC/AOC completely independent.
 
-*(Earlier improvements from [`v0.11.0`](docs/releases/v0.11.0.md) and prior releases remain included; `GAMELIB_ID` (`65ac11c64c56a0bb`) is unchanged so existing generated game code does not need to be rebuilt.)*
+*(Earlier improvements from [`v0.12.0`](docs/releases/v0.12.0.md) — Plug-and-Play Nextendo Online, Launcher Play Gate, Union Circle validation, RecompLauncher Verified Copies — and prior releases remain included; `GAMELIB_ID` (`65ac11c64c56a0bb`) is unchanged so existing generated game code does not need to be rebuilt.)*
 
 ## Downloads
 
 | Platform | Package | Notes |
 |---|---|---|
-| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.12.0/PokeV-Recomp-linux-x86_64.AppImage) | Portable AppImage (`GLIBC_2.35` baseline), includes `zaimport` & `zaprompts` |
-| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.12.0/PokeV-Recomp-windows-x64.zip) | Portable ZIP built with MSYS2 UCRT64 & .NET 8 |
-| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.12.0/SHA256SUMS) | Verify download integrity |
-| **Release Notes** | [`docs/releases/v0.12.0.md`](docs/releases/v0.12.0.md) | Full changelog, BETA notice & known limitations |
+| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.0/PokeV-Recomp-linux-x86_64.AppImage) | Portable AppImage (`GLIBC_2.35` baseline), includes `zaimport` & `zaprompts` |
+| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.0/PokeV-Recomp-windows-x64.zip) | Portable ZIP built with MSYS2 UCRT64 & .NET 8 |
+| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.0/SHA256SUMS) | Verify download integrity |
+| **Release Notes** | [`docs/releases/v0.13.0.md`](docs/releases/v0.13.0.md) | Full changelog, BETA notice & known limitations |
 
 > [!NOTE]
 > Release downloads are published for **Linux x86_64** and **Windows x64**. macOS (Apple Silicon) builds are validated in CI, but no downloadable macOS release package is published yet.

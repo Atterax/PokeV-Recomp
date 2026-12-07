@@ -80,7 +80,10 @@ int plat_rename(const char *from, const char *to) {
 }
 #endif
 const char *rando_seed_dir(void) { return NULL; }
+#ifndef TEST_USE_REAL_ROMFS_BUILD
 bool romfs_layout(const char *p, RomfsLayout *l, char *why, size_t n) { abort(); }
+uint8_t *romfs_build_flat_mem(const RomfsMemFile *f, int nf, uint64_t *os, uint64_t *oc) { (void)f, (void)nf, (void)os, (void)oc; abort(); }
+#endif
 bool rando_romfs_override(const char *p, char *out, size_t n) { abort(); }
 void romfs_file_read_hook(const char *p) { abort(); }
 void enemy_random_filter(const char *p, uint64_t off, uint8_t *d, uint64_t n) {}

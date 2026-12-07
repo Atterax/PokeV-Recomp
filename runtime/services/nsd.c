@@ -7,6 +7,7 @@
 #include "../hle.h"
 #include "../ipc.h"
 #include "net_common.h"
+#include "nextendo_experiment.h"
 
 #define NSD_ERR_OFFLINE MAKE_RESULT(131, 6)
 // (no data to give: a locally chosen code, sf's "unknown command" as remembered - unverified; see cmd 10 below)
@@ -19,6 +20,25 @@
 static IpcBuf *nsd_fixed_out(IpcReq *req, uint64_t need) {
     IpcBuf *b = out_buf(req, 0);
     return b && b->addr && b->size >= need ? b : NULL;
+}
+
+// Expand Horizon OS NSD environment placeholder '%' -> NSD_ENVIRONMENT_IDENTIFIER ("lp1"),
+// e.g. "v3-%.vp.n.srv.nintendo.net" -> "v3-lp1.vp.n.srv.nintendo.net".
+static void nsd_expand_env(const char *in, char *out, size_t cap) {
+    if (!out || !cap) return;
+    size_t w = 0;
+    const char *env = NSD_ENVIRONMENT_IDENTIFIER;
+    size_t env_len = strlen(env);
+    for (size_t i = 0; in && in[i] && w + 1 < cap; i++) {
+        if (in[i] == '%') {
+            if (w + env_len >= cap) break;
+            memcpy(out + w, env, env_len);
+            w += env_len;
+        } else {
+            out[w++] = in[i];
+        }
+    }
+    out[w] = '\0';
 }
 
 static void nsd_resolve(IpcReq *req, IpcResp *resp) {
@@ -37,9 +57,20 @@ static void nsd_resolve(IpcReq *req, IpcResp *resp) {
     memcpy(host, (const void *)(uintptr_t)inb->addr, n);
     host[n] = 0;
 
+    char expanded[256] = {0};
+    nsd_expand_env(host, expanded, sizeof expanded);
+
     char resolved[256] = {0};
-    bool redir = net_redirect_hostname(host, resolved, sizeof resolved);
-    if (net_trace_enabled()) LOG("[nsd] Resolve '%s' -> '%s' (redirected=%d)\n", host, resolved, redir);
+    bool redir = false;
+    // Under Nextendo (nxe_network_active(), NextendoNetwork/sni-router), routing is by the ORIGINAL Nintendo SNI:
+    // keep the expanded Nintendo FQDN here so sfdnsres redirects only the IP and ssl verifies the real Nintendo SAN.
+    if (nxe_network_active()) {
+        snprintf(resolved, sizeof resolved, "%s", expanded);
+    } else {
+        redir = net_redirect_hostname(expanded, resolved, sizeof resolved);
+    }
+    if (net_trace_enabled())
+        LOG("[nsd] Resolve '%s' -> '%s' (expanded='%s', redirected=%d)\n", host, resolved, expanded, redir);
 
     snprintf((char *)(uintptr_t)outb->addr, outb->size, "%s", resolved);
     OUT(uint32_t, 0) = 0;

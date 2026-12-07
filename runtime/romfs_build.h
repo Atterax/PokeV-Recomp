@@ -25,6 +25,15 @@ typedef struct {
 bool romfs_layout(const char *dir, RomfsLayout *out, char *why, size_t why_size);
 void romfs_layout_free(RomfsLayout *l);
 
+// In-memory flat (root-directory-only) RomFS image builder. Entries with identical `(data, size)` share one
+// 16-byte-aligned block in the data section. Returns a malloc'd image buffer (caller frees), or NULL on error.
+typedef struct {
+    const char *name;
+    const void *data;
+    uint64_t size;
+} RomfsMemFile;
+uint8_t *romfs_build_flat_mem(const RomfsMemFile *files, int nfiles, uint64_t *out_size, uint64_t *out_cache_size);
+
 // Bytes of file data under dir (the image is about this plus its tables).
 uint64_t romfs_dir_bytes(const char *dir);
 
