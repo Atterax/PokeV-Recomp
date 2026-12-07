@@ -233,6 +233,7 @@ jobs:
                       and not m.lower().startswith("ext-ms-win-")
                   ]
                   assert not non_vulkan_missing, f"Missing bundled DLLs in ZIP:\n{chr(10).join(non_vulkan_missing)}"
+                  assert "crypt32.dll" in ldd_out.lower(), f"Expected PokeV-Recomp.exe to link CRYPT32.dll for Windows CA trust:\n{ldd_out}"
                   if any("vulkan-1" in m.lower() for m in missing):
                       import shutil
                       search_dirs = [Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p] + [
@@ -336,7 +337,122 @@ jobs:
                   assert r5.returncode == 1, f"Expected exit 1 for invalid NSO main, got {r5.returncode}"
                   assert not (data5 / "extracted" / "exefs").exists(), "Invalid game files must not be copied"
 
-          print("Windows ZIP validation, schema check, and headless CLI smoke tests passed")
+                  # 4. Standalone Windows TLS trust smoke test (Issue #105):
+                  # Build a tiny harness against runtime/services/nextendo_auth.c, place it inside the
+                  # unpacked ZIP folder so it loads the exact bundled OpenSSL DLLs, and run with NO
+                  # MSYS2 on PATH and NO SSL_CERT_FILE/SSL_CERT_DIR. Proves real TLS verification
+                  # succeeds via Windows ROOT store and rejects empty trust store / wrong hostname.
+                  smoke_c = tmp_dir / "win_tls_smoke.c"
+                  smoke_exe = app_dir / "win_tls_smoke.exe"
+                  smoke_c.write_text(r'''
+                  #include <assert.h>
+                  #include <stdbool.h>
+                  #include <stdio.h>
+                  #include <string.h>
+                  #include <winsock2.h>
+                  #include <ws2tcpip.h>
+                  #include "services/net_common.h"
+                  #include "services/nextendo_id_token.h"
+                  #include "services/nextendo_experiment.h"
+                  #include "services/nextendo_grpc_roots.h"
+
+                  void net_platform_init(void) { static int ok; if (!ok) { WSADATA w; WSAStartup(MAKEWORD(2, 2), &w); ok = 1; } }
+                  bool net_is_enabled(void) { return false; }
+                  void net_bsd_shutdown_all(void) {}
+                  NextendoIdTokenResult nextendo_id_token_set_identity(const NextendoIdTokenIdentity *id) { (void)id; return NEXTENDO_ID_TOKEN_OK; }
+                  void nextendo_id_token_clear(void) {}
+                  void nextendo_id_token_set_refresher(NextendoRefreshFn fn) { (void)fn; }
+                  const char *nextendo_id_token_last_reject(void) { return ""; }
+                  NxeProfile nxe_profile(void) { return NXE_OFF; }
+                  const char *nxe_profile_name(NxeProfile p) { (void)p; return "off"; }
+                  void nxe_set_network(const char *s, const char *n, const char *c) { (void)s; (void)n; (void)c; }
+                  void nxe_clear_network(void) {}
+                  void ngr_clear(void) {}
+
+                  int nextendo_auth_test_tls_connect(int fd, const char *host, const char *path,
+                                                     int use_system_roots, const char *ca_file,
+                                                     int *ca_loaded_out, const char **failure);
+                  int nextendo_auth_test_live_tls(const char *host, const char *port,
+                                                  int *ca_loaded_out, const char **failure);
+
+                  static SOCKET tcp_connect_host(const char *host, const char *port) {
+                      net_platform_init();
+                      struct addrinfo hints = {0}, *res = NULL;
+                      hints.ai_socktype = SOCK_STREAM;
+                      hints.ai_family = AF_UNSPEC;
+                      if (getaddrinfo(host, port, &hints, &res) != 0) return INVALID_SOCKET;
+                      SOCKET s = INVALID_SOCKET;
+                      for (struct addrinfo *it = res; it; it = it->ai_next) {
+                          s = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+                          if (s == INVALID_SOCKET) continue;
+                          if (connect(s, it->ai_addr, (int)it->ai_addrlen) == 0) break;
+                          closesocket(s);
+                          s = INVALID_SOCKET;
+                      }
+                      freeaddrinfo(res);
+                      return s;
+                  }
+
+                  int main(void) {
+                      int ca_loaded = 0;
+                      const char *failure = NULL;
+                      int ok = nextendo_auth_test_live_tls("nextendo.network", "443", &ca_loaded, &failure);
+                      printf("live_tls ok=%d ca_loaded=%d failure=%s\n", ok, ca_loaded, failure ? failure : "none");
+                      assert(ok == 1);
+                      assert(ca_loaded > 0);
+
+                      SOCKET s1 = tcp_connect_host("nextendo.network", "443");
+                      assert(s1 != INVALID_SOCKET);
+                      int empty_loaded = -1;
+                      const char *empty_fail = NULL;
+                      assert(nextendo_auth_test_tls_connect((int)s1, "nextendo.network", "/oauth/token?code=SECRET_WIN_1",
+                                                            0, NULL, &empty_loaded, &empty_fail) == 0);
+                      assert(empty_loaded == 0);
+                      assert(empty_fail && strstr(empty_fail, "No usable system CA certificate bundle was found"));
+                      closesocket(s1);
+
+                      SOCKET s2 = tcp_connect_host("nextendo.network", "443");
+                      assert(s2 != INVALID_SOCKET);
+                      int badhost_loaded = 0;
+                      const char *badhost_fail = NULL;
+                      assert(nextendo_auth_test_tls_connect((int)s2, "wrong-host.invalid", "/oauth/token?code=SECRET_WIN_2",
+                                                            1, NULL, &badhost_loaded, &badhost_fail) == 0);
+                      assert(badhost_loaded > 0);
+                      assert(badhost_fail && strstr(badhost_fail, "TLS handshake or certificate verification failed"));
+                      closesocket(s2);
+                      return 0;
+                  }
+                  ''', encoding="utf-8")
+                  subprocess.run(
+                      [
+                          "clang", "-std=gnu11", "-Wall", "-Wextra",
+                          "-DWIN32_LEAN_AND_MEAN", "-DHAVE_OPENSSL", "-DNEXTENDO_AUTH_TESTING",
+                          "-Iruntime", str(smoke_c), "runtime/services/nextendo_auth.c",
+                          "-o", str(smoke_exe),
+                          "-lssl", "-lcrypto", "-lws2_32", "-lcrypt32", "-lpthread",
+                      ],
+                      check=True,
+                  )
+                  win_tls_env = {
+                      "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+                      "WINDIR": os.environ.get("WINDIR", r"C:\Windows"),
+                      "TEMP": str(tmp_dir),
+                      "TMP": str(tmp_dir),
+                      "PATH": r"C:\Windows\System32;C:\Windows",
+                  }
+                  r_tls = subprocess.run(
+                      [str(smoke_exe)],
+                      cwd=str(app_dir),
+                      env=win_tls_env,
+                      capture_output=True, text=True, timeout=30,
+                  )
+                  assert r_tls.returncode == 0, f"Windows standalone TLS smoke test failed:\nstdout={r_tls.stdout}\nstderr={r_tls.stderr}"
+                  assert "live_tls ok=1" in r_tls.stdout, r_tls.stdout
+                  assert "verify_result=" in r_tls.stderr, r_tls.stderr
+                  assert "SECRET_WIN_1" not in r_tls.stderr and "SECRET_WIN_2" not in r_tls.stderr, r_tls.stderr
+                  smoke_exe.unlink(missing_ok=True)
+
+          print("Windows ZIP validation, schema check, TLS trust check, and headless CLI smoke tests passed")
           PY
 
       - name: Upload Windows Artifact

@@ -257,6 +257,208 @@ fail:
 int nextendo_auth_test_read_response(SSL *ssl,int *status,char **body,size_t *body_len,const char **failure){
     HttpResponse r;memset(&r,0,sizeof r);int ok=https_read_response(ssl,"/test",&r,failure);*status=r.status;*body=r.body;*body_len=r.body_len;return ok;}
 #endif
+static void sanitize_path_for_log(const char *path, char *out, size_t cap) {
+    if (!out || !cap) return;
+    if (!path || !path[0]) { snprintf(out, cap, "/"); return; }
+    size_t n = 0;
+    while (path[n] && path[n] != '?' && path[n] != '#' && n + 1 < cap) {
+        unsigned char c = (unsigned char)path[n];
+        out[n] = (c >= 0x20 && c < 0x7f) ? (char)c : '_';
+        n++;
+    }
+    out[n] = '\0';
+}
+#ifdef _WIN32
+/* Included after OpenSSL headers so wincrypt.h's X509_NAME macro cannot collide with openssl/x509.h. */
+#include <wincrypt.h>
+#ifndef szOID_ANY_ENHANCED_KEY_USAGE
+#define szOID_ANY_ENHANCED_KEY_USAGE "2.5.29.37.0"
+#endif
+
+/* Checks Windows store-level EKU constraints on a ROOT certificate.
+ * CRYPT_E_NOT_FOUND means no store-level EKU property is attached (valid for all purposes,
+ * subject to the certificate's own X.509 extensions enforced by OpenSSL).
+ * S_OK with cUsageIdentifier == 0 means explicitly disabled for all purposes in Windows. */
+static int win_cert_allowed_for_server_auth(PCCERT_CONTEXT cert) {
+    DWORD size = 0;
+    SetLastError(0);
+    if (!CertGetEnhancedKeyUsage(cert, CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG, NULL, &size)) {
+        return GetLastError() == (DWORD)CRYPT_E_NOT_FOUND ? 1 : 0;
+    }
+    if (size == 0) {
+        return GetLastError() == (DWORD)CRYPT_E_NOT_FOUND ? 1 : 0;
+    }
+    PCERT_ENHKEY_USAGE usage = (PCERT_ENHKEY_USAGE)malloc(size);
+    if (!usage) return 0;
+    int allowed = 0;
+    SetLastError(0);
+    if (CertGetEnhancedKeyUsage(cert, CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG, usage, &size)) {
+        if (usage->cUsageIdentifier == 0) {
+            allowed = (GetLastError() == (DWORD)CRYPT_E_NOT_FOUND) ? 1 : 0;
+        } else {
+            for (DWORD i = 0; i < usage->cUsageIdentifier; i++) {
+                const char *oid = usage->rgpszUsageIdentifier[i];
+                if (oid && (strcmp(oid, szOID_PKIX_KP_SERVER_AUTH) == 0 ||
+                            strcmp(oid, szOID_ANY_ENHANCED_KEY_USAGE) == 0)) {
+                    allowed = 1;
+                    break;
+                }
+            }
+        }
+    }
+    free(usage);
+    return allowed;
+}
+
+/* Loads trusted root CAs from the native Windows ROOT store (which merges LocalMachine,
+ * CurrentUser, and GPO roots) into OpenSSL's X509_STORE, while excluding any certificate
+ * listed in Windows' Disallowed store or restricted away from TLS server authentication. */
+static int load_windows_root_store(SSL_CTX *ctx) {
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    if (!store) return 0;
+    HCERTSTORE root_store = CertOpenSystemStoreW(0, L"ROOT");
+    if (!root_store) return 0;
+    HCERTSTORE disallowed_store = CertOpenSystemStoreW(0, L"Disallowed");
+
+    int loaded = 0;
+    PCCERT_CONTEXT cert = NULL;
+    while ((cert = CertEnumCertificatesInStore(root_store, cert)) != NULL) {
+        if ((cert->dwCertEncodingType & X509_ASN_ENCODING) == 0 || !cert->pbCertEncoded || cert->cbCertEncoded == 0)
+            continue;
+        if (disallowed_store) {
+            PCCERT_CONTEXT bad = CertFindCertificateInStore(
+                disallowed_store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_EXISTING, cert, NULL);
+            if (bad) {
+                CertFreeCertificateContext(bad);
+                continue;
+            }
+        }
+        if (!win_cert_allowed_for_server_auth(cert)) continue;
+
+        const unsigned char *der = cert->pbCertEncoded;
+        X509 *x = d2i_X509(NULL, &der, (long)cert->cbCertEncoded);
+        if (!x) {
+            ERR_clear_error();
+            continue;
+        }
+        if (X509_STORE_add_cert(store, x) == 1) {
+            loaded++;
+        } else {
+            unsigned long err = ERR_peek_last_error();
+            if (ERR_GET_REASON(err) == X509_R_CERT_ALREADY_IN_HASH_TABLE) loaded++;
+            ERR_clear_error();
+        }
+        X509_free(x);
+    }
+
+    if (disallowed_store) CertCloseStore(disallowed_store, 0);
+    CertCloseStore(root_store, 0);
+    ERR_clear_error();
+    return loaded;
+}
+#endif
+
+static int auth_configure_tls_ctx(SSL_CTX *ctx, int use_system_roots, const char *ca_file, int *ca_loaded_out) {
+    int loaded = 0;
+    int trust_ok = 0;
+    SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    if (ca_file != NULL) {
+        if (ca_file[0] != '\0' && SSL_CTX_load_verify_locations(ctx, ca_file, NULL) == 1) {
+            loaded = 1;
+            trust_ok = 1;
+        }
+        ERR_clear_error();
+        if (ca_loaded_out) *ca_loaded_out = loaded;
+        return trust_ok;
+    }
+    if (!use_system_roots) {
+        if (ca_loaded_out) *ca_loaded_out = 0;
+        return 0;
+    }
+    /* Preserve explicit SSL_CERT_FILE / SSL_CERT_DIR overrides on all platforms. */
+    int def_ok = SSL_CTX_set_default_verify_paths(ctx) == 1;
+    const char *env_file = getenv("SSL_CERT_FILE");
+    const char *env_dir = getenv("SSL_CERT_DIR");
+    if (def_ok && env_file && env_file[0]) {
+        FILE *f = fopen(env_file, "rb");
+        if (f) {
+            fclose(f);
+            trust_ok = 1;
+        }
+    }
+    if (def_ok && env_dir && env_dir[0]) trust_ok = 1;
+#ifdef _WIN32
+    /* On Windows, SSL_CTX_set_default_verify_paths() returns 1 even when MSYS2's compiled-in
+     * cert.pem is absent from the standalone ZIP. Load the native Windows ROOT store explicitly. */
+    int win_loaded = load_windows_root_store(ctx);
+    loaded += win_loaded;
+    if (win_loaded > 0) trust_ok = 1;
+#elif defined(__linux__)
+    static const char *const ca_files[] = {
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+    };
+    for (size_t i = 0; i < ARRAY_LEN(ca_files); i++) {
+        FILE *f = fopen(ca_files[i], "rb");
+        if (f) {
+            fclose(f);
+            if (SSL_CTX_load_verify_locations(ctx, ca_files[i], NULL) == 1) {
+                loaded++;
+                trust_ok = 1;
+            }
+        }
+    }
+    if (!trust_ok && def_ok) trust_ok = 1;
+#else
+    if (def_ok) trust_ok = 1;
+#endif
+    ERR_clear_error();
+    if (ca_loaded_out) *ca_loaded_out = loaded;
+    return trust_ok;
+}
+
+static int auth_tls_connect_fd(SSL_CTX *ctx, int fd, const char *host, const char *path, int ca_loaded,
+                               SSL **ssl_out, const char **failure) {
+    char spath[128];
+    sanitize_path_for_log(path, spath, sizeof spath);
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) {
+        *failure = "TLS session could not be created";
+        return 0;
+    }
+    if (SSL_set_tlsext_host_name(ssl, host) != 1 ||
+        X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), host, 0) != 1 ||
+        SSL_set_fd(ssl, fd) != 1) {
+        fprintf(stderr, "[nextendo] HTTPS %s: TLS session setup failed (ca_loaded=%d)\n", spath, ca_loaded);
+        ERR_clear_error();
+        SSL_free(ssl);
+        *failure = "TLS setup failed";
+        return 0;
+    }
+    ERR_clear_error();
+    int rc = SSL_connect(ssl);
+    long vr = SSL_get_verify_result(ssl);
+    if (rc == 1 && vr == X509_V_OK) {
+        *ssl_out = ssl;
+        return 1;
+    }
+    int ssl_err = (rc == 1) ? SSL_ERROR_NONE : SSL_get_error(ssl, rc);
+    unsigned long ossl_err = ERR_get_error();
+    const char *reason = ossl_err ? ERR_reason_error_string(ossl_err) : NULL;
+    const char *vstr = X509_verify_cert_error_string(vr);
+    fprintf(stderr,
+            "[nextendo] HTTPS %s: TLS handshake failed (connect_rc=%d, ssl_err=%d, verify_result=%ld [%s], openssl_reason=%s, ca_loaded=%d)\n",
+            spath, rc, ssl_err, vr, vstr ? vstr : "unknown", reason ? reason : "none", ca_loaded);
+    ERR_clear_error();
+    SSL_free(ssl);
+    *failure = "TLS handshake or certificate verification failed";
+    return 0;
+}
+
 static int wait_socket(net_sock_t s,int write_side,int seconds){fd_set f;FD_ZERO(&f);FD_SET(s,&f);struct timeval tv={seconds,0};int r=select((int)(s+1),write_side?NULL:&f,write_side?&f:NULL,NULL,&tv);return r>0;}
 static int tls_write_all(SSL*ssl,const char*b,size_t n){
     time_t deadline=time(NULL)+HTTP_IO_TIMEOUT_SEC;
@@ -295,14 +497,14 @@ static int https_request(const char*method,const char*path,const char*content_ty
         break;
     }freeaddrinfo(res);if(s==NET_BAD_SOCK){out->failure="TCP connection to nextendo.network:443 failed";return 0;}
     SSL_CTX*ctx=SSL_CTX_new(TLS_client_method());SSL*ssl=NULL;int ok=0;char *wire=NULL;const char *failure="TLS setup failed";
-    if(!ctx)goto done;SSL_CTX_set_mode(ctx,SSL_MODE_AUTO_RETRY);SSL_CTX_set_min_proto_version(ctx,TLS1_2_VERSION);SSL_CTX_set_verify(ctx,SSL_VERIFY_PEER,NULL);
-    int trust_ok=SSL_CTX_set_default_verify_paths(ctx)==1;
-#ifdef __linux__
-    static const char *const ca_files[]={"/etc/ssl/cert.pem","/etc/ssl/certs/ca-certificates.crt","/etc/pki/tls/certs/ca-bundle.crt","/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"};
-    for(size_t i=0;i<ARRAY_LEN(ca_files);i++){FILE*f=fopen(ca_files[i],"rb");if(f){fclose(f);if(SSL_CTX_load_verify_locations(ctx,ca_files[i],NULL)==1)trust_ok=1;}}
-#endif
-    if(!trust_ok){failure="No usable system CA certificate bundle was found";goto done;}
-    ssl=SSL_new(ctx);if(!ssl){failure="TLS session could not be created";goto done;}SSL_set_tlsext_host_name(ssl,"nextendo.network");SSL_set1_host(ssl,"nextendo.network");SSL_set_fd(ssl,(int)s);if(SSL_connect(ssl)!=1 || SSL_get_verify_result(ssl)!=X509_V_OK){failure="TLS handshake or certificate verification failed";goto done;}
+    int ca_loaded=0;
+    if(!ctx)goto done;
+    if(!auth_configure_tls_ctx(ctx,1,NULL,&ca_loaded)){
+        char spath[128];sanitize_path_for_log(path,spath,sizeof spath);
+        fprintf(stderr,"[nextendo] HTTPS %s: TLS trust store unavailable (ca_loaded=%d)\n",spath,ca_loaded);
+        failure="No usable system CA certificate bundle was found";goto done;
+    }
+    if(!auth_tls_connect_fd(ctx,(int)s,"nextendo.network",path,ca_loaded,&ssl,&failure))goto done;
     size_t bl=body?strlen(body):0;size_t cap=bl+65536;wire=malloc(cap);if(!wire)goto done;
     int n=snprintf(wire,cap,"%s %s HTTP/1.1\r\nHost: nextendo.network\r\nConnection: close\r\nAccept: application/json\r\n",method,path);
     if(n<0||(size_t)n>=cap)goto done;size_t w=(size_t)n;
@@ -314,6 +516,61 @@ static int https_request(const char*method,const char*path,const char*content_ty
     ok=1;
 done: if(wire){nextendo_auth_secure_clear(wire,cap);free(wire);}if(ssl)SSL_free(ssl);if(ctx)SSL_CTX_free(ctx);AUTH_CLOSE(s);if(!ok)out->failure=failure;return ok;
 }
+#ifdef NEXTENDO_AUTH_TESTING
+int nextendo_auth_test_tls_connect(int fd, const char *host, const char *path, int use_system_roots,
+                                   const char *ca_file, int *ca_loaded_out, const char **failure) {
+    const char *f = "TLS setup failed";
+    int ca_loaded = 0;
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) { if (failure) *failure = f; return 0; }
+    if (!auth_configure_tls_ctx(ctx, use_system_roots, ca_file, &ca_loaded)) {
+        char spath[128];
+        sanitize_path_for_log(path, spath, sizeof spath);
+        fprintf(stderr, "[nextendo] HTTPS %s: TLS trust store unavailable (ca_loaded=%d)\n", spath, ca_loaded);
+        if (ca_loaded_out) *ca_loaded_out = ca_loaded;
+        if (failure) *failure = "No usable system CA certificate bundle was found";
+        SSL_CTX_free(ctx);
+        return 0;
+    }
+    if (ca_loaded_out) *ca_loaded_out = ca_loaded;
+    SSL *ssl = NULL;
+    int ok = auth_tls_connect_fd(ctx, fd, host, path, ca_loaded, &ssl, &f);
+    if (ssl) {
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+    }
+    SSL_CTX_free(ctx);
+    if (failure) *failure = ok ? NULL : f;
+    return ok;
+}
+
+int nextendo_auth_test_live_tls(const char *host, const char *port, int *ca_loaded_out, const char **failure) {
+    net_platform_init();
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    if (getaddrinfo(host, port, &hints, &res) != 0) {
+        if (failure) *failure = "DNS lookup failed";
+        return 0;
+    }
+    net_sock_t s = NET_BAD_SOCK;
+    for (struct addrinfo *it = res; it; it = it->ai_next) {
+        s = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        if (s == NET_BAD_SOCK) continue;
+        if (connect(s, it->ai_addr, (auth_socklen_t)it->ai_addrlen) == 0) break;
+        AUTH_CLOSE(s);
+        s = NET_BAD_SOCK;
+    }
+    freeaddrinfo(res);
+    if (s == NET_BAD_SOCK) {
+        if (failure) *failure = "TCP connection failed";
+        return 0;
+    }
+    int ok = nextendo_auth_test_tls_connect((int)s, host, "/oauth/token", 1, NULL, ca_loaded_out, failure);
+    AUTH_CLOSE(s);
+    return ok;
+}
+#endif
 
 static int https_json(const char*method,const char*path,const char*ct,const char*body,const char*bearer,HttpResponse*out,JsonDoc*doc){if(!https_request(method,path,ct,body,bearer,out))return 0;if(!json_parse(doc,out->body,out->body_len)){http_response_free(out);return 0;}return 1;}
 static int safe_host(const char*s){if(!s||!*s||strlen(s)>=NEXTENDO_AUTH_HOST_CAP)return 0;for(;*s;s++)if(!((*s>='a'&&*s<='z')||(*s>='A'&&*s<='Z')||(*s>='0'&&*s<='9')||*s=='.'||*s=='-'))return 0;return 1;}

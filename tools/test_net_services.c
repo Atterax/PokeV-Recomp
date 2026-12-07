@@ -2650,6 +2650,7 @@ static void test_grpc_roots(void) {
 // the connection open. The token exchange's "TLS response read failed" (2026-12-03) was case 2.
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #include <signal.h>
 #include <sys/socket.h>
 int nextendo_auth_test_read_response(SSL *ssl, int *status, char **body, size_t *body_len, const char **failure);
@@ -2753,6 +2754,194 @@ static void test_https_reader_framing(void) {
     X509_free(crt);
     EVP_PKEY_free(key);
     printf("[test] nextendo HTTPS reader framing (close_notify, EOF, truncation) passed\n");
+}
+
+// ---- nextendo_auth TLS trust verification & sanitized diagnostics (Issue #105):
+// 1) valid CA-signed leaf -> accepted; 2) self-signed -> rejected; 3) unknown CA -> rejected;
+// 4) hostname mismatch -> rejected; 5) empty/missing trust store -> explicit failure;
+// 6) stderr diagnostics include connect_rc/ssl_err/verify_result/openssl_reason/ca_loaded and strip query secrets.
+int nextendo_auth_test_tls_connect(int fd, const char *host, const char *path, int use_system_roots,
+                                   const char *ca_file, int *ca_loaded_out, const char **failure);
+
+static void tls_add_ext(X509 *cert, X509 *issuer, int nid, const char *val) {
+    X509V3_CTX vctx;
+    X509V3_set_ctx_nodb(&vctx);
+    X509V3_set_ctx(&vctx, issuer, cert, NULL, NULL, 0);
+    X509_EXTENSION *ex = X509V3_EXT_conf_nid(NULL, &vctx, nid, (char *)val);
+    assert(ex != NULL);
+    assert(X509_add_ext(cert, ex, -1) == 1);
+    X509_EXTENSION_free(ex);
+}
+
+static X509 *tls_make_ca(EVP_PKEY *key, const char *cn, long serial) {
+    X509 *x = X509_new();
+    assert(x != NULL);
+    X509_set_version(x, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x), serial);
+    X509_gmtime_adj(X509_getm_notBefore(x), -60);
+    X509_gmtime_adj(X509_getm_notAfter(x), 3600);
+    X509_set_pubkey(x, key);
+    X509_NAME *subj = (X509_NAME *)X509_get_subject_name(x);
+    X509_NAME_add_entry_by_txt(subj, "CN", MBSTRING_ASC, (const unsigned char *)cn, -1, -1, 0);
+    X509_set_issuer_name(x, subj);
+    tls_add_ext(x, x, NID_basic_constraints, "critical,CA:TRUE");
+    tls_add_ext(x, x, NID_key_usage, "critical,keyCertSign,cRLSign");
+    assert(X509_sign(x, key, EVP_sha256()) > 0);
+    return x;
+}
+
+static X509 *tls_make_leaf(EVP_PKEY *leaf_key, X509 *ca_cert, EVP_PKEY *ca_key,
+                           const char *cn, const char *san, long serial) {
+    X509 *x = X509_new();
+    assert(x != NULL);
+    X509_set_version(x, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x), serial);
+    X509_gmtime_adj(X509_getm_notBefore(x), -60);
+    X509_gmtime_adj(X509_getm_notAfter(x), 3600);
+    X509_set_pubkey(x, leaf_key);
+    X509_NAME *subj = (X509_NAME *)X509_get_subject_name(x);
+    X509_NAME_add_entry_by_txt(subj, "CN", MBSTRING_ASC, (const unsigned char *)cn, -1, -1, 0);
+    X509_set_issuer_name(x, ca_cert ? X509_get_subject_name(ca_cert) : subj);
+    tls_add_ext(x, ca_cert ? ca_cert : x, NID_basic_constraints, "critical,CA:FALSE");
+    tls_add_ext(x, ca_cert ? ca_cert : x, NID_subject_alt_name, san);
+    assert(X509_sign(x, ca_key ? ca_key : leaf_key, EVP_sha256()) > 0);
+    return x;
+}
+
+typedef struct { int fd; EVP_PKEY *key; X509 *crt; } TlsAcceptSrv;
+static void *tls_accept_srv(void *p) {
+    TlsAcceptSrv *s = p;
+    SSL_CTX *c = SSL_CTX_new(TLS_server_method());
+    assert(c != NULL);
+    assert(SSL_CTX_use_certificate(c, s->crt) == 1);
+    assert(SSL_CTX_use_PrivateKey(c, s->key) == 1);
+    SSL *ssl = SSL_new(c);
+    SSL_set_fd(ssl, s->fd);
+    if (SSL_accept(ssl) == 1) {
+        char buf[16];
+        SSL_read(ssl, buf, sizeof buf);
+        SSL_shutdown(ssl);
+    }
+    shutdown(s->fd, SHUT_RDWR);
+    close(s->fd);
+    SSL_free(ssl);
+    SSL_CTX_free(c);
+    return NULL;
+}
+
+static int run_auth_tls_case(EVP_PKEY *srv_key, X509 *srv_crt, const char *host, const char *path,
+                             int use_system_roots, const char *ca_file, int *ca_loaded, const char **failure) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    struct timeval tv = {5, 0};
+    setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    TlsAcceptSrv arg = {sv[1], srv_key, srv_crt};
+    pthread_t th;
+    assert(pthread_create(&th, NULL, tls_accept_srv, &arg) == 0);
+    int ok = nextendo_auth_test_tls_connect(sv[0], host, path, use_system_roots, ca_file, ca_loaded, failure);
+    shutdown(sv[0], SHUT_RDWR);
+    close(sv[0]);
+    pthread_join(th, NULL);
+    return ok;
+}
+
+static void test_nextendo_auth_tls_trust_and_logs(void) {
+    EVP_PKEY *ca_key = EVP_EC_gen("P-256");
+    EVP_PKEY *other_ca_key = EVP_EC_gen("P-256");
+    EVP_PKEY *leaf_key = EVP_EC_gen("P-256");
+    assert(ca_key && other_ca_key && leaf_key);
+
+    X509 *trusted_ca = tls_make_ca(ca_key, "PokeV Test Trusted CA", 10);
+    X509 *unknown_ca = tls_make_ca(other_ca_key, "PokeV Test Unknown CA", 11);
+    X509 *valid_leaf = tls_make_leaf(leaf_key, trusted_ca, ca_key, "nextendo.network", "DNS:nextendo.network", 100);
+    X509 *wrong_host_leaf = tls_make_leaf(leaf_key, trusted_ca, ca_key, "wrong.example", "DNS:wrong.example", 101);
+    X509 *unknown_ca_leaf = tls_make_leaf(leaf_key, unknown_ca, other_ca_key, "nextendo.network", "DNS:nextendo.network", 102);
+    X509 *self_signed_leaf = tls_make_leaf(leaf_key, NULL, NULL, "nextendo.network", "DNS:nextendo.network", 103);
+
+    char ca_path[] = "/tmp/pokev_auth_ca_XXXXXX";
+    int cafd = mkstemp(ca_path);
+    assert(cafd >= 0);
+    FILE *caf = fdopen(cafd, "wb");
+    assert(caf && PEM_write_X509(caf, trusted_ca) == 1);
+    fclose(caf);
+
+    char log_path[] = "/tmp/pokev_auth_tls_log_XXXXXX";
+    int logfd = mkstemp(log_path);
+    assert(logfd >= 0);
+    fflush(stderr);
+    int saved_err = dup(STDERR_FILENO);
+    assert(saved_err >= 0 && dup2(logfd, STDERR_FILENO) >= 0);
+    close(logfd);
+
+    const char *secret_path = "/oauth/token?code=SECRET_CODE_123&access_token=SECRET_TOK_456&code_verifier=SECRET_VER_789";
+    const char *failure = NULL;
+    int ca_loaded = -1;
+
+    // 1. Valid CA-signed certificate -> handshake succeeds
+    assert(run_auth_tls_case(leaf_key, valid_leaf, "nextendo.network", "/oauth/token", 0, ca_path, &ca_loaded, &failure) == 1);
+    assert(ca_loaded == 1 && failure == NULL);
+
+    // 2. Self-signed certificate -> rejected
+    assert(run_auth_tls_case(leaf_key, self_signed_leaf, "nextendo.network", secret_path, 0, ca_path, &ca_loaded, &failure) == 0);
+    assert(failure && strstr(failure, "TLS handshake or certificate verification failed"));
+
+    // 3. Unknown CA -> rejected
+    assert(run_auth_tls_case(leaf_key, unknown_ca_leaf, "nextendo.network", secret_path, 0, ca_path, &ca_loaded, &failure) == 0);
+    assert(failure && strstr(failure, "TLS handshake or certificate verification failed"));
+
+    // 4. Hostname mismatch -> rejected
+    assert(run_auth_tls_case(leaf_key, wrong_host_leaf, "nextendo.network", secret_path, 0, ca_path, &ca_loaded, &failure) == 0);
+    assert(failure && strstr(failure, "TLS handshake or certificate verification failed"));
+
+    // 5. Empty or missing trust store -> explicit failure
+    assert(run_auth_tls_case(leaf_key, valid_leaf, "nextendo.network", secret_path, 0, NULL, &ca_loaded, &failure) == 0);
+    assert(ca_loaded == 0 && failure && strstr(failure, "No usable system CA certificate bundle was found"));
+    assert(run_auth_tls_case(leaf_key, valid_leaf, "nextendo.network", secret_path, 0, "/tmp/pokev_nonexistent_ca_bundle.pem", &ca_loaded, &failure) == 0);
+    assert(ca_loaded == 0 && failure && strstr(failure, "No usable system CA certificate bundle was found"));
+
+    fflush(stderr);
+    assert(dup2(saved_err, STDERR_FILENO) >= 0);
+    close(saved_err);
+
+    // 6. Verify diagnostic content and ensure zero secret leakage
+    FILE *lf = fopen(log_path, "rb");
+    assert(lf != NULL);
+    fseek(lf, 0, SEEK_END);
+    long sz = ftell(lf);
+    fseek(lf, 0, SEEK_SET);
+    assert(sz > 0);
+    char *log = calloc(1, (size_t)sz + 1);
+    assert(log && fread(log, 1, (size_t)sz, lf) == (size_t)sz);
+    fclose(lf);
+
+    assert(strstr(log, "[nextendo] HTTPS /oauth/token: TLS handshake failed") != NULL);
+    assert(strstr(log, "connect_rc=") != NULL);
+    assert(strstr(log, "ssl_err=") != NULL);
+    assert(strstr(log, "verify_result=") != NULL);
+    assert(strstr(log, "openssl_reason=") != NULL);
+    assert(strstr(log, "ca_loaded=") != NULL);
+    assert(strstr(log, "TLS trust store unavailable (ca_loaded=0)") != NULL);
+    assert(strstr(log, "SECRET_CODE_123") == NULL);
+    assert(strstr(log, "SECRET_TOK_456") == NULL);
+    assert(strstr(log, "SECRET_VER_789") == NULL);
+    assert(strstr(log, "code=") == NULL);
+    assert(strstr(log, "access_token=") == NULL);
+    assert(strstr(log, "code_verifier=") == NULL);
+
+    free(log);
+    unlink(log_path);
+    unlink(ca_path);
+    X509_free(trusted_ca);
+    X509_free(unknown_ca);
+    X509_free(valid_leaf);
+    X509_free(wrong_host_leaf);
+    X509_free(unknown_ca_leaf);
+    X509_free(self_signed_leaf);
+    EVP_PKEY_free(ca_key);
+    EVP_PKEY_free(other_ca_key);
+    EVP_PKEY_free(leaf_key);
+    printf("[test] nextendo auth TLS trust verification and sanitized diagnostics passed\n");
 }
 #endif
 
@@ -3944,6 +4133,7 @@ int main(int argc, char **argv) {
     test_eventfd_nsd_logs();
 #if defined(HAVE_OPENSSL) && !defined(_WIN32)
     test_https_reader_framing();
+    test_nextendo_auth_tls_trust_and_logs();
     test_grpc_roots();
     test_bcat_sync_ends();
     test_error_applet_code_log();
