@@ -1663,7 +1663,8 @@ static void bcat_file_handler(Service *s, IpcReq *req, IpcResp *resp) {
             break;
         }
         if (off >= f->size || !b || b->size == 0) {
-            OUT(uint64_t, 0) = 0;
+            uint64_t zero = 0;
+            memcpy(resp->data, &zero, sizeof zero);
             resp_size(resp, 8);
             resp->result = 0;
             break;
@@ -1701,7 +1702,7 @@ static void bcat_file_handler(Service *s, IpcReq *req, IpcResp *resp) {
             resp->result = BCAT_RESULT_IO_ERROR;
             break;
         }
-        OUT(uint64_t, 0) = done;
+        memcpy(resp->data, &done, sizeof done);
         resp_size(resp, 8);
         resp->result = 0;
         break;
@@ -1711,7 +1712,7 @@ static void bcat_file_handler(Service *s, IpcReq *req, IpcResp *resp) {
             resp->result = BCAT_RESULT_NOT_OPEN;
             break;
         }
-        OUT(int64_t, 0) = f->size;
+        memcpy(resp->data, &f->size, sizeof f->size);
         resp_size(resp, 8);
         resp->result = 0;
         break;

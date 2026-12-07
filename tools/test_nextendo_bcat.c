@@ -351,7 +351,9 @@ int main(int argc, char **argv) {
     int64_t off = 0;
     uint8_t rbuf[16] = {0};
     IpcResp rr = call_svc(fsvc, 1, &off, sizeof off, rbuf, sizeof rbuf);
-    assert(rr.result == 0 && *(uint64_t *)rr.data == 4 && memcmp(rbuf, "\x1d\xde\xc3\x78", 4) == 0);
+    uint64_t nread = 0;
+    memcpy(&nread, rr.data, sizeof nread);
+    assert(rr.result == 0 && nread == 4 && memcmp(rbuf, "\x1d\xde\xc3\x78", 4) == 0);
     close_svc(fsvc);
     close_svc(sto);
     printf("[test] 1 & 13. HTTP 200 valid ZIP, async IPC sync, manifest & read passed\n");

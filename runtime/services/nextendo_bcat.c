@@ -1496,7 +1496,8 @@ static bool nb_load_pem_ca(SSL_CTX *ctx, const char *pem) {
 
 #ifdef _WIN32
 // Dynamically import trusted root CAs from Windows Root Certificate Store via crypt32.dll (no extra link lib needed).
-static bool nb_load_windows_root_store(SSL_CTX *ctx) {
+// Returns the number of certificates added to ctx's X509_STORE (0 if unavailable or empty).
+static int nb_load_windows_root_store(SSL_CTX *ctx) {
     typedef void *HCERTSTORE_T;
     typedef struct {
         DWORD dwCertEncodingType;
@@ -1510,7 +1511,7 @@ static bool nb_load_windows_root_store(SSL_CTX *ctx) {
     typedef BOOL (WINAPI *FnClose)(HCERTSTORE_T, DWORD);
 
     HMODULE hmod = LoadLibraryA("crypt32.dll");
-    if (!hmod) return false;
+    if (!hmod) return 0;
     FnOpen pOpen = (FnOpen)(void *)GetProcAddress(hmod, "CertOpenSystemStoreA");
     FnEnum pEnum = (FnEnum)(void *)GetProcAddress(hmod, "CertEnumCertificatesInStore");
     FnClose pClose = (FnClose)(void *)GetProcAddress(hmod, "CertCloseStore");
@@ -1533,7 +1534,7 @@ static bool nb_load_windows_root_store(SSL_CTX *ctx) {
         }
     }
     FreeLibrary(hmod);
-    return loaded > 0;
+    return loaded;
 }
 
 #ifdef NEXTENDO_BCAT_TESTING
@@ -1544,12 +1545,7 @@ int nextendo_bcat_test_windows_root_store(const char *tls_probe_host, uint16_t t
     if (!ctx) return -1;
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    if (!nb_load_windows_root_store(ctx)) {
-        SSL_CTX_free(ctx);
-        return -1;
-    }
-    X509_STORE *xstore = SSL_CTX_get_cert_store(ctx);
-    int ncerts = xstore ? sk_X509_OBJECT_num(X509_STORE_get0_objects(xstore)) : 0;
+    int ncerts = nb_load_windows_root_store(ctx);
     if (ncerts <= 0) {
         SSL_CTX_free(ctx);
         return -1;
@@ -1783,7 +1779,7 @@ static NextendoBcatStatus nb_https_get(const char *host, uint16_t port, const ch
     } else {
         trust_ok = SSL_CTX_set_default_verify_paths(ctx) == 1;
 #ifdef _WIN32
-        if (nb_load_windows_root_store(ctx)) trust_ok = true;
+        if (nb_load_windows_root_store(ctx) > 0) trust_ok = true;
 #elif defined(__APPLE__)
         {
             FILE *f = fopen("/etc/ssl/cert.pem", "rb");
