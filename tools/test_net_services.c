@@ -816,14 +816,19 @@ static void test_tls_handshake(int tls_port, const char *ca_path) {
     Service *conn3 = r.objects[0];
     call_svc(conn3, 0, &fd3, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
     call_svc(conn3, 1, NULL, 0, "127.0.0.1", 10, NULL, 0, NULL, 0, NULL, 0);
+    uint8_t enable_alpn_in[8] = {1, 0, 0, 0, 3, 0, 0, 0};  // SetOption(flag=1, SslOptionType_EnableAlpn=3)
+    r = call_svc(conn3, 22, enable_alpn_in, sizeof enable_alpn_in, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == 0);
     const uint8_t alpn[] = {2, 'h', '2'};
-    call_svc(conn3, 22, NULL, 0, alpn, sizeof alpn, NULL, 0, NULL, 0, NULL, 0);
+    r = call_svc(conn3, 26, NULL, 0, alpn, sizeof alpn, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == 0);
     r = call_svc(conn3, 8, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
     assert(r.result == 0);
 
     char alpn_out[16] = {0};
-    r = call_svc(conn3, 23, NULL, 0, NULL, 0, NULL, 0, alpn_out, sizeof alpn_out, NULL, 0);
-    assert(r.result == 0 && *(uint32_t *)r.data == 2 && !memcmp(alpn_out, "h2", 2));
+    r = call_svc(conn3, 27, NULL, 0, NULL, 0, NULL, 0, alpn_out, sizeof alpn_out, NULL, 0);
+    assert(r.result == 0 && r.data_size == 8 && *(uint32_t *)r.data == 1 && *(uint32_t *)(r.data + 4) == 2 &&
+           !memcmp(alpn_out, "h2", 2));
 
     const char ping[] = "ping\n";
     r = call_svc(conn3, 11, NULL, 0, ping, 5, NULL, 0, NULL, 0, NULL, 0);
@@ -1997,6 +2002,372 @@ static void test_sfdnsres_layouts(void) {
     close_svc(dns);
     g_settings.net_enabled = false;
     printf("[test] sfdnsres cmd 12 / cmd 6 layouts and address format passed\n");
+}
+
+static int sdk_decode_hostent(const uint8_t *b, size_t n, char *name_out, size_t name_cap,
+                              uint8_t addrs_out[8][4], size_t *used) {
+    size_t pos = 0;
+    size_t nl = strnlen((const char *)b, n);
+    if (nl >= n) return -1;  // missing NUL terminator for h_name
+    if (name_out && name_cap) {
+        size_t cp = nl < name_cap - 1 ? nl : name_cap - 1;
+        memcpy(name_out, b, cp);
+        name_out[cp] = '\0';
+    }
+    pos += nl + 1;
+    if (pos + 4 > n) return -1;
+    uint32_t naliases = rd32be(b + pos);
+    pos += 4;
+    for (uint32_t i = 0; i < naliases; i++) {
+        size_t al = strnlen((const char *)b + pos, n - pos);
+        if (pos + al >= n) return -1;
+        pos += al + 1;
+    }
+    if (pos + 8 > n) return -1;
+    uint16_t addrtype = rd16be(b + pos);
+    uint16_t addrlen = rd16be(b + pos + 2);
+    uint32_t naddrs = rd32be(b + pos + 4);
+    pos += 8;
+    if (addrtype != BSD_AF_INET || addrlen != 4) return -1;
+    if (pos + (size_t)naddrs * 4 > n) return -1;
+    int got = 0;
+    for (uint32_t i = 0; i < naddrs; i++, pos += 4) {
+        if (got < 8) {
+            // Switch SDK reads wire u32 and applies ntohl (reversing the 4 wire bytes into network-order in_addr).
+            uint32_t raw_le;
+            memcpy(&raw_le, b + pos, 4);
+            uint32_t net_val = ntohl(raw_le);
+            memcpy(addrs_out[got], &net_val, 4);
+            got++;
+        }
+    }
+    *used = pos;
+    return got;
+}
+
+static void test_sfdnsres_hostent(void) {
+    Service *dns = service_lookup("sfdnsres");
+    uint8_t buf[512];
+    uint8_t raw_in[20] = {0};
+    uint32_t opt_ver = 1, num_opt = 3;
+    memcpy(raw_in + 0, &opt_ver, 4);
+    memcpy(raw_in + 4, &num_opt, 4);
+    uint8_t opts60[60] = {0x00, 0x00, 0x75, 0x31, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x01, 0x01};
+    IpcReq req;
+    IpcResp resp;
+    char hname[128];
+    uint8_t addrs[8][4];
+    size_t used = 0;
+
+    // 1. Offline fail-closed: cmd 10 (size +0, h_errno +4, errno +8) and cmd 2 (h_errno +0, errno +4, size +8).
+    g_settings.net_enabled = false;
+    memset(buf, 0xCC, sizeof buf);
+    const char loop_host[] = "127.0.0.1";
+    memset(&req, 0, sizeof req);
+    memset(&resp, 0, sizeof resp);
+    req.cmd = 10;
+    req.data = raw_in;
+    req.data_size = sizeof raw_in;
+    req.na = 2;
+    req.a[0].addr = (uint64_t)(uintptr_t)loop_host;
+    req.a[0].size = sizeof loop_host;
+    req.a[1].addr = (uint64_t)(uintptr_t)opts60;
+    req.a[1].size = sizeof opts60;
+    req.nb = 1;
+    req.b[0].addr = (uint64_t)(uintptr_t)buf;
+    req.b[0].size = sizeof buf;
+    dns->handler(dns, &req, &resp);
+    assert(resp.result == 0 && resp.data_size == 12);
+    assert(*(uint32_t *)resp.data == 0 && *(int32_t *)(resp.data + 4) == 3 && *(int32_t *)(resp.data + 8) == BSD_ENETDOWN);
+    assert(buf[0] == 0xCC);
+
+    memset(&resp, 0, sizeof resp);
+    req.cmd = 2;
+    req.na = 1;
+    dns->handler(dns, &req, &resp);
+    assert(resp.result == 0 && resp.data_size == 12);
+    assert(*(int32_t *)resp.data == 3 && *(int32_t *)(resp.data + 4) == BSD_ENETDOWN && *(uint32_t *)(resp.data + 8) == 0);
+
+    // 2. Online cmd 10 with numeric IPv4 "127.0.0.1" + 60B options (exact Violet 4.0.0 IPC shape).
+    g_settings.net_enabled = true;
+    memset(buf, 0xAA, sizeof buf);
+    memset(&resp, 0, sizeof resp);
+    req.cmd = 10;
+    req.na = 2;
+    dns->handler(dns, &req, &resp);
+    uint32_t sz10 = *(uint32_t *)resp.data;
+    assert(resp.result == 0 && resp.data_size == 12 && sz10 > 0);
+    assert(*(int32_t *)(resp.data + 4) == 0 && *(int32_t *)(resp.data + 8) == 0);
+    int n = sdk_decode_hostent(buf, sz10, hname, sizeof hname, addrs, &used);
+    assert(n >= 1 && used == sz10);
+    assert(!strcmp(hname, "127.0.0.1"));
+    assert(!memcmp(addrs[0], "\x7f\x00\x00\x01", 4));
+    // Verify exact wire byte-reversal at the end of the 1-address hostent: 01 00 00 7f.
+    assert(!memcmp(buf + sz10 - 4, "\x01\x00\x00\x7f", 4));
+
+    // 3. Online cmd 2 with numeric IPv4 "127.0.0.1": legacy OutRaw order (h_errno +0, errno +4, size +8).
+    memset(buf, 0xAA, sizeof buf);
+    memset(&resp, 0, sizeof resp);
+    req.cmd = 2;
+    req.na = 1;
+    dns->handler(dns, &req, &resp);
+    uint32_t sz2 = *(uint32_t *)(resp.data + 8);
+    assert(resp.result == 0 && resp.data_size == 12 && sz2 == sz10);
+    assert(*(int32_t *)resp.data == 0 && *(int32_t *)(resp.data + 4) == 0);
+    n = sdk_decode_hostent(buf, sz2, hname, sizeof hname, addrs, &used);
+    assert(n >= 1 && used == sz2 && !memcmp(addrs[0], "\x7f\x00\x00\x01", 4));
+
+    // 4. Redirected Nintendo domain via cmd 10 resolves to redirected IPv4.
+    snprintf(g_settings.net_redirect_host, sizeof g_settings.net_redirect_host, "127.0.0.1");
+    const char nncs_host[] = "nncs1-lp1.n.n.srv.nintendo.net";
+    memset(&resp, 0, sizeof resp);
+    req.cmd = 10;
+    req.na = 2;
+    req.a[0].addr = (uint64_t)(uintptr_t)nncs_host;
+    req.a[0].size = sizeof nncs_host;
+    dns->handler(dns, &req, &resp);
+    sz10 = *(uint32_t *)resp.data;
+    assert(resp.result == 0 && resp.data_size == 12 && sz10 > 0);
+    assert(*(int32_t *)(resp.data + 4) == 0 && *(int32_t *)(resp.data + 8) == 0);
+    n = sdk_decode_hostent(buf, sz10, hname, sizeof hname, addrs, &used);
+    assert(n >= 1 && used == sz10 && !memcmp(addrs[0], "\x7f\x00\x00\x01", 4));
+    g_settings.net_redirect_host[0] = 0;
+
+    // 5. Non-NUL-terminated hostname buffer resolves safely within bounds.
+    const uint8_t non_nul_ip[9] = {'1', '2', '7', '.', '0', '.', '0', '.', '1'};
+    memset(&resp, 0, sizeof resp);
+    req.a[0].addr = (uint64_t)(uintptr_t)non_nul_ip;
+    req.a[0].size = sizeof non_nul_ip;
+    dns->handler(dns, &req, &resp);
+    sz10 = *(uint32_t *)resp.data;
+    assert(resp.data_size == 12 && sz10 > 0 && *(int32_t *)(resp.data + 4) == 0);
+    n = sdk_decode_hostent(buf, sz10, hname, sizeof hname, addrs, &used);
+    assert(n >= 1 && !memcmp(addrs[0], "\x7f\x00\x00\x01", 4));
+
+    // 6. Invalid / edge inputs: missing buffer, null addr, >255-byte name, tiny output buffer.
+    memset(&req, 0, sizeof req);
+    memset(&resp, 0, sizeof resp);
+    req.cmd = 10;
+    dns->handler(dns, &req, &resp);
+    assert(resp.data_size == 12 && *(uint32_t *)resp.data == 0 && *(int32_t *)(resp.data + 4) == 1 &&
+           *(int32_t *)(resp.data + 8) == BSD_EINVAL);
+
+    req.na = 1;
+    req.a[0].addr = 0;
+    req.a[0].size = 64;
+    memset(&resp, 0, sizeof resp);
+    dns->handler(dns, &req, &resp);
+    assert(resp.data_size == 12 && *(uint32_t *)resp.data == 0 && *(int32_t *)(resp.data + 4) == 1 &&
+           *(int32_t *)(resp.data + 8) == BSD_EINVAL);
+
+    char overlong[300];
+    memset(overlong, 'a', sizeof overlong);
+    req.a[0].addr = (uint64_t)(uintptr_t)overlong;
+    req.a[0].size = sizeof overlong;
+    memset(&resp, 0, sizeof resp);
+    dns->handler(dns, &req, &resp);
+    assert(resp.data_size == 12 && *(uint32_t *)resp.data == 0 && *(int32_t *)(resp.data + 4) == 1 &&
+           *(int32_t *)(resp.data + 8) == BSD_EINVAL);
+
+    uint8_t tiny[8];
+    req.a[0].addr = (uint64_t)(uintptr_t)loop_host;
+    req.a[0].size = sizeof loop_host;
+    req.nb = 1;
+    req.b[0].addr = (uint64_t)(uintptr_t)tiny;
+    req.b[0].size = sizeof tiny;
+    memset(&resp, 0, sizeof resp);
+    dns->handler(dns, &req, &resp);
+    assert(resp.data_size == 12 && *(uint32_t *)resp.data == 0 && *(int32_t *)(resp.data + 4) == 3 &&
+           *(int32_t *)(resp.data + 8) == BSD_ENOBUFS);
+
+    close_svc(dns);
+    g_settings.net_enabled = false;
+    printf("[test] sfdnsres cmd 10 / cmd 2 GetHostByName hostent serialization passed\n");
+}
+
+static void test_ssl_connection_options_and_alpn(void) {
+    const uint32_t SSL_INVALID_ARG = MAKE_RESULT(123, 102);
+    g_settings.net_enabled = true;
+    Service *ssl_svc = service_lookup("ssl");
+    Service *bsd = service_lookup("bsd:u");
+    assert(ssl_svc && bsd);
+
+    uint32_t ssl_ver[4] = {0x20, 0, 0, 0};  // TLS 1.2
+    IpcResp r = call_svc(ssl_svc, 0, ssl_ver, sizeof ssl_ver, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == 0 && r.nobjects == 1);
+    Service *ctx = r.objects[0];
+
+    r = call_svc(ctx, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == 0 && r.nobjects == 1);
+    Service *conn = r.objects[0];
+
+    // --- SetOption (cmd 22): InRaw = { u8 flag (+0), u8 pad[3], u32 SslOptionType (+4) } ---
+    // 1. Default GetOption (cmd 23) values for options 0, 1, 2 are 0 (1-byte OutRaw).
+    for (uint32_t opt = 0; opt <= 2; opt++) {
+        r = call_svc(conn, 23, &opt, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        assert(r.result == 0 && r.data_size == 1 && r.data[0] == 0);
+    }
+
+    // 2. Valid SetOption for DoNotCloseSocket(0), GetServerCertChain(1), SkipDefaultVerify(2), EnableAlpn(3).
+    for (uint32_t opt = 0; opt <= 3; opt++) {
+        uint8_t in[8] = {0};
+        in[0] = 1;
+        memcpy(in + 4, &opt, 4);
+        r = call_svc(conn, 22, in, sizeof in, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        assert(r.result == 0 && r.data_size == 0);
+    }
+    // Verify GetOption reads back 1 for 0, 1, 2, and rejects SetOption-only EnableAlpn(3).
+    for (uint32_t opt = 0; opt <= 2; opt++) {
+        r = call_svc(conn, 23, &opt, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        assert(r.result == 0 && r.data_size == 1 && r.data[0] == 1);
+    }
+    uint32_t opt_alpn = 3;
+    r = call_svc(conn, 23, &opt_alpn, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == SSL_INVALID_ARG);
+
+    // Clear GetServerCertChain(1) back to 0 and verify.
+    {
+        uint8_t in[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+        r = call_svc(conn, 22, in, sizeof in, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        assert(r.result == 0);
+        uint32_t opt1 = 1;
+        r = call_svc(conn, 23, &opt1, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        assert(r.result == 0 && r.data_size == 1 && r.data[0] == 0);
+    }
+
+    // 3. Unknown options and malformed/short InRaw fail with SSL_INVALID_ARG (never silent success).
+    {
+        uint8_t bad_opt[8] = {1, 0, 0, 0, 99, 0, 0, 0};
+        r = call_svc(conn, 22, bad_opt, sizeof bad_opt, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        assert(r.result == SSL_INVALID_ARG);
+        uint32_t unk = 4;
+        r = call_svc(conn, 23, &unk, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        assert(r.result == SSL_INVALID_ARG);
+        r = call_svc(conn, 22, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        assert(r.result == SSL_INVALID_ARG);
+        r = call_svc(conn, 22, bad_opt, 7, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        assert(r.result == SSL_INVALID_ARG);
+        r = call_svc(conn, 23, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        assert(r.result == SSL_INVALID_ARG);
+        r = call_svc(conn, 23, &unk, 3, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        assert(r.result == SSL_INVALID_ARG);
+    }
+
+    // 4. DoNotCloseSocket(0) must be rejected once SetSocketDescriptor(cmd 0) has been called (libnx ssl.h:174).
+    int32_t tcp_in[3] = {BSD_AF_INET, BSD_SOCK_STREAM, BSD_IPPROTO_TCP};
+    r = call_svc(bsd, 2, tcp_in, sizeof tcp_in, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    int32_t fd = *(int32_t *)r.data;
+    assert(fd >= 0);
+    r = call_svc(conn, 0, &fd, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == 0);
+    {
+        uint8_t dnc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        r = call_svc(conn, 22, dnc, sizeof dnc, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        assert(r.result == SSL_INVALID_ARG);
+    }
+
+    // --- SetNextAlpnProto (cmd 26) & GetNextAlpnProto (cmd 27) ---
+    // 5. Missing, empty, 1-byte, zero-entry, and truncated ALPN lists must fail with SSL_INVALID_ARG.
+    r = call_svc(conn, 26, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == SSL_INVALID_ARG);
+    const uint8_t bad1[1] = {1};
+    r = call_svc(conn, 26, NULL, 0, bad1, sizeof bad1, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == SSL_INVALID_ARG);
+    const uint8_t bad_zero[2] = {0, 'a'};
+    r = call_svc(conn, 26, NULL, 0, bad_zero, sizeof bad_zero, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == SSL_INVALID_ARG);
+    const uint8_t bad_trunc[3] = {5, 'h', '2'};
+    r = call_svc(conn, 26, NULL, 0, bad_trunc, sizeof bad_trunc, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == SSL_INVALID_ARG);
+
+    // 6. Valid ALPN list (single and multi-protocol) succeeds.
+    const uint8_t alpn_multi[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    r = call_svc(conn, 26, NULL, 0, alpn_multi, sizeof alpn_multi, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == 0);
+
+    // 7. GetNextAlpnProto (cmd 27): missing out_buf fails; valid out_buf before handshake returns NoSupport(0), len=0.
+    r = call_svc(conn, 27, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == SSL_INVALID_ARG);
+    char alpn_out[16];
+    memset(alpn_out, 0x5A, sizeof alpn_out);
+    r = call_svc(conn, 27, NULL, 0, NULL, 0, NULL, 0, alpn_out, sizeof alpn_out, NULL, 0);
+    assert(r.result == 0 && r.data_size == 8 && *(uint32_t *)r.data == 0 && *(uint32_t *)(r.data + 4) == 0);
+
+    close_svc(conn);
+    close_svc(ctx);
+    call_svc(bsd, 26, &fd, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    close_svc(bsd);
+    close_svc(ssl_svc);
+    g_settings.net_enabled = false;
+    printf("[test] ssl IConnection cmd 22/23 (SetOption/GetOption) and cmd 26/27 (ALPN) passed\n");
+}
+
+static void test_nsd_sfdnsres_ssl_hostname_separation(void) {
+    g_settings.net_enabled = true;
+    // Simulate Nextendo network-config active: server_host -> 127.0.0.1, nat_host -> 127.0.0.1.
+    nxe_set_network("127.0.0.1", "127.0.0.1", NULL);
+
+    // 1. nsd:u Resolve/ResolveEx expands '%' -> 'lp1' and preserves the original Nintendo FQDN (not overwritten).
+    Service *nsd = service_lookup("nsd:u");
+    assert(nsd);
+    const char tmpl[] = "v3-%.vp.n.srv.nintendo.net";
+    char nsd_out[256] = {0};
+    IpcResp r = call_svc(nsd, 20, NULL, 0, tmpl, sizeof tmpl, NULL, 0, nsd_out, sizeof nsd_out, NULL, 0);
+    assert(r.result == 0 && !strcmp(nsd_out, "v3-lp1.vp.n.srv.nintendo.net"));
+    memset(nsd_out, 0, sizeof nsd_out);
+    r = call_svc(nsd, 21, NULL, 0, tmpl, sizeof tmpl, NULL, 0, nsd_out, sizeof nsd_out, NULL, 0);
+    assert(r.result == 0 && !strcmp(nsd_out, "v3-lp1.vp.n.srv.nintendo.net"));
+    close_svc(nsd);
+
+    // 2. sfdnsres cmd 10 redirects the preserved Nintendo FQDN to the Nextendo server IP (127.0.0.1).
+    Service *dns = service_lookup("sfdnsres");
+    assert(dns);
+    uint8_t raw_in[20] = {1, 0, 0, 0, 3, 0, 0, 0};
+    uint8_t hostent_buf[512] = {0};
+    IpcReq dreq;
+    memset(&dreq, 0, sizeof dreq);
+    dreq.cmd = 10;
+    dreq.data = raw_in;
+    dreq.data_size = sizeof raw_in;
+    dreq.na = 1;
+    dreq.a[0].addr = (uint64_t)(uintptr_t)nsd_out;
+    dreq.a[0].size = strlen(nsd_out) + 1;
+    dreq.nb = 1;
+    dreq.b[0].addr = (uint64_t)(uintptr_t)hostent_buf;
+    dreq.b[0].size = sizeof hostent_buf;
+    IpcResp dresp;
+    memset(&dresp, 0, sizeof dresp);
+    dns->handler(dns, &dreq, &dresp);
+    uint32_t sz = *(uint32_t *)dresp.data;
+    assert(dresp.result == 0 && dresp.data_size == 12 && sz > 0 && *(int32_t *)(dresp.data + 4) == 0);
+    char hname[128] = {0};
+    uint8_t addrs[8][4];
+    size_t used = 0;
+    int n = sdk_decode_hostent(hostent_buf, sz, hname, sizeof hname, addrs, &used);
+    assert(n >= 1 && used == sz && !memcmp(addrs[0], "\x7f\x00\x00\x01", 4));
+    close_svc(dns);
+
+    // 3. ssl SetHostName + GetHostName keeps the original Nintendo FQDN for SNI & TLS SAN verification.
+    Service *ssl_svc = service_lookup("ssl");
+    uint32_t ssl_ver[4] = {0x20, 0, 0, 0};
+    r = call_svc(ssl_svc, 0, ssl_ver, sizeof ssl_ver, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == 0 && r.nobjects == 1);
+    Service *ctx = r.objects[0];
+    r = call_svc(ctx, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == 0 && r.nobjects == 1);
+    Service *conn = r.objects[0];
+    r = call_svc(conn, 1, NULL, 0, nsd_out, strlen(nsd_out) + 1, NULL, 0, NULL, 0, NULL, 0);
+    assert(r.result == 0);
+    char got_sni[128] = {0};
+    r = call_svc(conn, 5, NULL, 0, NULL, 0, NULL, 0, got_sni, sizeof got_sni, NULL, 0);
+    assert(r.result == 0 && !strcmp(got_sni, "v3-lp1.vp.n.srv.nintendo.net"));
+    close_svc(conn);
+    close_svc(ctx);
+    close_svc(ssl_svc);
+
+    nxe_clear_network();
+    g_settings.net_enabled = false;
+    printf("[test] nsd/sfdnsres/ssl hostname separation (Nextendo SNI preserved, DNS IP redirected) passed\n");
 }
 
 // ---- ntc (runtime/services/ntc.c): IStaticService cmd 0's object and the clock policy ----
@@ -3565,6 +3936,9 @@ int main(int argc, char **argv) {
 #endif
     test_nsd_env_and_setting_name();
     test_sfdnsres_layouts();
+    test_sfdnsres_hostent();
+    test_ssl_connection_options_and_alpn();
+    test_nsd_sfdnsres_ssl_hostname_separation();
     test_ntc();
     test_ntc_logs();
     test_eventfd_nsd_logs();

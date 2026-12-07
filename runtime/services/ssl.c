@@ -24,6 +24,21 @@
 #define SSL_ERR_INVALID_ARG  MAKE_RESULT(123, 102)
 #define SSL_ERR_NO_SOCKET    MAKE_RESULT(123, 103)
 
+// Horizon OS SslOptionType (switchbrew/libnx nx/include/switch/services/ssl.h:173-178)
+enum {
+    SSL_OPT_DO_NOT_CLOSE_SOCKET  = 0,
+    SSL_OPT_GET_SERVER_CERT_CHAIN = 1,
+    SSL_OPT_SKIP_DEFAULT_VERIFY  = 2,
+    SSL_OPT_ENABLE_ALPN          = 3,  // SetOption only (not valid for GetOption)
+};
+
+// Horizon OS SslAlpnProtoState (switchbrew/libnx nx/include/switch/services/ssl.h:187-193)
+enum {
+    SSL_ALPN_STATE_NO_SUPPORT = 0,
+    SSL_ALPN_STATE_NEGOTIATED = 1,
+    SSL_ALPN_STATE_NO_OVERLAP = 2,
+};
+
 typedef struct {
 #ifdef HAVE_OPENSSL
     SSL_CTX *ctx;
@@ -40,9 +55,26 @@ typedef struct {
     int32_t bsd_fd;
     uint32_t verify_opt;  // bit 0: PeerCa, bit 1: HostName (default: both)
     uint32_t io_mode;     // 1 = blocking, 2 = nonblocking
+    uint8_t opt_do_not_close_socket;
+    uint8_t opt_get_server_cert_chain;
+    uint8_t opt_skip_default_verify;
+    uint8_t opt_enable_alpn;
+    uint8_t alpn_protos[256];
+    uint32_t alpn_protos_len;
     char orig_host[256];
     char sni_host[256];
 } SslConn;
+
+static bool ssl_validate_alpn_list(const uint8_t *buf, size_t len) {
+    if (!buf || len < 2 || len > 256) return false;
+    size_t pos = 0;
+    while (pos < len) {
+        uint8_t plen = buf[pos++];
+        if (plen == 0 || pos + plen > len) return false;
+        pos += plen;
+    }
+    return pos == len;
+}
 
 static void ssl_conn_close(Service *s) {
     SslConn *c = (SslConn *)s->state;
@@ -296,33 +328,107 @@ static void ssl_conn_handler(Service *s, IpcReq *req, IpcResp *resp) {
 #endif
         break;
     }
-    case 22: { // SetNextAlpnProto(in_buf)
+    case 22: { // SetOption(u8 flag, pad[3], u32 SslOptionType) -> no out (libnx ssl.c:128-136, 798-803)
+        if (!req->data || req->data_size < 8) {
+            resp->result = SSL_ERR_INVALID_ARG;
+            return;
+        }
+        uint8_t flag = req->data[0] ? 1u : 0u;
+        uint32_t opt = 0;
+        memcpy(&opt, req->data + 4, 4);
+        switch (opt) {
+        case SSL_OPT_DO_NOT_CLOSE_SOCKET:
+            // libnx ssl.h:174: only available if SetSocketDescriptor wasn't used yet.
+            if (c->bsd_fd >= 0) { resp->result = SSL_ERR_INVALID_ARG; return; }
+            c->opt_do_not_close_socket = flag;
+            break;
+        case SSL_OPT_GET_SERVER_CERT_CHAIN:
+            c->opt_get_server_cert_chain = flag;
+            break;
+        case SSL_OPT_SKIP_DEFAULT_VERIFY:
+            // Recorded for GetOption fidelity; peer certificate verification (SSL_VERIFY_PEER) is never disabled.
+            c->opt_skip_default_verify = flag;
+            break;
+        case SSL_OPT_ENABLE_ALPN:
+            c->opt_enable_alpn = flag;
+            break;
+        default:
+            resp->result = SSL_ERR_INVALID_ARG;
+            return;
+        }
+        break;
+    }
+    case 23: { // GetOption(u32 SslOptionType) -> u8 flag (libnx ssl.c:805-814)
+        if (!req->data || req->data_size < 4) {
+            resp->result = SSL_ERR_INVALID_ARG;
+            return;
+        }
+        uint32_t opt = 0;
+        memcpy(&opt, req->data, 4);
+        uint8_t val = 0;
+        switch (opt) {
+        case SSL_OPT_DO_NOT_CLOSE_SOCKET:
+            val = c->opt_do_not_close_socket;
+            break;
+        case SSL_OPT_GET_SERVER_CERT_CHAIN:
+            val = c->opt_get_server_cert_chain;
+            break;
+        case SSL_OPT_SKIP_DEFAULT_VERIFY:
+            val = c->opt_skip_default_verify;
+            break;
+        default:
+            // SSL_OPT_ENABLE_ALPN (3) is SetOption-only (libnx ssl.h:177); unknown options also fail.
+            resp->result = SSL_ERR_INVALID_ARG;
+            return;
+        }
+        OUT(uint8_t, 0) = val;
+        resp_size(resp, 1);
+        break;
+    }
+    case 26: { // SetNextAlpnProto(in_buf) [9.0.0+] (libnx ssl.c:846-857)
         IpcBuf *b = in_buf(req, 0);
-        if (!b || !b->addr || !b->size) { resp->result = SSL_ERR_INVALID_ARG; return; }
+        if (!b || !b->addr || !ssl_validate_alpn_list((const uint8_t *)(uintptr_t)b->addr, (size_t)b->size)) {
+            resp->result = SSL_ERR_INVALID_ARG;
+            return;
+        }
+        memcpy(c->alpn_protos, (const void *)(uintptr_t)b->addr, (size_t)b->size);
+        c->alpn_protos_len = (uint32_t)b->size;
 #ifdef HAVE_OPENSSL
-        if (c->ssl) SSL_set_alpn_protos(c->ssl, (const unsigned char *)(uintptr_t)b->addr, (unsigned int)b->size);
+        if (c->ssl) {
+            if (SSL_set_alpn_protos(c->ssl, c->alpn_protos, c->alpn_protos_len) != 0) {
+                resp->result = SSL_ERR_INTERNAL;
+                return;
+            }
+        }
 #endif
         break;
     }
-    case 23: { // GetNextAlpnProto(out_buf) -> {u32 len, u32 state}
+    case 27: { // GetNextAlpnProto(out_buf) -> {u32 SslAlpnProtoState, u32 len} [9.0.0+] (libnx ssl.c:859-875)
         IpcBuf *b = out_buf(req, 0);
-        uint32_t len = 0, state = 0;
+        if (!b || !b->addr || !b->size) {
+            resp->result = SSL_ERR_INVALID_ARG;
+            return;
+        }
+        uint32_t state = SSL_ALPN_STATE_NO_SUPPORT;
+        uint32_t len = 0;
 #ifdef HAVE_OPENSSL
         if (c->ssl) {
             const unsigned char *proto = NULL;
             unsigned int plen = 0;
             SSL_get0_alpn_selected(c->ssl, &proto, &plen);
-            if (proto && plen && b && b->addr && b->size >= plen) {
+            if (proto && plen > 0) {
+                if (b->size < plen) {
+                    resp->result = SSL_ERR_INVALID_ARG;
+                    return;
+                }
                 memcpy((void *)(uintptr_t)b->addr, proto, plen);
+                state = SSL_ALPN_STATE_NEGOTIATED;
                 len = plen;
-                state = 1;
             }
         }
-#else
-        (void)b;
 #endif
-        OUT(uint32_t, 0) = len;
-        OUT(uint32_t, 4) = state;
+        OUT(uint32_t, 0) = state;
+        OUT(uint32_t, 4) = len;
         resp_size(resp, 8);
         break;
     }
