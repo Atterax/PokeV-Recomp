@@ -300,7 +300,8 @@ def main():
             k_ok, c_ok, [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + chk_body]
         )
 
-        exe = td / "test_nextendo_bcat"
+        is_win = os.name == "nt"
+        exe = td / ("test_nextendo_bcat.exe" if is_win else "test_nextendo_bcat")
         srcs = [
             "runtime/ipc.c",
             "runtime/services/net_common.c",
@@ -311,11 +312,15 @@ def main():
         ]
         extra_cflags = []
         extra_ldflags = []
-        for ossl_dir in ("/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3"):
-            if Path(ossl_dir).is_dir():
-                extra_cflags.append(f"-I{ossl_dir}/include")
-                extra_ldflags.extend([f"-L{ossl_dir}/lib", f"-Wl,-rpath,{ossl_dir}/lib"])
-                break
+        if is_win:
+            extra_cflags.extend(["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"])
+            extra_ldflags.append("-lws2_32")
+        else:
+            for ossl_dir in ("/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3"):
+                if Path(ossl_dir).is_dir():
+                    extra_cflags.append(f"-I{ossl_dir}/include")
+                    extra_ldflags.extend([f"-L{ossl_dir}/lib", f"-Wl,-rpath,{ossl_dir}/lib"])
+                    break
         cmd = (
             shlex.split(cc)
             + ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Iruntime", "-DHAVE_OPENSSL", "-DNEXTENDO_BCAT_TESTING"]

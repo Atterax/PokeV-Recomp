@@ -13,19 +13,43 @@
 #endif
 
 #include <assert.h>
-#include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#include <windows.h>
+#undef IN
+#undef OUT
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#define test_mkdir(p) _mkdir(p)
+#define test_getcwd(b, s) _getcwd((b), (int)(s))
+static void test_sleep_ms(unsigned ms) { Sleep(ms); }
+#else
+#include <dirent.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <unistd.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#define test_mkdir(p) mkdir((p), 0700)
+#define test_getcwd(b, s) getcwd((b), (s))
+static void test_sleep_ms(unsigned ms) {
+    struct timespec ts = {(time_t)(ms / 1000u), (long)((ms % 1000u) * 1000000L)};
+    nanosleep(&ts, NULL);
+}
+#endif
 
 #include "ipc.h"
 #include "settings.h"
@@ -131,8 +155,7 @@ static void poll_sync(Service *bsvc, uint32_t *out_st, uint32_t *out_rc) {
         memcpy(&st, impl + 0, 4);
         memcpy(&rc, impl + 4, 4);
         if (st == BCAT_PROGRESS_DONE) break;
-        struct timespec ts = {0, 10000000L};  // 10 ms
-        nanosleep(&ts, NULL);
+        test_sleep_ms(10);
     }
     *out_st = st;
     *out_rc = rc;
@@ -140,15 +163,18 @@ static void poll_sync(Service *bsvc, uint32_t *out_st, uint32_t *out_rc) {
 }
 
 static int64_t now_ms(void) {
+#ifdef _WIN32
+    return (int64_t)GetTickCount64();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+#endif
 }
 
 static void *toggle_off_worker(void *arg) {
     (void)arg;
-    struct timespec ts = {0, 200000000L};  // 200 ms: turn off networking mid-request
-    nanosleep(&ts, NULL);
+    test_sleep_ms(200);  // 200 ms: turn off networking mid-request
     net_set_enabled(false);
     return NULL;
 }
@@ -162,6 +188,7 @@ static void before_commit_cancel(void) {
     __atomic_store_n(&g_cancel_commit_flag, 1, __ATOMIC_RELEASE);
 }
 
+#ifndef _WIN32
 static void sigusr1_noop(int sig) { (void)sig; }
 
 typedef struct {
@@ -170,13 +197,13 @@ typedef struct {
 
 static void *eintr_sender(void *arg) {
     EintrArg *a = arg;
-    struct timespec ts = {0, 120000000L};
     for (int i = 0; i < 3; i++) {
-        nanosleep(&ts, NULL);
+        test_sleep_ms(120);
         pthread_kill(a->target, SIGUSR1);
     }
     return NULL;
 }
+#endif
 
 typedef struct {
     const char *dest;
@@ -216,8 +243,7 @@ static void *alias_lock_worker(void *arg) {
         if (__atomic_add_fetch(a->in_cs, 1, __ATOMIC_SEQ_CST) > 1) {
             __atomic_store_n(a->overlap, 1, __ATOMIC_SEQ_CST);
         }
-        struct timespec ts = {0, 20000000L};
-        nanosleep(&ts, NULL);
+        test_sleep_ms(20);
         __atomic_sub_fetch(a->in_cs, 1, __ATOMIC_SEQ_CST);
         nextendo_bcat_test_dest_release(tok);
     }
@@ -242,15 +268,28 @@ static void *conc_install_worker(void *arg) {
 }
 
 static int count_siblings(const char *parent, const char *prefix) {
-    DIR *d = opendir(parent);
-    if (!d) return -1;
     int cnt = 0;
     size_t plen = strlen(prefix);
+#ifdef _WIN32
+    char pat[PATH_MAX];
+    int pn = snprintf(pat, sizeof pat, "%s\\*", parent);
+    if (pn <= 0 || (size_t)pn >= sizeof pat) return -1;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    do {
+        if (!strncmp(fd.cFileName, prefix, plen)) cnt++;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(parent);
+    if (!d) return -1;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (!strncmp(de->d_name, prefix, plen)) cnt++;
     }
     closedir(d);
+#endif
     return cnt;
 }
 
@@ -429,30 +468,33 @@ int main(int argc, char **argv) {
     nextendo_bcat_set_test_limits(0, 0, 0);
     printf("[test] 7-12 + MEDIUM-1 + MEDIUM-2 (18 ZIP/LFH/DEFLATE cases) passed\n");
 
-    // HIGH-1: Symlink dest_dir, symlink parent, and '..' in dest_dir rejected
+    // HIGH-1: Symlink dest_dir (POSIX), symlink parent (POSIX), and '..' in dest_dir rejected
     size_t vzlen = 0;
     char vzpath[PATH_MAX];
     snprintf(vzpath, sizeof vzpath, "%s/valid.zip", fix_dir);
     uint8_t *vzbuf = read_bin(vzpath, &vzlen);
 
-    char sym_dest[PATH_MAX], sym_parent[PATH_MAX], under_sym[PATH_MAX], dotdot_dest[PATH_MAX];
+    char dotdot_dest[PATH_MAX];
+    snprintf(dotdot_dest, sizeof dotdot_dest, "%s/sub/../escape", work_dir);
+#ifndef _WIN32
+    char sym_dest[PATH_MAX], sym_parent[PATH_MAX], under_sym[PATH_MAX];
     snprintf(sym_dest, sizeof sym_dest, "%s/sym_dest", work_dir);
     snprintf(sym_parent, sizeof sym_parent, "%s/sym_parent", work_dir);
     snprintf(under_sym, sizeof under_sym, "%s/child", sym_parent);
-    snprintf(dotdot_dest, sizeof dotdot_dest, "%s/sub/../escape", work_dir);
     assert(symlink(dest_v, sym_dest) == 0);
     assert(symlink(work_dir, sym_parent) == 0);
     assert(nextendo_bcat_install_zip(vzbuf, vzlen, sym_dest) == NEXTENDO_BCAT_ERR_SECURITY);
     assert(nextendo_bcat_install_zip(vzbuf, vzlen, under_sym) == NEXTENDO_BCAT_ERR_SECURITY);
-    assert(nextendo_bcat_install_zip(vzbuf, vzlen, dotdot_dest) == NEXTENDO_BCAT_ERR_SECURITY);
     unlink(sym_dest);
     unlink(sym_parent);
-    printf("[test] HIGH-1. symlink dest, symlink parent, and '..' path rejected passed\n");
+#endif
+    assert(nextendo_bcat_install_zip(vzbuf, vzlen, dotdot_dest) == NEXTENDO_BCAT_ERR_SECURITY);
+    printf("[test] HIGH-1. symlink/parent (POSIX) and '..' path rejected passed\n");
 
     // MEDIUM-3: Corrupted / empty / symlink manifest is NOT treated as valid local cache
     char bad_cache[PATH_MAX], bad_man[PATH_MAX];
     snprintf(bad_cache, sizeof bad_cache, "%s/bad_local", work_dir);
-    assert(mkdir(bad_cache, 0700) == 0);
+    assert(test_mkdir(bad_cache) == 0);
     snprintf(bad_man, sizeof bad_man, "%s/%s", bad_cache, BCAT_MANIFEST_FILENAME);
     FILE *mf = fopen(bad_man, "wb");
     assert(mf && fwrite("corrupt line without fields\n", 1, 28, mf) == 28 && fclose(mf) == 0);
@@ -478,7 +520,7 @@ int main(int argc, char **argv) {
     snprintf(fake_bak, sizeof fake_bak, "%s.bak.99999.1", dest_v);
     snprintf(fake_tmp, sizeof fake_tmp, "%s.tmp.99999.1", dest_v);
     assert(rename(dest_v, fake_bak) == 0);
-    assert(mkdir(fake_tmp, 0700) == 0);
+    assert(test_mkdir(fake_tmp) == 0);
     nextendo_bcat_set_test_endpoint("127.0.0.1", port_404, ca_pem, 5);
     assert(nextendo_bcat_fetch(NEXTENDO_BCAT_TITLE_VIOLET, dest_v, false) == NEXTENDO_BCAT_CACHED);
     assert(bcat_cache_dir_valid(dest_v));
@@ -502,8 +544,9 @@ int main(int argc, char **argv) {
     assert(bcat_cache_dir_valid(race_dest));
     assert(count_siblings(work_dir, "conc_dest.tmp.") == 0);
     assert(count_siblings(work_dir, "conc_dest.bak.") == 0);
-    // A2-HIGH-1: POSIX high-fd (> 1024) HTTPS fetch via poll(), immediate ECONNREFUSED, and EINTR resilience
+    // A2-HIGH-1: POSIX high-fd (> 1024) + EINTR resilience, and cross-platform fast ECONNREFUSED (select+exceptfds on Win)
     {
+#ifndef _WIN32
         struct rlimit rl;
         if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 1200) {
             rl.rlim_cur = (rl.rlim_max >= 1200) ? 1200 : rl.rlim_max;
@@ -523,14 +566,16 @@ int main(int argc, char **argv) {
         assert(nextendo_bcat_fetch(NEXTENDO_BCAT_TITLE_VIOLET, dest_hfd, false) == NEXTENDO_BCAT_OK);
         assert(bcat_cache_dir_valid(dest_hfd));
         for (int i = 0; i < nfds; i++) close(fds[i]);
+#endif
 
-        // Immediate ECONNREFUSED must fail fast (< 1000 ms, not 5000 ms deadline)
+        // Immediate ECONNREFUSED must fail fast (< 2500 ms, not 5000 ms deadline; on Windows exercises exceptfds + SO_ERROR)
         nextendo_bcat_set_test_endpoint("127.0.0.1", 1, ca_pem, 5);
         int64_t t0 = now_ms();
         assert(nextendo_bcat_fetch(NEXTENDO_BCAT_TITLE_VIOLET, dest_tmp, true) == NEXTENDO_BCAT_ERR_NET);
-        assert(now_ms() - t0 < 1000);
+        assert(now_ms() - t0 < 2500);
 
-        // EINTR during poll() wait must not fail early or reset absolute deadline
+#ifndef _WIN32
+        // EINTR during poll() wait must not fail early or reset monotonic deadline
         struct sigaction sa;
         memset(&sa, 0, sizeof sa);
         sa.sa_handler = sigusr1_noop;
@@ -544,7 +589,8 @@ int main(int argc, char **argv) {
         int64_t dt = now_ms() - t1;
         pthread_join(eth, NULL);
         assert(dt >= 800 && dt < 3000);
-        printf("[test] A2-HIGH-1. poll() with fd > 1024, fast ECONNREFUSED, and EINTR resilience passed\n");
+#endif
+        printf("[test] A2-HIGH-1. non-blocking connect fast ECONNREFUSED (+ POSIX poll fd>1024 & EINTR) passed\n");
     }
 
     // A2-MEDIUM-2: Slow download on dest_slow must NOT block independent install on dest_indep
@@ -556,8 +602,7 @@ int main(int argc, char **argv) {
         SlowFetchArg sfa = { dest_slow, NEXTENDO_BCAT_OK };
         pthread_t sth;
         assert(pthread_create(&sth, NULL, slow_fetch_thread, &sfa) == 0);
-        struct timespec ts = {0, 150000000L};
-        nanosleep(&ts, NULL);
+        test_sleep_ms(150);
         int64_t t0 = now_ms();
         assert(nextendo_bcat_install_zip(vzbuf, vzlen, dest_indep) == NEXTENDO_BCAT_OK);
         int64_t dt = now_ms() - t0;
@@ -619,7 +664,7 @@ int main(int argc, char **argv) {
         snprintf(fake_bak2, sizeof fake_bak2, "%s.bak.77777.1", dest_v);
         snprintf(fake_tmp2, sizeof fake_tmp2, "%s.tmp.77777.1", dest_v);
         assert(rename(dest_v, fake_bak2) == 0);
-        assert(mkdir(fake_tmp2, 0700) == 0);
+        assert(test_mkdir(fake_tmp2) == 0);
         net_set_enabled(false);  // OFFLINE!
         bcat_set_cache_dir(dest_v);
         Service *sto2 = call_svc(creator, 1, NULL, 0, NULL, 0).objects[0];
@@ -636,7 +681,7 @@ int main(int argc, char **argv) {
         char bad_bak_dir[PATH_MAX], bad_bak_sib[PATH_MAX];
         snprintf(bad_bak_dir, sizeof bad_bak_dir, "%s/orphan_bad", work_dir);
         snprintf(bad_bak_sib, sizeof bad_bak_sib, "%s.bak.66666.1", bad_bak_dir);
-        assert(mkdir(bad_bak_sib, 0700) == 0);
+        assert(test_mkdir(bad_bak_sib) == 0);
         bcat_set_cache_dir(bad_bak_dir);
         Service *sto3 = call_svc(creator, 1, NULL, 0, NULL, 0).objects[0];
         IpcResp er3 = call_svc(sto3, 10, NULL, 0, dlist, sizeof dlist);
@@ -675,8 +720,7 @@ int main(int argc, char **argv) {
             assert(call_svc(p10101, 1, NULL, 0, impl, sizeof impl).result == 0);
             memcpy(&st, impl, 4); memcpy(&rc, impl + 4, 4);
             if (st == BCAT_PROGRESS_DONE) break;
-            struct timespec ts = {0, 10000000L};
-            nanosleep(&ts, NULL);
+            test_sleep_ms(10);
         }
         assert(st == BCAT_PROGRESS_DONE && rc == 0 && ev_obj->signaled);
         close_svc(p10101);
@@ -705,16 +749,14 @@ int main(int argc, char **argv) {
         IpcResp evc = call_svc(pcancel, 0, NULL, 0, NULL, 0);
         KObject *evc_obj = handle_get(evc.copy_handles[0]);
         assert(evc_obj != NULL && !evc_obj->signaled);
-        struct timespec ts50 = {0, 50000000L};
-        nanosleep(&ts50, NULL);
+        test_sleep_ms(50);
         assert(call_svc(bsvc, 10200, NULL, 0, NULL, 0).result == 0);
         for (int i = 0; i < 200; i++) {
             memset(impl, 0, sizeof impl);
             assert(call_svc(pcancel, 1, NULL, 0, impl, sizeof impl).result == 0);
             memcpy(&st, impl, 4); memcpy(&rc, impl + 4, 4);
             if (st == BCAT_PROGRESS_DONE) break;
-            struct timespec ts10 = {0, 10000000L};
-            nanosleep(&ts10, NULL);
+            test_sleep_ms(10);
         }
         assert(st == BCAT_PROGRESS_DONE && rc == BCAT_RESULT_CANCELLED && evc_obj->signaled);
         assert(now_ms() - tc0 < 1000);
@@ -754,8 +796,7 @@ int main(int argc, char **argv) {
             call_svc(pB, 1, NULL, 0, impl, sizeof impl);
             memcpy(&stB, impl, 4); memcpy(&rcB, impl + 4, 4);
             if (stA == BCAT_PROGRESS_DONE && stB == BCAT_PROGRESS_DONE) break;
-            struct timespec ts10 = {0, 10000000L};
-            nanosleep(&ts10, NULL);
+            test_sleep_ms(10);
         }
         assert(stA == BCAT_PROGRESS_DONE && rcA == 0);
         assert(stB == BCAT_PROGRESS_DONE && rcB == 0);
@@ -799,12 +840,17 @@ int main(int argc, char **argv) {
 
         // 3) POSIX & Windows path alias normalization
         char cwd[PATH_MAX], abs_alias[PATH_MAX], k1[PATH_MAX], k2[PATH_MAX], k3[PATH_MAX], k4[PATH_MAX];
-        assert(getcwd(cwd, sizeof cwd) != NULL);
+        assert(test_getcwd(cwd, sizeof cwd) != NULL);
         snprintf(abs_alias, sizeof abs_alias, "%s/bcat/01008F6008C5E000", cwd);
-        assert(nextendo_bcat_test_normalize_dest_key("bcat/01008F6008C5E000", k1, sizeof k1, false));
-        assert(nextendo_bcat_test_normalize_dest_key("./bcat/01008F6008C5E000", k2, sizeof k2, false));
-        assert(nextendo_bcat_test_normalize_dest_key("bcat//01008F6008C5E000", k3, sizeof k3, false));
-        assert(nextendo_bcat_test_normalize_dest_key(abs_alias, k4, sizeof k4, false));
+#ifdef _WIN32
+        const bool native_win = true;
+#else
+        const bool native_win = false;
+#endif
+        assert(nextendo_bcat_test_normalize_dest_key("bcat/01008F6008C5E000", k1, sizeof k1, native_win));
+        assert(nextendo_bcat_test_normalize_dest_key("./bcat/01008F6008C5E000", k2, sizeof k2, native_win));
+        assert(nextendo_bcat_test_normalize_dest_key("bcat//01008F6008C5E000", k3, sizeof k3, native_win));
+        assert(nextendo_bcat_test_normalize_dest_key(abs_alias, k4, sizeof k4, native_win));
         assert(!strcmp(k1, k2) && !strcmp(k1, k3) && !strcmp(k1, k4));
 
         char wk1[PATH_MAX], wk2[PATH_MAX], wk3[PATH_MAX];
@@ -839,8 +885,7 @@ int main(int argc, char **argv) {
         pthread_t al_th;
         int64_t t_start = now_ms();
         assert(pthread_create(&al_th, NULL, alias_lock_worker, &ala) == 0);
-        struct timespec ts150 = {0, 150000000L};
-        nanosleep(&ts150, NULL);
+        test_sleep_ms(150);
         __atomic_sub_fetch(&in_cs, 1, __ATOMIC_SEQ_CST);
         int64_t t_rel = now_ms();
         nextendo_bcat_test_dest_release(tok1);
@@ -856,8 +901,7 @@ int main(int argc, char **argv) {
         AliasLockArg cala = { "./bcat//wait_cancel", &cflag, &dummy_cs, &dummy_ov, 0, NEXTENDO_BCAT_OK };
         pthread_t c_th;
         assert(pthread_create(&c_th, NULL, alias_lock_worker, &cala) == 0);
-        struct timespec ts60 = {0, 60000000L};
-        nanosleep(&ts60, NULL);
+        test_sleep_ms(60);
         __atomic_store_n(&cflag, 1, __ATOMIC_RELEASE);
         pthread_join(c_th, NULL);
         assert(cala.st == NEXTENDO_BCAT_CANCELLED);

@@ -320,6 +320,7 @@ jobs:
           fi
           if [ "${{ matrix.platform }}" = "windows" ]; then
             tests+=(
+              tools/test_nextendo_bcat.py
               tools/test_windows_logs.py
               tools/test_windows_processes.py
             )
