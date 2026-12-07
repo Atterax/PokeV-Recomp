@@ -78,6 +78,12 @@ KObject *handle_get(uint32_t h) {
     return o;
 }
 void kernel_signal(KObject *o) { if (o) o->signaled = true; }
+static bool ev_is_signaled(KObject *o) {
+    pthread_mutex_lock(&g_klock);
+    bool s = o && o->signaled;
+    pthread_mutex_unlock(&g_klock);
+    return s;
+}
 KEvent *kernel_create_event_pair(uint32_t *w, uint32_t *r) {
     KEvent *e = calloc(1, sizeof *e);
     e->type = KOBJ_EVENT;
@@ -739,7 +745,7 @@ int main(int argc, char **argv) {
             if (st == BCAT_PROGRESS_DONE) break;
             test_sleep_ms(10);
         }
-        assert(st == BCAT_PROGRESS_DONE && rc == 0 && ev_obj->signaled);
+        assert(st == BCAT_PROGRESS_DONE && rc == 0 && ev_is_signaled(ev_obj));
         close_svc(p10101);
 
         // Missing directory via cmd 10101 -> 0x47a
@@ -765,7 +771,7 @@ int main(int argc, char **argv) {
         Service *pcancel = rc_req.objects[0];
         IpcResp evc = call_svc(pcancel, 0, NULL, 0, NULL, 0);
         KObject *evc_obj = handle_get(evc.copy_handles[0]);
-        assert(evc_obj != NULL && !evc_obj->signaled);
+        assert(evc_obj != NULL && !ev_is_signaled(evc_obj));
         test_sleep_ms(50);
         assert(call_svc(bsvc, 10200, NULL, 0, NULL, 0).result == 0);
         for (int i = 0; i < 200; i++) {
@@ -775,7 +781,7 @@ int main(int argc, char **argv) {
             if (st == BCAT_PROGRESS_DONE) break;
             test_sleep_ms(10);
         }
-        assert(st == BCAT_PROGRESS_DONE && rc == BCAT_RESULT_CANCELLED && evc_obj->signaled);
+        assert(st == BCAT_PROGRESS_DONE && rc == BCAT_RESULT_CANCELLED && ev_is_signaled(evc_obj));
         assert(now_ms() - tc0 < 1000);
         close_svc(pcancel);
 
@@ -788,7 +794,7 @@ int main(int argc, char **argv) {
         close_svc(prst);  // early close while worker is still active!
         bcat_test_reset();
         assert(bcat_test_active_worker_count() == 0);
-        assert(!evrst_obj->signaled);  // old boot event must NOT be signaled after reset!
+        assert(!ev_is_signaled(evrst_obj));  // old boot event must NOT be signaled after reset!
         bcat_set_title_id(NEXTENDO_BCAT_TITLE_VIOLET);
 
         // 4) pthread_create failure path -> Done with BCAT_RESULT_IO_ERROR (never hangs)
