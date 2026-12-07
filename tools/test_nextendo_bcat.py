@@ -309,11 +309,21 @@ def main():
             "runtime/services/nextendo_bcat.c",
             "tools/test_nextendo_bcat.c",
         ]
+        extra_cflags = []
+        extra_ldflags = []
+        for ossl_dir in ("/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3"):
+            if Path(ossl_dir).is_dir():
+                extra_cflags.append(f"-I{ossl_dir}/include")
+                extra_ldflags.extend([f"-L{ossl_dir}/lib", f"-Wl,-rpath,{ossl_dir}/lib"])
+                break
         cmd = (
             shlex.split(cc)
             + ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Iruntime", "-DHAVE_OPENSSL", "-DNEXTENDO_BCAT_TESTING"]
+            + extra_cflags
             + srcs
-            + ["-o", str(exe), "-lpthread", "-lssl", "-lcrypto"]
+            + ["-o", str(exe)]
+            + extra_ldflags
+            + ["-lpthread", "-lssl", "-lcrypto"]
         )
         subprocess.run(cmd, cwd=ROOT, check=True)
         try:
