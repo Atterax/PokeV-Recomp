@@ -1419,18 +1419,29 @@ static void nb_set_nonblocking(net_sock_t s, bool nb) {
 #endif
 }
 
-// Wait for socket readiness in <=100 ms slices so net_is_enabled(), cancel_flag, and shared absolute deadline are
+static int64_t nb_now_ms(void) {
+#ifdef _WIN32
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+#endif
+}
+
+// Wait for socket readiness in <=100 ms slices so net_is_enabled(), cancel_flag, and shared monotonic deadline are
 // strictly enforced. POSIX uses poll() (no FD_SETSIZE 1024 limit); Windows uses select() with exceptfds so failed
 // non-blocking connect() (WSAECONNREFUSED etc.) is detected immediately.
 // Returns: 1 = ready/error-to-check, 0 = timeout/fatal error, -1 = offline toggle turned off, -2 = cancelled
-static int nb_wait_sock(net_sock_t s, bool want_write, bool for_connect, time_t deadline,
+static int nb_wait_sock(net_sock_t s, bool want_write, bool for_connect, int64_t deadline_ms,
                         const volatile int *cancel_flag) {
     (void)for_connect;
     for (;;) {
         if (nb_is_cancelled(cancel_flag)) return -2;
         if (!net_is_enabled()) return -1;
-        time_t now = time(NULL);
-        if (now >= deadline) return 0;
+        int64_t rem = deadline_ms - nb_now_ms();
+        if (rem <= 0) return 0;
+        int slice_ms = rem < 100 ? (int)rem : 100;
 #ifdef _WIN32
         fd_set rfds, wfds, efds;
         FD_ZERO(&rfds);
@@ -1446,7 +1457,7 @@ static int nb_wait_sock(net_sock_t s, bool want_write, bool for_connect, time_t 
             FD_SET(s, &rfds);
             FD_SET(s, &efds);
         }
-        struct timeval tv = {0, 100000};  // 100 ms slice
+        struct timeval tv = {0, slice_ms * 1000};
         int r = select(0, (!for_connect && !want_write) ? &rfds : NULL,
                        (for_connect || want_write) ? &wfds : NULL, &efds, &tv);
         if (r > 0) return 1;
@@ -1456,12 +1467,12 @@ static int nb_wait_sock(net_sock_t s, bool want_write, bool for_connect, time_t 
         pfd.fd = s;
         pfd.events = (short)(want_write ? POLLOUT : POLLIN);
         pfd.revents = 0;
-        int r = poll(&pfd, 1, 100);  // 100 ms slice (no busy wait, handles fd >= 1024 safely)
+        int r = poll(&pfd, 1, slice_ms);  // <=100 ms slice (no busy wait, handles fd >= 1024 safely)
         if (r > 0) {
             if (pfd.revents & POLLNVAL) return 0;
             if (pfd.revents & (POLLERR | POLLHUP | (want_write ? POLLOUT : POLLIN))) return 1;
         } else if (r < 0) {
-            if (errno == EINTR) continue;  // preserve absolute deadline across EINTR
+            if (errno == EINTR) continue;  // preserve monotonic deadline across EINTR
             return 0;
         }
 #endif
@@ -1608,7 +1619,7 @@ static NextendoBcatStatus nb_https_get(const char *host, uint16_t port, const ch
     net_platform_init();
     ERR_clear_error();
 
-    time_t deadline = time(NULL) + (timeout_sec > 0 ? timeout_sec : NEXTENDO_BCAT_DEFAULT_TIMEOUT);
+    int64_t deadline = nb_now_ms() + (int64_t)(timeout_sec > 0 ? timeout_sec : NEXTENDO_BCAT_DEFAULT_TIMEOUT) * 1000LL;
 
     char port_s[16];
     snprintf(port_s, sizeof port_s, "%u", (unsigned)port);
@@ -1625,7 +1636,7 @@ static NextendoBcatStatus nb_https_get(const char *host, uint16_t port, const ch
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
         if (nb_is_cancelled(cancel_flag)) { cancel_abort = true; break; }
         if (!net_is_enabled()) { offline_abort = true; break; }
-        if (time(NULL) >= deadline) break;
+        if (nb_now_ms() >= deadline) break;
         sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (sock == NET_BAD_SOCK) continue;
         nb_set_nonblocking(sock, true);
@@ -1766,7 +1777,7 @@ static NextendoBcatStatus nb_https_get(const char *host, uint16_t port, const ch
     for (;;) {
         if (nb_is_cancelled(cancel_flag)) { st = NEXTENDO_BCAT_CANCELLED; goto done; }
         if (!net_is_enabled()) { st = NEXTENDO_BCAT_OFFLINE; goto done; }
-        if (time(NULL) >= deadline) { st = NEXTENDO_BCAT_ERR_NET; goto done; }
+        if (nb_now_ms() >= deadline) { st = NEXTENDO_BCAT_ERR_NET; goto done; }
         if (used + 4096 > cap) {
             size_t ncap = cap * 2;
             if (ncap > max_wire + 4096) ncap = max_wire + 4096;
