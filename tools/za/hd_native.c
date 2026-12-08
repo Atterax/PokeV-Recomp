@@ -1,8 +1,10 @@
 // Helpers for tools/za/hd_pack.py (built by it: gcc -O2 -shared -o hd_native.dll hd_native.c): the runtime's texture
-// hash (runtime/nvn/vulkan/textures.c hash_full) and the Tegra block-linear -> linear deswizzle, at C speed.
+// hashes (runtime/nvn/tex_hash.h, and LARECOMP_TEX_FASTHASH=0's hash_full) with the pack's hash version, the runtime's
+// own .dds check (runtime/nvn/hd_read.c), and the Tegra block-linear -> linear deswizzle, at C speed.
 #include <stdint.h>
 #include <string.h>
 #include "../../runtime/nvn/tex_hash.h"
+#include "../../runtime/nvn/hd_read.c"  // (the runtime's .dds check: the pack's files are checked with it)
 
 #ifdef _WIN32
 #define EXPORT __declspec(dllexport)
@@ -28,6 +30,14 @@ EXPORT uint64_t hash_full(const uint8_t *p, uint64_t n) {
 
 // the runtime's default texture hash (tex_hash.h; hash_full above is LARECOMP_TEX_FASTHASH=0's)
 EXPORT uint64_t tex_hash(const uint8_t *p, uint64_t n) { return tex_hash_full(p, n); }
+// the version written in the pack's pack.txt (the runtime checks it: tex_hash.h)
+EXPORT int pack_hash_version(void) { return TEX_HASH_PACK_VERSION; }
+
+// 0: a .dds the runtime takes (hdr: its first hdr_len bytes, file_len: its size); else hd_read.h's HD_DDS_* why not
+EXPORT int dds_check(const uint8_t *hdr, uint64_t hdr_len, uint64_t file_len) {
+    HdDds o;
+    return hd_dds_layout(hdr, hdr_len, file_len, &o);
+}
 
 // rows of `row` bytes, hb of them, from GOBs (64 bytes x 8 rows) stacked 2^bh_log2 high
 EXPORT void deswizzle(const uint8_t *src, uint64_t src_len, uint8_t *dst, uint32_t row, uint32_t hb, uint32_t bh_log2) {

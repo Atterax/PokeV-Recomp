@@ -641,6 +641,15 @@ void vk_textures_reset(void) {
 static int hd_on = -1, hd_dump = -1;
 static HdSet hd_sets[2];  // [0] button prompts, [1] HD pack (hd_read.c: sorted hashes of <dir>/*.png, *.dds)
 static void hd_scan(HdSet *s, const char *dir) { LOG("[tex] %d textures in %s\n", hd_set_scan(s, dir), dir); }
+// the HD pack: only if its pack.txt names the hash its files are looked up by (hd_read.h hd_pack_check)
+static void hd_scan_pack(void) {
+    char why[400];
+    bool fast = tex_fast_hash();
+    if (hd_pack_check("textures/hd", fast ? "tex_hash_full" : "hash_full", fast ? TEX_HASH_PACK_VERSION : 1, why, sizeof why))
+        LOG("[tex] textures/hd: %s\n", why), hd_scan(&hd_sets[1], "textures/hd");
+    else
+        LOG("[tex] textures/hd not used: %s\n", why);
+}
 
 static void hd_init(void) {
     if (hd_on >= 0) return;
@@ -654,7 +663,7 @@ static void hd_init(void) {
     char dir[48];
     snprintf(dir, sizeof dir, "textures/prompts/%s", set ? set : "");
     if (set) hd_scan(&hd_sets[0], dir);
-    if (hd_on) hd_scan(&hd_sets[1], "textures/hd");
+    if (hd_on) hd_scan_pack();
 }
 
 static const HdSet *hd_find(uint64_t h) {
@@ -955,7 +964,7 @@ static void hd_switch(void) {
     if (last < 0) { last = g_settings.tex_hd; return; }
     if (g_settings.tex_hd == last) return;
     last = g_settings.tex_hd;
-    if (last && !hd_sets[1].n) hd_scan(&hd_sets[1], "textures/hd");
+    if (last && !hd_sets[1].n) hd_scan_pack();
     bool was = hd_on > 0;
     hd_on = last;
     int n = 0;

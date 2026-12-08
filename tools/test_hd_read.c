@@ -206,6 +206,33 @@ static void test_index(const char *tmp) {
     free(s.h);
 }
 
+// ================================================================== a pack's manifest (pack.txt)
+static void write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (f) fputs(text, f), fclose(f);
+}
+
+static void test_manifest(const char *tmp) {
+    char dir[200], path[260], why[400];
+    snprintf(dir, sizeof dir, "%s/pack", tmp);
+    MKDIR(dir);
+    snprintf(path, sizeof path, "%s/pack.txt", dir);
+    CHECK(hd_pack_check(dir, "tex_hash_full", 1, why, sizeof why) && strstr(why, "before"), "no pack.txt: %s", why);
+    CHECK(!hd_pack_check(dir, "tex_hash_full", 2, why, sizeof why), "no pack.txt is version 1 only");
+    write_file(path, "pokev-hd-pack\nhash tex_hash_full 1\n");
+    CHECK(hd_pack_check(dir, "tex_hash_full", 1, why, sizeof why), "matching: %s", why);
+    CHECK(!hd_pack_check(dir, "tex_hash_full", 2, why, sizeof why) && strstr(why, "version 1") && strstr(why, "version 2"),
+          "older version: %s", why);
+    CHECK(!hd_pack_check(dir, "hash_full", 1, why, sizeof why), "another hash");
+    write_file(path, "pokev-hd-pack\nhash hash_full 1\n");
+    CHECK(hd_pack_check(dir, "hash_full", 1, why, sizeof why) && !hd_pack_check(dir, "tex_hash_full", 1, why, sizeof why),
+          "the old hash's pack");
+    write_file(path, "pokev-hd-pack\n");
+    CHECK(!hd_pack_check(dir, "tex_hash_full", 1, why, sizeof why) && strstr(why, "no \"hash\""), "no hash line: %s", why);
+    write_file(path, "");
+    CHECK(!hd_pack_check(dir, "tex_hash_full", 1, why, sizeof why), "empty pack.txt");
+}
+
 // ================================================================== the fake backend
 enum { FK_OK, FK_FAIL, FK_NO_ROOM };
 #define NFILES 512
@@ -554,6 +581,7 @@ int main(int argc, char **argv) {
     test_parser();
     test_parser_fuzz(200000);
     test_index(tmp);
+    test_manifest(tmp);
     test_async();
     test_failed();
     test_unwanted();

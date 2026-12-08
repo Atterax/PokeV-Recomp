@@ -107,6 +107,34 @@ int hd_set_scan(HdSet *s, const char *dir) {
 
 bool hd_set_has(const HdSet *s, uint64_t h) { return s->n && bsearch(&h, s->h, s->n, sizeof h, hd_cmp); }
 
+// ================================================================== a pack's manifest
+bool hd_pack_check(const char *dir, const char *hash_name, int version, char *why, size_t why_len) {
+    char path[300], line[200], name[64] = "tex_hash_full";
+    int ver = 1, has_hash = 0;
+    snprintf(path, sizeof path, "%s/pack.txt", dir);
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        has_hash = -1;
+        while (fgets(line, sizeof line, f)) {
+            char n[64];
+            int v;
+            if (sscanf(line, "hash %63s %d", n, &v) == 2) snprintf(name, sizeof name, "%s", n), ver = v, has_hash = 1;
+        }
+        fclose(f);
+    }
+    if (has_hash < 0) {
+        snprintf(why, why_len, "%s has no \"hash\" line", path);
+        return false;
+    }
+    if (strcmp(name, hash_name) || ver != version) {
+        snprintf(why, why_len, "made for texture hash %s version %d, this build looks textures up by %s version %d - "
+                 "delete it and create it again (Files > HD Textures)", name, ver, hash_name, version);
+        return false;
+    }
+    snprintf(why, why_len, "%s version %d%s", name, ver, has_hash ? "" : " (no pack.txt: a pack made before it)");
+    return true;
+}
+
 // ================================================================== the read-ahead queue
 void hdq_init(HdQueue *q, const HdOps *ops, int readers, uint64_t ahead_max, uint64_t frame_max) {
     memset(q, 0, sizeof *q);
