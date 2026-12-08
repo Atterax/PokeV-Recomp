@@ -33,6 +33,12 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
 bool plat_mem_usage(uint64_t *process, uint64_t *guest);
 // (profiling, LARECOMP_SAMPLE_EXEC: Windows) the calling thread is the one to sample; a no-op elsewhere
 void plat_sample_focus(void);
+// (the "[pc]" log line) the focus thread's call stacks for dur seconds into path (stacks.txt's format), on a thread
+// of its own. false: none (another still running, no focus thread yet, or not Windows)
+bool plat_profile_focus(double dur, const char *path);
+// (the "[pc]" log line) the call stacks of these threads (up to 8) for dur seconds into path, with the game code's
+// function names; on a thread of its own. false: none (another still running, or not Windows)
+bool plat_profile_threads(double dur, const uint32_t *tids, const char *const *labels, int n, const char *path);
 #ifdef __linux__
 void plat_write_tracking_off(const char *why);  // tracking off from now on (unless LARECOMP_WRITE_TRACKING=1)
 #endif
@@ -51,6 +57,20 @@ int plat_thread_realtime_check(uint64_t period_ns);  // (the calling thread, aft
 int plat_cpu_count(void);  // logical cores this process may run on (its affinity mask); 0 if unknown
 void plat_thread_guest(int prio);  // a guest thread's host scheduling class from its Switch priority (lower = more urgent)
 uint64_t plat_thread_cpu_ns(void);  // the calling thread's CPU time so far (user + system; diagnostics)
+// The "[pc]" log line's busiest threads: every thread of the process with the CPU time it used so far and its name
+// (plat_thread_name; "" if none). Windows only (0 threads elsewhere).
+typedef struct { uint32_t tid; uint64_t cpu_ns; char name[40]; } PlatThreadCpu;
+int plat_threads_cpu(PlatThreadCpu *out, int max);
+void plat_thread_name(const char *name);  // the calling thread's name (in that list and in debuggers)
+uint32_t plat_thread_id(void);  // the calling thread's id in that list
+// (the "[slow]" line's busy threads, sampled every frame) another thread kept open by id, and its CPU time so far
+void *plat_thread_open(uint32_t tid);
+uint64_t plat_thread_open_cpu_ns(void *h);  // (0 if unknown)
+void plat_thread_close(void *h);
+// n bytes of this process's memory at a into `to` without faulting, even if it is unmapped meanwhile
+// (ReadProcessMemory / process_vm_readv / mach_vm_read_overwrite on itself). *got (may be NULL): how many were read.
+// false: not all of them.
+bool plat_self_read(uint64_t a, void *to, size_t n, size_t *got);
 // The calling thread is one of the frame's critical threads: on Windows, no power throttling (EcoQoS) for it and, on a
 // hybrid CPU, a preference for the performance cores (selected CPU sets; LARECOMP_PCORE=0: off). Elsewhere a no-op.
 enum { PLAT_PERF_GAME, PLAT_PERF_RENDER, PLAT_PERF_VSYNC };

@@ -50,6 +50,7 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-vulkan-memory-allocator
             mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-openssl
 
       - name: Configure Windows UCRT64 PATH
         shell: bash
@@ -166,7 +167,7 @@ jobs:
           set -euo pipefail
           CLEAN_PATH=$(echo "$PATH" | tr ':' '\n' | grep -v -i "Program Files/LLVM" | grep -v -i "Windows Kits" | tr '\n' ':')
           export PATH="$CLEAN_PATH"
-          SCHEMA_URL="https://raw.githubusercontent.com/elripalda/RecompLauncher/7d8bc7a59d472402ada20e2fff2fbbf806e10797/docs/recomplauncher.schema.json"
+          SCHEMA_URL="https://raw.githubusercontent.com/elripalda/RecompLauncher/66382da636f09926921f0f321e5a7b5b7656c5d4/docs/recomplauncher.schema.json"
           curl -fsSL "$SCHEMA_URL" -o "$RUNNER_TEMP/recomplauncher.schema.json"
           python -m venv "$RUNNER_TEMP/win-rl-venv"
           "$RUNNER_TEMP/win-rl-venv/Scripts/python.exe" -m pip install -q jsonschema
@@ -232,6 +233,7 @@ jobs:
                       and not m.lower().startswith("ext-ms-win-")
                   ]
                   assert not non_vulkan_missing, f"Missing bundled DLLs in ZIP:\n{chr(10).join(non_vulkan_missing)}"
+                  assert "crypt32.dll" in ldd_out.lower(), f"Expected PokeV-Recomp.exe to link CRYPT32.dll for Windows CA trust:\n{ldd_out}"
                   if any("vulkan-1" in m.lower() for m in missing):
                       import shutil
                       search_dirs = [Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p] + [
@@ -335,7 +337,373 @@ jobs:
                   assert r5.returncode == 1, f"Expected exit 1 for invalid NSO main, got {r5.returncode}"
                   assert not (data5 / "extracted" / "exefs").exists(), "Invalid game files must not be copied"
 
-          print("Windows ZIP validation, schema check, and headless CLI smoke tests passed")
+                  # 4. Standalone Windows TLS trust smoke test (Issue #105):
+                  # Build a harness against runtime/services/nextendo_auth.c, place it inside the
+                  # unpacked ZIP folder so it loads the exact bundled OpenSSL DLLs, and run with NO
+                  # MSYS2 on PATH and NO SSL_CERT_FILE/SSL_CERT_DIR. Proves:
+                  # - Live TLS handshake via real CurrentUser + LocalMachine ROOT stores
+                  # - CurrentUser-only CA, LocalMachine-only CA, deduplication, Disallowed exclusion,
+                  #   EKU filtering, NULL-store resilience, self-signed & hostname mismatch rejection,
+                  #   empty trust store failure, and zero secret leakage in diagnostics.
+                  smoke_c = tmp_dir / "win_tls_smoke.c"
+                  smoke_exe = app_dir / "win_tls_smoke.exe"
+                  smoke_c.write_text(r'''
+                  #include <assert.h>
+                  #include <pthread.h>
+                  #include <stdbool.h>
+                  #include <stdio.h>
+                  #include <stdlib.h>
+                  #include <string.h>
+                  #include <winsock2.h>
+                  #include <ws2tcpip.h>
+                  #include <openssl/evp.h>
+                  #include <openssl/pem.h>
+                  #include <openssl/ssl.h>
+                  #include <openssl/x509v3.h>
+                  #include <wincrypt.h>
+                  #undef X509_NAME
+                  #undef X509_EXTENSIONS
+                  #include "services/net_common.h"
+                  #include "services/nextendo_id_token.h"
+                  #include "services/nextendo_experiment.h"
+                  #include "services/nextendo_grpc_roots.h"
+
+                  void net_platform_init(void) { static int ok; if (!ok) { WSADATA w; WSAStartup(MAKEWORD(2, 2), &w); ok = 1; } }
+                  bool net_is_enabled(void) { return false; }
+                  void net_bsd_shutdown_all(void) {}
+                  NextendoIdTokenResult nextendo_id_token_set_identity(const NextendoIdTokenIdentity *id) { (void)id; return NEXTENDO_ID_TOKEN_OK; }
+                  void nextendo_id_token_clear(void) {}
+                  void nextendo_id_token_set_refresher(NextendoRefreshFn fn) { (void)fn; }
+                  const char *nextendo_id_token_last_reject(void) { return ""; }
+                  NxeProfile nxe_profile(void) { return NXE_OFF; }
+                  const char *nxe_profile_name(NxeProfile p) { (void)p; return "off"; }
+                  void nxe_set_network(const char *s, const char *n, const char *c) { (void)s; (void)n; (void)c; }
+                  void nxe_clear_network(void) {}
+                  void ngr_clear(void) {}
+
+                  int nextendo_auth_test_tls_connect(int fd, const char *host, const char *path,
+                                                     int use_system_roots, const char *ca_file,
+                                                     int *ca_loaded_out, const char **failure);
+                  int nextendo_auth_test_live_tls(const char *host, const char *port,
+                                                  int *ca_loaded_out, const char **failure);
+                  int nextendo_auth_test_load_win_stores(SSL_CTX *ctx, void **root_stores, size_t root_count,
+                                                         void **disallowed_stores, size_t disallowed_count);
+                  int nextendo_auth_test_tls_connect_ctx(SSL_CTX *ctx, int fd, const char *host, const char *path,
+                                                         int ca_loaded, const char **failure);
+
+                  static void add_ext(X509 *cert, X509 *issuer, int nid, const char *val) {
+                      X509V3_CTX vctx;
+                      X509V3_set_ctx_nodb(&vctx);
+                      X509V3_set_ctx(&vctx, issuer, cert, NULL, NULL, 0);
+                      X509_EXTENSION *ex = X509V3_EXT_conf_nid(NULL, &vctx, nid, (char *)val);
+                      assert(ex != NULL);
+                      assert(X509_add_ext(cert, ex, -1) == 1);
+                      X509_EXTENSION_free(ex);
+                  }
+
+                  static X509 *make_ca(EVP_PKEY *key, const char *cn, long serial) {
+                      X509 *x = X509_new();
+                      assert(x != NULL);
+                      X509_set_version(x, 2);
+                      ASN1_INTEGER_set(X509_get_serialNumber(x), serial);
+                      X509_gmtime_adj(X509_getm_notBefore(x), -60);
+                      X509_gmtime_adj(X509_getm_notAfter(x), 3600);
+                      X509_set_pubkey(x, key);
+                      X509_NAME *subj = (X509_NAME *)X509_get_subject_name(x);
+                      X509_NAME_add_entry_by_txt(subj, "CN", MBSTRING_ASC, (const unsigned char *)cn, -1, -1, 0);
+                      X509_set_issuer_name(x, subj);
+                      add_ext(x, x, NID_basic_constraints, "critical,CA:TRUE");
+                      add_ext(x, x, NID_key_usage, "critical,keyCertSign,cRLSign");
+                      assert(X509_sign(x, key, EVP_sha256()) > 0);
+                      return x;
+                  }
+
+                  static X509 *make_leaf(EVP_PKEY *leaf_key, X509 *ca_cert, EVP_PKEY *ca_key,
+                                         const char *cn, const char *san, long serial) {
+                      X509 *x = X509_new();
+                      assert(x != NULL);
+                      X509_set_version(x, 2);
+                      ASN1_INTEGER_set(X509_get_serialNumber(x), serial);
+                      X509_gmtime_adj(X509_getm_notBefore(x), -60);
+                      X509_gmtime_adj(X509_getm_notAfter(x), 3600);
+                      X509_set_pubkey(x, leaf_key);
+                      X509_NAME *subj = (X509_NAME *)X509_get_subject_name(x);
+                      X509_NAME_add_entry_by_txt(subj, "CN", MBSTRING_ASC, (const unsigned char *)cn, -1, -1, 0);
+                      X509_set_issuer_name(x, ca_cert ? X509_get_subject_name(ca_cert) : subj);
+                      add_ext(x, ca_cert ? ca_cert : x, NID_basic_constraints, "critical,CA:FALSE");
+                      add_ext(x, ca_cert ? ca_cert : x, NID_subject_alt_name, san);
+                      assert(X509_sign(x, ca_key ? ca_key : leaf_key, EVP_sha256()) > 0);
+                      return x;
+                  }
+
+                  static PCCERT_CONTEXT add_x509_to_mem_store(HCERTSTORE st, X509 *cert) {
+                      unsigned char *der = NULL;
+                      int len = i2d_X509(cert, &der);
+                      assert(len > 0 && der != NULL);
+                      PCCERT_CONTEXT ctx = NULL;
+                      BOOL ok = CertAddEncodedCertificateToStore(st, X509_ASN_ENCODING, der, (DWORD)len,
+                                                                 CERT_STORE_ADD_ALWAYS, &ctx);
+                      OPENSSL_free(der);
+                      assert(ok && ctx != NULL);
+                      return ctx;
+                  }
+
+                  typedef struct { SOCKET srv; EVP_PKEY *key; X509 *crt; } LoopSrv;
+                  static void *loop_srv_thread(void *p) {
+                      LoopSrv *ls = (LoopSrv *)p;
+                      SOCKET c = accept(ls->srv, NULL, NULL);
+                      if (c != INVALID_SOCKET) {
+                          SSL_CTX *sc = SSL_CTX_new(TLS_server_method());
+                          SSL_CTX_use_certificate(sc, ls->crt);
+                          SSL_CTX_use_PrivateKey(sc, ls->key);
+                          SSL *ssl = SSL_new(sc);
+                          SSL_set_fd(ssl, (int)c);
+                          if (SSL_accept(ssl) == 1) {
+                              char buf[16];
+                              SSL_read(ssl, buf, sizeof buf);
+                              SSL_shutdown(ssl);
+                          }
+                          SSL_free(ssl);
+                          SSL_CTX_free(sc);
+                          closesocket(c);
+                      }
+                      closesocket(ls->srv);
+                      return NULL;
+                  }
+
+                  static int run_loopback_ctx(SSL_CTX *client_ctx, int ca_loaded, EVP_PKEY *srv_key, X509 *srv_crt,
+                                              const char *host, const char *path, const char **failure) {
+                      SOCKET ls = socket(AF_INET, SOCK_STREAM, 0);
+                      assert(ls != INVALID_SOCKET);
+                      struct sockaddr_in sa = {0};
+                      sa.sin_family = AF_INET;
+                      sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                      sa.sin_port = 0;
+                      assert(bind(ls, (struct sockaddr *)&sa, sizeof sa) == 0);
+                      assert(listen(ls, 1) == 0);
+                      int sl = sizeof sa;
+                      assert(getsockname(ls, (struct sockaddr *)&sa, &sl) == 0);
+
+                      LoopSrv arg = {ls, srv_key, srv_crt};
+                      pthread_t th;
+                      assert(pthread_create(&th, NULL, loop_srv_thread, &arg) == 0);
+
+                      SOCKET cs = socket(AF_INET, SOCK_STREAM, 0);
+                      assert(cs != INVALID_SOCKET);
+                      assert(connect(cs, (struct sockaddr *)&sa, sizeof sa) == 0);
+                      int ok = nextendo_auth_test_tls_connect_ctx(client_ctx, (int)cs, host, path, ca_loaded, failure);
+                      closesocket(cs);
+                      pthread_join(th, NULL);
+                      return ok;
+                  }
+
+                  static SOCKET tcp_connect_host(const char *host, const char *port) {
+                      net_platform_init();
+                      struct addrinfo hints = {0}, *res = NULL;
+                      hints.ai_socktype = SOCK_STREAM;
+                      hints.ai_family = AF_UNSPEC;
+                      if (getaddrinfo(host, port, &hints, &res) != 0) return INVALID_SOCKET;
+                      SOCKET s = INVALID_SOCKET;
+                      for (struct addrinfo *it = res; it; it = it->ai_next) {
+                          s = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+                          if (s == INVALID_SOCKET) continue;
+                          if (connect(s, it->ai_addr, (int)it->ai_addrlen) == 0) break;
+                          closesocket(s);
+                          s = INVALID_SOCKET;
+                      }
+                      freeaddrinfo(res);
+                      return s;
+                  }
+
+                  static void test_win_cryptoapi_stores(void) {
+                      EVP_PKEY *ca_key = EVP_EC_gen("P-256");
+                      EVP_PKEY *leaf_key = EVP_EC_gen("P-256");
+                      X509 *ca = make_ca(ca_key, "PokeV Win Test CA", 10);
+                      X509 *valid_leaf = make_leaf(leaf_key, ca, ca_key, "nextendo.network", "DNS:nextendo.network", 100);
+                      X509 *badhost_leaf = make_leaf(leaf_key, ca, ca_key, "wrong.example", "DNS:wrong.example", 101);
+                      X509 *self_leaf = make_leaf(leaf_key, NULL, NULL, "nextendo.network", "DNS:nextendo.network", 102);
+
+                      const char *fail = NULL;
+
+                      // 1. CA only in CurrentUser (slot 0), LocalMachine (slot 1) empty
+                      {
+                          HCERTSTORE cu = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+                          HCERTSTORE lm = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+                          CertFreeCertificateContext(add_x509_to_mem_store(cu, ca));
+                          void *roots[2] = {cu, lm};
+                          SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+                          int n = nextendo_auth_test_load_win_stores(ctx, roots, 2, NULL, 0);
+                          assert(n == 1);
+                          assert(run_loopback_ctx(ctx, n, leaf_key, valid_leaf, "nextendo.network", "/oauth/token", &fail) == 1);
+                          assert(run_loopback_ctx(ctx, n, leaf_key, badhost_leaf, "nextendo.network", "/oauth/token?code=SECRET_WIN_3", &fail) == 0);
+                          assert(run_loopback_ctx(ctx, n, leaf_key, self_leaf, "nextendo.network", "/oauth/token?code=SECRET_WIN_4", &fail) == 0);
+                          SSL_CTX_free(ctx);
+                          CertCloseStore(cu, 0);
+                          CertCloseStore(lm, 0);
+                      }
+
+                      // 2. CA only in LocalMachine (slot 1), CurrentUser (slot 0) empty
+                      {
+                          HCERTSTORE cu = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+                          HCERTSTORE lm = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+                          CertFreeCertificateContext(add_x509_to_mem_store(lm, ca));
+                          void *roots[2] = {cu, lm};
+                          SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+                          int n = nextendo_auth_test_load_win_stores(ctx, roots, 2, NULL, 0);
+                          assert(n == 1);
+                          assert(run_loopback_ctx(ctx, n, leaf_key, valid_leaf, "nextendo.network", "/oauth/token", &fail) == 1);
+                          SSL_CTX_free(ctx);
+                          CertCloseStore(cu, 0);
+                          CertCloseStore(lm, 0);
+                      }
+
+                      // 3. Duplicate CA in both CurrentUser and LocalMachine -> loaded once (n == 1)
+                      {
+                          HCERTSTORE cu = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+                          HCERTSTORE lm = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+                          CertFreeCertificateContext(add_x509_to_mem_store(cu, ca));
+                          CertFreeCertificateContext(add_x509_to_mem_store(lm, ca));
+                          void *roots[2] = {cu, lm};
+                          SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+                          int n = nextendo_auth_test_load_win_stores(ctx, roots, 2, NULL, 0);
+                          assert(n == 1);
+                          SSL_CTX_free(ctx);
+                          CertCloseStore(cu, 0);
+                          CertCloseStore(lm, 0);
+                      }
+
+                      // 4. CA present in Disallowed -> excluded (n == 0) and handshake rejected
+                      {
+                          HCERTSTORE cu = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+                          HCERTSTORE dis = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+                          CertFreeCertificateContext(add_x509_to_mem_store(cu, ca));
+                          CertFreeCertificateContext(add_x509_to_mem_store(dis, ca));
+                          void *roots[1] = {cu};
+                          void *disallowed[2] = {NULL, dis};
+                          SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+                          int n = nextendo_auth_test_load_win_stores(ctx, roots, 1, disallowed, 2);
+                          assert(n == 0);
+                          assert(run_loopback_ctx(ctx, n, leaf_key, valid_leaf, "nextendo.network", "/oauth/token", &fail) == 0);
+                          SSL_CTX_free(ctx);
+                          CertCloseStore(cu, 0);
+                          CertCloseStore(dis, 0);
+                      }
+
+                      // 5. CA restricted to Code Signing EKU or disabled EKU -> excluded (n == 0)
+                      {
+                          HCERTSTORE cu = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+                          PCCERT_CONTEXT c1 = add_x509_to_mem_store(cu, ca);
+                          LPSTR code_sign = (LPSTR)szOID_PKIX_KP_CODE_SIGNING;
+                          CERT_ENHKEY_USAGE u1 = {1, &code_sign};
+                          assert(CertSetEnhancedKeyUsage(c1, &u1));
+                          CertFreeCertificateContext(c1);
+                          void *roots[1] = {cu};
+                          SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+                          assert(nextendo_auth_test_load_win_stores(ctx, roots, 1, NULL, 0) == 0);
+                          SSL_CTX_free(ctx);
+                          CertCloseStore(cu, 0);
+
+                          HCERTSTORE cu2 = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+                          PCCERT_CONTEXT c2 = add_x509_to_mem_store(cu2, ca);
+                          CERT_ENHKEY_USAGE u2 = {0, NULL};
+                          assert(CertSetEnhancedKeyUsage(c2, &u2));
+                          CertFreeCertificateContext(c2);
+                          void *roots2[1] = {cu2};
+                          SSL_CTX *ctx2 = SSL_CTX_new(TLS_client_method());
+                          assert(nextendo_auth_test_load_win_stores(ctx2, roots2, 1, NULL, 0) == 0);
+                          SSL_CTX_free(ctx2);
+                          CertCloseStore(cu2, 0);
+                      }
+
+                      // 6. NULL store handle resilience
+                      {
+                          HCERTSTORE lm = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+                          CertFreeCertificateContext(add_x509_to_mem_store(lm, ca));
+                          void *roots[2] = {NULL, lm};
+                          void *all_null[2] = {NULL, NULL};
+                          SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+                          assert(nextendo_auth_test_load_win_stores(ctx, roots, 2, NULL, 0) == 1);
+                          SSL_CTX_free(ctx);
+                          SSL_CTX *ctx2 = SSL_CTX_new(TLS_client_method());
+                          assert(nextendo_auth_test_load_win_stores(ctx2, all_null, 2, NULL, 0) == 0);
+                          SSL_CTX_free(ctx2);
+                          CertCloseStore(lm, 0);
+                      }
+
+                      X509_free(ca);
+                      X509_free(valid_leaf);
+                      X509_free(badhost_leaf);
+                      X509_free(self_leaf);
+                      EVP_PKEY_free(ca_key);
+                      EVP_PKEY_free(leaf_key);
+                      printf("win_cryptoapi_stores ok=1\n");
+                  }
+
+                  int main(void) {
+                      net_platform_init();
+                      test_win_cryptoapi_stores();
+
+                      int ca_loaded = 0;
+                      const char *failure = NULL;
+                      int ok = nextendo_auth_test_live_tls("nextendo.network", "443", &ca_loaded, &failure);
+                      printf("live_tls ok=%d ca_loaded=%d failure=%s\n", ok, ca_loaded, failure ? failure : "none");
+                      assert(ok == 1);
+                      assert(ca_loaded > 0);
+
+                      SOCKET s1 = tcp_connect_host("nextendo.network", "443");
+                      assert(s1 != INVALID_SOCKET);
+                      int empty_loaded = -1;
+                      const char *empty_fail = NULL;
+                      assert(nextendo_auth_test_tls_connect((int)s1, "nextendo.network", "/oauth/token?code=SECRET_WIN_1",
+                                                            0, NULL, &empty_loaded, &empty_fail) == 0);
+                      assert(empty_loaded == 0);
+                      assert(empty_fail && strstr(empty_fail, "No usable system CA certificate bundle was found"));
+                      closesocket(s1);
+
+                      SOCKET s2 = tcp_connect_host("nextendo.network", "443");
+                      assert(s2 != INVALID_SOCKET);
+                      int badhost_loaded = 0;
+                      const char *badhost_fail = NULL;
+                      assert(nextendo_auth_test_tls_connect((int)s2, "wrong-host.invalid", "/oauth/token?code=SECRET_WIN_2",
+                                                            1, NULL, &badhost_loaded, &badhost_fail) == 0);
+                      assert(badhost_loaded > 0);
+                      assert(badhost_fail && strstr(badhost_fail, "TLS handshake or certificate verification failed"));
+                      closesocket(s2);
+                      return 0;
+                  }
+                  ''', encoding="utf-8")
+                  subprocess.run(
+                      [
+                          "clang", "-std=gnu11", "-Wall", "-Wextra",
+                          "-DWIN32_LEAN_AND_MEAN", "-DHAVE_OPENSSL", "-DNEXTENDO_AUTH_TESTING",
+                          "-Iruntime", str(smoke_c), "runtime/services/nextendo_auth.c",
+                          "-o", str(smoke_exe),
+                          "-lssl", "-lcrypto", "-lws2_32", "-lcrypt32", "-lpthread",
+                      ],
+                      check=True,
+                  )
+                  win_tls_env = {
+                      "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+                      "WINDIR": os.environ.get("WINDIR", r"C:\Windows"),
+                      "TEMP": str(tmp_dir),
+                      "TMP": str(tmp_dir),
+                      "PATH": r"C:\Windows\System32;C:\Windows",
+                  }
+                  r_tls = subprocess.run(
+                      [str(smoke_exe)],
+                      cwd=str(app_dir),
+                      env=win_tls_env,
+                      capture_output=True, text=True, timeout=30,
+                  )
+                  assert r_tls.returncode == 0, f"Windows standalone TLS smoke test failed:\nstdout={r_tls.stdout}\nstderr={r_tls.stderr}"
+                  assert "win_cryptoapi_stores ok=1" in r_tls.stdout, r_tls.stdout
+                  assert "live_tls ok=1" in r_tls.stdout, r_tls.stdout
+                  assert "verify_result=" in r_tls.stderr, r_tls.stderr
+                  for secret in ("SECRET_WIN_1", "SECRET_WIN_2", "SECRET_WIN_3", "SECRET_WIN_4"):
+                      assert secret not in r_tls.stderr, f"Leaked {secret} in stderr:\n{r_tls.stderr}"
+                  smoke_exe.unlink(missing_ok=True)
+
+          print("Windows ZIP validation, schema check, TLS trust check, and headless CLI smoke tests passed")
           PY
 
       - name: Upload Windows Artifact
@@ -401,7 +769,7 @@ jobs:
           test -x build/linux/x86_64/za-AppDir/AppRun
           test -x build/linux/x86_64/za-AppDir/usr/bin/PokeV-Recomp
           test -s build/linux/x86_64/za-AppDir/recomplauncher.json
-          SCHEMA_URL="https://raw.githubusercontent.com/elripalda/RecompLauncher/7d8bc7a59d472402ada20e2fff2fbbf806e10797/docs/recomplauncher.schema.json"
+          SCHEMA_URL="https://raw.githubusercontent.com/elripalda/RecompLauncher/66382da636f09926921f0f321e5a7b5b7656c5d4/docs/recomplauncher.schema.json"
           curl -fsSL "$SCHEMA_URL" -o "$RUNNER_TEMP/recomplauncher.schema.json"
           python3 -m venv "$RUNNER_TEMP/linux-rl-venv"
           "$RUNNER_TEMP/linux-rl-venv/bin/python" -m pip install -q jsonschema

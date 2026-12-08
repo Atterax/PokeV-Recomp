@@ -32,6 +32,7 @@ int g_game_is_la = 1;
 const char *game_level_name(void) { return "Field"; }
 uint64_t game_camera_zone(void) { return zone; }
 void slow_frame_present(uint64_t now, uint64_t gcpu) { (void)now, (void)gcpu; }
+void kernel_note_wait(int kind, uint64_t ns) { (void)kind, (void)ns; }  // (kernel.c: the waits by kind of the "[pc]" line)
 
 // ---- cases
 // cpu: the game thread's CPU time; wait: its waits that count as busy (for the render thread, the GPU's previous

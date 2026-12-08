@@ -228,6 +228,116 @@ void romfs_layout_free(RomfsLayout *l) {
     memset(l, 0, sizeof *l);
 }
 
+static int by_name_mem_file(const void *a, const void *b) {
+    return strcmp(((const RomfsMemFile *)a)->name, ((const RomfsMemFile *)b)->name);
+}
+
+uint8_t *romfs_build_flat_mem(const RomfsMemFile *files, int nfiles, uint64_t *out_size, uint64_t *out_cache_size) {
+    if (!files || nfiles <= 0 || !out_size) return NULL;
+    for (int i = 0; i < nfiles; i++) {
+        if (!files[i].name || !files[i].name[0]) return NULL;
+        if (files[i].size > 0 && !files[i].data) return NULL;
+    }
+
+    RomfsMemFile *sorted = malloc(sizeof *sorted * (size_t)nfiles);
+    uint32_t *foffs = malloc(sizeof *foffs * (size_t)nfiles);
+    uint64_t *doffs = malloc(sizeof *doffs * (size_t)nfiles);
+    bool *shared = calloc((size_t)nfiles, sizeof *shared);
+    if (!sorted || !foffs || !doffs || !shared) {
+        free(sorted), free(foffs), free(doffs), free(shared);
+        return NULL;
+    }
+    memcpy(sorted, files, sizeof *sorted * (size_t)nfiles);
+    qsort(sorted, (size_t)nfiles, sizeof *sorted, by_name_mem_file);
+
+    uint32_t dsize = 0x18;  // root directory entry ("")
+    uint32_t fsize = 0;
+    uint64_t data = 0;
+    for (int i = 0; i < nfiles; i++) {
+        foffs[i] = fsize;
+        fsize += 0x20u + align4((uint32_t)strlen(sorted[i].name));
+        if (sorted[i].size == 0) {
+            doffs[i] = 0;
+            shared[i] = true;
+            continue;
+        }
+        for (int j = 0; j < i; j++) {
+            if (sorted[j].data == sorted[i].data && sorted[j].size == sorted[i].size) {
+                doffs[i] = doffs[j];
+                shared[i] = true;
+                break;
+            }
+        }
+        if (!shared[i]) {
+            data = align16(data);
+            doffs[i] = data;
+            data += sorted[i].size;
+        }
+    }
+
+    uint32_t nbd = bucket_count(1), nbf = bucket_count((uint32_t)nfiles);
+    uint64_t dhash_off = (ROMFS_DATA_START + data + 3) & ~3ull;
+    uint64_t dmeta_off = dhash_off + 4ull * nbd;
+    uint64_t fhash_off = dmeta_off + dsize;
+    uint64_t fmeta_off = fhash_off + 4ull * nbf;
+    uint64_t img_size = fmeta_off + fsize;
+
+    uint8_t *img = calloc(1, (size_t)img_size);
+    if (!img) {
+        free(sorted), free(foffs), free(doffs), free(shared);
+        return NULL;
+    }
+
+    uint64_t hv[10] = {0x50, dhash_off, 4ull * nbd, dmeta_off, dsize, fhash_off, 4ull * nbf, fmeta_off, fsize, ROMFS_DATA_START};
+    memcpy(img, hv, sizeof hv);
+
+    for (int i = 0; i < nfiles; i++) {
+        if (!shared[i] && sorted[i].size > 0)
+            memcpy(img + ROMFS_DATA_START + doffs[i], sorted[i].data, (size_t)sorted[i].size);
+    }
+
+    uint32_t *dbuckets = (uint32_t *)(img + dhash_off);
+    uint32_t *fbuckets = (uint32_t *)(img + fhash_off);
+    for (uint32_t i = 0; i < nbd; i++) dbuckets[i] = EMPTY;
+    for (uint32_t i = 0; i < nbf; i++) fbuckets[i] = EMPTY;
+
+    // Root directory entry at offset 0
+    uint8_t *de = img + dmeta_off;
+    uint32_t dh = name_hash(0, "") % nbd;
+    put32(de + 0, 0);              // parent
+    put32(de + 4, EMPTY);          // sibling
+    put32(de + 8, EMPTY);          // first child dir
+    put32(de + 12, foffs[0]);      // first child file
+    put32(de + 16, dbuckets[dh]);  // hash next
+    put32(de + 20, 0);             // name len
+    dbuckets[dh] = 0;
+
+    for (int i = 0; i < nfiles; i++) {
+        uint8_t *fe = img + fmeta_off + foffs[i];
+        uint32_t nl = (uint32_t)strlen(sorted[i].name);
+        uint32_t sib = (i + 1 < nfiles) ? foffs[i + 1] : EMPTY;
+        uint32_t fh = name_hash(0, sorted[i].name) % nbf;
+        put32(fe + 0, 0);               // parent (root)
+        put32(fe + 4, sib);             // sibling
+        put64(fe + 8, doffs[i]);        // data offset (relative to ROMFS_DATA_START)
+        put64(fe + 16, sorted[i].size); // data size
+        put32(fe + 24, fbuckets[fh]);   // hash next
+        put32(fe + 28, nl);             // name len
+        memcpy(fe + 0x20, sorted[i].name, nl);
+        fbuckets[fh] = foffs[i];
+    }
+
+    free(sorted), free(foffs), free(doffs), free(shared);
+    *out_size = img_size;
+    if (out_cache_size) {
+        uint64_t tables = 4ull * nbd + dsize + 4ull * nbf + fsize;
+        uint64_t cache = (tables + 7ull) & ~7ull;
+        if (cache < 0x20ull) cache = 0x20ull;
+        *out_cache_size = cache;
+    }
+    return img;
+}
+
 // ------------------------------------------------------------------ copying the player's folder
 static bool copy_file(const char *src, const char *dst, uint64_t size, uint64_t *done, uint64_t total,
                       void (*progress)(uint64_t, uint64_t)) {
