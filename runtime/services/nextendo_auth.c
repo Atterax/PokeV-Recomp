@@ -327,13 +327,16 @@ static int win_cert_is_disallowed(PCCERT_CONTEXT cert, HCERTSTORE *disallowed_st
 }
 
 /* Loads unique, EKU-eligible, non-disallowed X.509 certificates from `root_stores` into
- * OpenSSL's X509_STORE. Returns the number of unique certificates added. */
+ * OpenSSL's X509_STORE. Returns the number of unique certificates actually added. */
 static int load_windows_cert_stores(SSL_CTX *ctx, HCERTSTORE *root_stores, size_t root_count,
                                     HCERTSTORE *disallowed_stores, size_t disallowed_count) {
     X509_STORE *store = SSL_CTX_get_cert_store(ctx);
     if (!store || !root_stores || root_count == 0) return 0;
 
-    int loaded = 0;
+    STACK_OF(X509_OBJECT) *objs_before = X509_STORE_get0_objects(store);
+    int before = objs_before ? sk_X509_OBJECT_num(objs_before) : 0;
+    if (before < 0) before = 0;
+
     for (size_t i = 0; i < root_count; i++) {
         if (!root_stores[i]) continue;
         PCCERT_CONTEXT cert = NULL;
@@ -359,11 +362,10 @@ static int load_windows_cert_stores(SSL_CTX *ctx, HCERTSTORE *root_stores, size_
                 ERR_clear_error();
                 continue;
             }
-            if (X509_STORE_add_cert(store, x) == 1) {
-                loaded++;
-            } else {
-                /* Duplicates across CurrentUser and LocalMachine return X509_R_CERT_ALREADY_IN_HASH_TABLE;
-                 * skip without double-counting and clear the OpenSSL error queue. */
+            if (X509_STORE_add_cert(store, x) != 1) {
+                /* OpenSSL 3.x returns 0 with X509_R_CERT_ALREADY_IN_HASH_TABLE on duplicates,
+                 * while OpenSSL 4.x returns 1 without inserting a duplicate. Clear any error
+                 * (duplicate or malformed entry) and measure unique additions via X509_STORE_get0_objects(). */
                 ERR_clear_error();
             }
             X509_free(x);
@@ -371,7 +373,9 @@ static int load_windows_cert_stores(SSL_CTX *ctx, HCERTSTORE *root_stores, size_
     }
 
     ERR_clear_error();
-    return loaded;
+    STACK_OF(X509_OBJECT) *objs_after = X509_STORE_get0_objects(store);
+    int after = objs_after ? sk_X509_OBJECT_num(objs_after) : 0;
+    return (after > before) ? (after - before) : 0;
 }
 
 static HCERTSTORE open_windows_system_store_ro(DWORD location, LPCWSTR name) {
