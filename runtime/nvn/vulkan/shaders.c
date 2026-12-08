@@ -353,6 +353,44 @@ static const char *builtin_src(const char *name, int *stage) {
                "  rx = (s & 0xF0u) == 0x30u ? u.react.x : s == 2u ? u.react.y : 0.0;\n"
                "}\n";
     }
+    // DLAA for the clothing screen's character (exec.c pv_resolve), before DLSS: its motion vectors as fsr2_mv's, through
+    // the character's own transform (camera x its model matrix: the camera stays, the model turns), none where nothing
+    // was drawn (alpha 0); and its alpha as a grey picture, resolved by a DLSS feature of its own.
+    if (!strcmp(name, "pv_prep.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D dep;\n"
+               "layout(set = 0, binding = 1) uniform sampler2D col;\n"
+               "layout(set = 0, binding = 2) uniform U { mat4 inv_cur; mat4 prev; vec4 jit; } u;\n"
+               "layout(location = 0) out vec2 mv;\n"
+               "layout(location = 1) out vec4 al;\n"
+               "void main() {\n"
+               "  ivec2 p = ivec2(gl_FragCoord.xy);\n"
+               "  float a = texelFetch(col, p, 0).a;\n"
+               "  al = vec4(a, a, a, 1.0);\n"
+               "  if (a <= 0.0) { mv = vec2(0.0); return; }\n"
+               "  float d = max(texelFetch(dep, p, 0).r, 1e-7);\n"
+               "  vec2 uv = (gl_FragCoord.xy - u.jit.xy) * u.jit.zw;\n"
+               "  vec4 c = u.prev * (u.inv_cur * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0));\n"
+               "  vec2 puv = vec2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);\n"
+               "  mv = c.w > 0.0 ? (puv - uv) / u.jit.zw : vec2(0.0);\n"
+               "}\n";
+    }
+    // After DLSS: the colour (black where nothing was drawn: alpha-weighted already) and the alpha, each resolved, back
+    // into the character's image as colour / alpha - the game blends it with SRC_ALPHA, ONE_MINUS_SRC_ALPHA.
+    if (!strcmp(name, "pv_combine.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D oc;\n"
+               "layout(set = 0, binding = 1) uniform sampler2D oa;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "void main() {\n"
+               "  ivec2 p = ivec2(gl_FragCoord.xy);\n"
+               "  float a = clamp(texelFetch(oa, p, 0).r, 0.0, 1.0);\n"
+               "  vec3 c = max(texelFetch(oc, p, 0).rgb, vec3(0.0));\n"
+               "  o = a > 1.0 / 512.0 ? vec4(min(c / a, vec3(1.0)), a) : vec4(0.0);\n"
+               "}\n";
+    }
     // ---- post passes before the present (Video tab "Anti-aliasing" / "Upscaler"): exec.c vk_present_draw.
     // Each draws a fullscreen triangle into an image the size of its output; push constants: two vec4.
     if (!strcmp(name, "post.vert")) {
@@ -562,11 +600,14 @@ static const char *builtin_src(const char *name, int *stage) {
     // gtao_gn.frag: the same with the G-buffer's normals (t1: Scarlet / Violet's, exec.c gtao_before_lighting) for
     // the ones the depth gives - the depth's are flat per triangle, and on a close character's arm or sleeve their facets
     // came out as dark lines along it (2026-12-05); the game lights with smooth normals
-    bool gn = !strcmp(name, "gtao_gn.frag");
-    if (gn || !strcmp(name, "gtao.frag")) {  // t0 = the scene depth; out .r = visibility (1 = open)
+    // gtao_nt.frag: with world normals as floats in t1 (exec.c pvao_apply: the clothing screen's character, the depth's
+    // normals smoothed - pv_dnorm.frag / pv_nblur.frag)
+    bool gn = !strcmp(name, "gtao_gn.frag"), nt = !strcmp(name, "gtao_nt.frag");
+    if (gn || nt || !strcmp(name, "gtao.frag")) {  // t0 = the scene depth; out .r = visibility (1 = open)
         *stage = STAGE_FRAGMENT;
-        static char *srcs[2];
-        char *src = srcs[gn];
+        static char *srcs[3];
+        int k = gn ? 1 : nt ? 2 : 0;
+        char *src = srcs[k];
         if (!src) {
             static const char body[] =
                 "vec3 pos_at(vec2 uv) { return wpos(uv, depth_at(t0, uv)); }\n"
@@ -598,6 +639,12 @@ static const char *builtin_src(const char *name, int *stage) {
                 "    if (g.z < 0.0) g.xy = (1.0 - abs(e.yx)) * vec2(e.x >= 0.0 ? 1.0 : -1.0, e.y >= 0.0 ? 1.0 : -1.0);\n"
                 // (at an outline the smooth normal points a little away from the camera: turned back toward it, not
                 // flipped - flipped below it pointed into the arm, a black rim along it)
+                "    if (dot(g, g) > 1e-6) { N = normalize(g); N = normalize(N + V * max(0.0, 0.2 - dot(N, V))); }\n"
+                "  }\n"
+                "#endif\n"
+                "#ifdef NT\n"
+                "  {\n"
+                "    vec3 g = texelFetch(t1, clamp(ivec2(uv * pc.sz.zw), ivec2(0), ivec2(pc.sz.zw) - 1), 0).xyz;\n"
                 "    if (dot(g, g) > 1e-6) { N = normalize(g); N = normalize(N + V * max(0.0, 0.2 - dot(N, V))); }\n"
                 "  }\n"
                 "#endif\n"
@@ -658,13 +705,68 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  vis = pow(vis, 1.6);\n"  // (XeGTAO's final power, softened: the game's lighting is soft already)
                 "  o = vec4(vis, 0.0, 0.0, 1.0);\n"
                 "}\n";
-            const char *def = gn ? "#define GN\n" : "";
+            const char *def = gn ? "#define GN\n" : nt ? "#define NT\n" : "";
             size_t n = strlen(gtao_common) + strlen(def) + strlen(body) + 1;
             src = malloc(n);
             snprintf(src, n, "%s%s%s", gtao_common, def, body);
-            srcs[gn] = src;
+            srcs[k] = src;
         }
         return src;
+    }
+    // The clothing screen's character (exec.c pvao_apply) has no G-buffer: its normals come from the depth, flat per
+    // triangle - its arms and legs got vertical bands along their facets (2026-12-07). pv_dnorm.frag: the depth's
+    // normal per pixel (toward the camera; .w its distance, 0 where nothing was drawn); pv_nblur.frag: those averaged
+    // along a row (prm.w -r) or a column (+r), r pixels each side, only with neighbours at about the same distance and facing about
+    // the same way - the facets of one limb blend, the limb doesn't take the body's behind it
+    if (!strcmp(name, "pv_dnorm.frag") || !strcmp(name, "pv_nblur.frag")) {
+        *stage = STAGE_FRAGMENT;
+        static char *srcs[2];
+        int k = !strcmp(name, "pv_nblur.frag");
+        if (!srcs[k]) {
+            static const char dn[] =
+                "vec3 pos_at(vec2 uv) { return wpos(uv, depth_at(t0, uv)); }\n"
+                "void main() {\n"
+                "  vec2 uv = gl_FragCoord.xy / pc.sz.xy;\n"
+                "  vec4 P4 = wpos4(uv, depth_at(t0, uv));\n"
+                "  if (abs(P4.w) < 1e-7) { o = vec4(0.0); return; }\n"
+                "  vec3 P = P4.xyz / P4.w;\n"
+                "  float dist = length(pc.cam.xyz - P);\n"
+                "  if (!(dist > 0.05 && dist < 400.0)) { o = vec4(0.0); return; }\n"
+                "  vec3 V = (pc.cam.xyz - P) / dist;\n"
+                "  vec2 px = 1.0 / pc.sz.zw;\n"
+                "  vec3 Pl = pos_at(uv - vec2(px.x, 0.0)), Pr = pos_at(uv + vec2(px.x, 0.0));\n"
+                "  vec3 Pu = pos_at(uv - vec2(0.0, px.y)), Pd = pos_at(uv + vec2(0.0, px.y));\n"
+                "  vec3 dx = length(Pr - P) < length(P - Pl) ? Pr - P : P - Pl;\n"
+                "  vec3 dy = length(Pd - P) < length(P - Pu) ? Pd - P : P - Pu;\n"
+                "  vec3 N = normalize(cross(dy, dx));\n"
+                "  if (dot(N, V) < 0.0) N = -N;\n"
+                "  o = vec4(N, dist);\n"
+                "}\n";
+            static const char nb[] =
+                "void main() {\n"
+                "  ivec2 p = ivec2(gl_FragCoord.xy), s = ivec2(pc.sz.xy) - 1;\n"
+                "  vec4 c = texelFetch(t0, p, 0);\n"
+                "  if (c.w <= 0.0) { o = c; return; }\n"
+                "  ivec2 dir = pc.prm.w > 0.0 ? ivec2(0, 1) : ivec2(1, 0);\n"  // (prm.w: +r a column, -r a row; r pixels each side)
+                "  int R = int(abs(pc.prm.w));\n"
+                "  float k = 1.0 / (0.72 * float(R * R) + 1.0);\n"  // (a Gaussian of sigma 0.6 r)
+                "  vec3 sum = vec3(0.0);\n"
+                "  float ws = 0.0;\n"
+                "  for (int i = -R; i <= R; i++) {\n"
+                "    vec4 q = texelFetch(t0, clamp(p + dir * i, ivec2(0), s), 0);\n"
+                "    if (q.w <= 0.0) continue;\n"
+                "    float w = exp(-abs(q.w - c.w) / (0.01 * c.w + 0.005)) * exp(-float(i * i) * k) * max(dot(q.xyz, c.xyz), 0.0);\n"
+                "    sum += q.xyz * w;\n"
+                "    ws += w;\n"
+                "  }\n"
+                "  o = vec4(ws > 1e-6 ? normalize(sum) : c.xyz, c.w);\n"
+                "}\n";
+            const char *body = k ? nb : dn;
+            size_t n = strlen(gtao_common) + strlen(body) + 1;
+            srcs[k] = malloc(n);
+            snprintf(srcs[k], n, "%s%s", gtao_common, body);
+        }
+        return srcs[k];
     }
     if (!strcmp(name, "gtao_blur.frag")) {  // t0 = raw AO, t1 = the scene depth: a 5x5 depth-aware average
         *stage = STAGE_FRAGMENT;
