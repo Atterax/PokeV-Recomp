@@ -33,6 +33,7 @@ static uint32_t g_next_handle = 1;
 bool bind_settings_load(const char *key, const char *val) { (void)key; (void)val; return false; }
 void bind_settings_save(FILE *file) { (void)file; }
 bool net_is_enabled(void) { return g_settings.net_enabled; }
+void kernel_note_ipc(const char *svc, uint32_t cmd) { (void)svc, (void)cmd; }  // (crash diagnostics: ipc.c's note of a thread's last request; kernel.c's, not under test)
 
 uint32_t kernel_new_handle(KObject *o) {
     pthread_mutex_lock(&g_hlock);

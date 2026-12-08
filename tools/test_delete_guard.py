@@ -31,13 +31,13 @@ else:
     elif not flags:
         flags = ['-lSDL3']
 extra = {'macos': ['-framework', 'CoreFoundation'], 'linux': ['-pthread', '-ldl'],
-         'windows': ['-mconsole', '-D_FILE_OFFSET_BITS=64', '-D_POSIX_THREAD_SAFE_FUNCTIONS', '-D_CRT_RAND_S',
+         'windows': ['-pthread', '-mconsole', '-D_FILE_OFFSET_BITS=64', '-D_POSIX_THREAD_SAFE_FUNCTIONS', '-D_CRT_RAND_S',
                      '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-lwinmm', '-lgdi32', '-lole32', '-lshell32', '-lcomdlg32', '-luuid', '-ladvapi32']}[plat]
 with tempfile.TemporaryDirectory() as directory:
     directory = Path(directory)
     exe = directory / ('delete-guard-test.exe' if os.name == 'nt' else 'delete-guard-test')
     subprocess.run(shlex.split(os.environ.get('CC', 'clang')) +
-                   ['-std=gnu11', '-Iruntime', 'runtime/paths.c', f'runtime/platform/{plat}.c',
+                   ['-std=gnu11', '-Iruntime', 'runtime/paths.c', 'runtime/diag.c', f'runtime/platform/{plat}.c',
                     'tools/test_delete_guard.c', '-o', str(exe)] + flags + extra, cwd=ROOT, check=True)
     scratch = directory / 'scratch'
     scratch.mkdir()
