@@ -280,6 +280,7 @@ jobs:
             tools/test_flagfuse.py
             tools/test_gamebuild_resume.py
             tools/test_game_identity.py
+            tools/test_hd_read.py
             tools/test_kernel_spin.py
             tools/test_movie_box.py
             tools/test_objmv_cbuf.py
