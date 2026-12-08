@@ -5,11 +5,12 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Your Pokémon Violet 4.0.0 copy (.nsp, .xci, or extracted folder with exefs and romfs).",
+      "label": "Your Pokémon Scarlet or Violet 4.0.0 copy (.nsp, .xci, or extracted folder with exefs and romfs).",
       "formats": [
         { "type": "folder" },
-        { "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys"] }
-      ]
+        { "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys", "title-keys"] }
+      ],
+      "check": { "ids": ["01008F6008C5E000", "0100A3D008C5C000"] }
     },
     {
       "id": "update",
@@ -17,7 +18,7 @@
       "role": "update",
       "optional": true,
       "formats": [
-        { "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys"] }
+        { "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys", "title-keys"] }
       ]
     },
     {
@@ -26,7 +27,7 @@
       "role": "dlc",
       "optional": true,
       "formats": [
-        { "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys"] }
+        { "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys", "title-keys"] }
       ]
     },
     {
@@ -35,14 +36,21 @@
       "role": "dlc",
       "optional": true,
       "formats": [
-        { "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys"] }
+        { "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys", "title-keys"] }
       ]
     },
     {
       "id": "keys",
       "label": "Nintendo Switch prod.keys",
       "role": "key",
-      "shared": "switch.prod-keys"
+      "formats": [{ "type": "file", "extensions": ["keys"] }]
+    },
+    {
+      "id": "title-keys",
+      "label": "Nintendo Switch title.keys",
+      "role": "key",
+      "optional": true,
+      "formats": [{ "type": "file", "extensions": ["keys"] }]
     }
   ],
   "prepare": {
@@ -53,7 +61,8 @@
       "--update={input:update}",
       "--dlc={input:dlc1}",
       "--dlc={input:dlc2}",
-      "--keys={input:keys}"
+      "--keys={input:keys}",
+      "--title-keys={input:title-keys}"
     ],
     "env": {
       "LARECOMP_DATA_ROOT": "{data}"

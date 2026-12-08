@@ -54,6 +54,34 @@ static void cpu_name(char *buf, size_t size) {
     if (f) fclose(f);
 #endif
 }
+// The last session's log, kept in logs/sessions/ under the time it ended (play-YYYY-MM-DD_HH-MM-SS.log), before
+// logs/play.log is reused: play.log and play-anterior.log alone left only two sessions to compare performance over
+// (fps, slow frames, memory growth). The oldest go past LARECOMP_LOG_SESSIONS (default 20; 0: none kept).
+static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static void log_keep_sessions(void) {
+    const char *e = getenv("LARECOMP_LOG_SESSIONS");
+    int keep = e ? atoi(e) : 20;
+    SDL_PathInfo pi;
+    if (keep <= 0 || !SDL_GetPathInfo("logs/play.log", &pi) || pi.size == 0) return;
+    SDL_CreateDirectory("logs/sessions");
+    time_t t = (time_t)SDL_NS_TO_SECONDS(pi.modify_time);
+    struct tm tm;
+    if (!localtime_r(&t, &tm)) return;
+    char dst[96];
+    strftime(dst, sizeof dst, "logs/sessions/play-%Y-%m-%d_%H-%M-%S.log", &tm);
+    if (!SDL_CopyFile("logs/play.log", dst)) return;
+    int n = 0;
+    char **all = SDL_GlobDirectory("logs/sessions", "play-*.log", 0, &n);
+    if (!all) return;
+    qsort(all, (size_t)n, sizeof *all, cmp_str);  // (the names sort by time)
+    for (int i = 0; i + keep < n; i++) {
+        char p[300];
+        snprintf(p, sizeof p, "logs/sessions/%s", all[i]);
+        SDL_RemovePath(p);
+    }
+    SDL_free(all);
+}
+
 static void log_system(void) {
     extern const char *rt_version(void);  // runtime/ui/launcher.mm
     char cpu[128], os[160];
@@ -220,6 +248,11 @@ static void boot(const char *root) {
         fs_set_save_root(game_identity_save_root(gid, save_root, sizeof save_root));
         fs_set_game_slot(gid && gid->slot ? gid->slot : "violet");
         if (gid) LOG("[main] game: %s %s (save root: %s)\n", gid->game, gid->version, save_root);
+        // (the tv claim of LARECOMP_NEXTENDO_EXPERIMENT's candidate tokens: the version this build id is, not a guess)
+        extern void nxe_set_title_version(const char *v);
+        nxe_set_title_version(gid ? gid->version : NULL);
+        extern void nxe_set_title_slot(const char *slot);
+        nxe_set_title_slot(gid ? gid->slot : NULL);  // (npln-reference: app_id for Scarlet only)
     }
     if (!gamelib_load(root, why, sizeof why)) FATAL("%s\n", why);
     loader_load(exefs);
@@ -231,6 +264,7 @@ static void boot(const char *root) {
     }
     kernel_init();
     dispatch_init();
+    { extern void ngr_install_getenv_hook(void); ngr_install_getenv_hook(); }  // (npln-reference only: gRPC's roots)
     { extern void rt_sv_anim_boot(void); rt_sv_anim_boot(); }  // (hle/npc_detail.c: F1 > Far animation)
 
     uint32_t stack_size = 0x100000;
@@ -251,6 +285,7 @@ static void boot(const char *root) {
     }
     g_game_is_la = g_program_id == 0x01006BB00C6F0000ull;
     if (!g_game_is_la) LOG("not Link's Awakening: its game hooks are off\n");
+    { extern void bcat_set_title_id(uint64_t program_id); bcat_set_title_id(g_program_id); }
     LOG("main thread: prio %d, stack 0x%x, program 0x%016llx\n", prio, stack_size, (unsigned long long)g_program_id);
 
     // nn::init::Start(thread_handle, args_region, init_sdk, init_main); newer SDKs (19: Pokémon Legends Z-A) add a
@@ -425,6 +460,7 @@ int main(int argc, char **argv) {
             extern int rt_stderr_is_console(void);
             if (rt_stderr_is_console()) {
                 SDL_CreateDirectory("logs");
+                log_keep_sessions();  // (logs/sessions/: the last 20 sessions' logs, for following performance over time)
                 remove("logs/play-anterior.log");
                 rename("logs/play.log", "logs/play-anterior.log");
                 if (freopen("logs/play.log", "w", stderr)) {
@@ -452,6 +488,21 @@ int main(int argc, char **argv) {
         if (title) {  // start screen (runtime/ui/launcher.mm): game files setup, seed choice, settings
             extern void launcher_run(char *root, size_t root_cap);
             launcher_run(active_root, sizeof active_root);
+        }
+        // the start screen's Nextendo session (PID, username, game token; never the OAuth tokens) to acc:u0, in
+        // memory: the launcher and the game are this one process. Online off (net_enabled = 0): nothing is handed
+        // over and no Nextendo request is made, but the refresher is installed so acc pulls the session itself if
+        // online is on by the time the game asks (runtime/services/nextendo_auth.h). Logs a generic status line only.
+        {
+            extern int nextendo_auth_publish_to_runtime(void);
+            extern void nextendo_auth_attach_runtime(void);
+            extern void nextendo_auth_log_status(const char *where);
+            extern void nextendo_id_token_clear(void);
+            extern bool net_is_enabled(void);
+            bool online = net_is_enabled();
+            nextendo_auth_log_status(online ? "start screen closed (online on)" : "start screen closed (online off)");
+            if (online) nextendo_auth_publish_to_runtime();
+            else nextendo_id_token_clear(), nextendo_auth_attach_runtime();
         }
         boot(active_root);
         int kind = ui_run();  // window and input on the main thread; returns when a reboot is requested

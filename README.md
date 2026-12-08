@@ -2,20 +2,20 @@
 
 <img src="docs/icon/icon_1024.png" alt="PokeV-Recomp icon" width="140">
 
-<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+<a href="https://recomplauncher.com/game/pokev-recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 # PokeV-Recomp (SV Recomp)
 
 **A native PC port and static recompiler for *Pokémon Violet* and *Pokémon Scarlet* (v4.0.0), running directly on Vulkan.**
 
-[![Release v0.9.0](https://img.shields.io/badge/release-v0.9.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.9.0)
+[![Release v0.13.1](https://img.shields.io/badge/release-v0.13.1-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.13.1)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20x64%20%7C%20Linux%20x86__64-2563eb?style=flat-square)](#downloads)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
 
 **English** · [Português (Brasil)](README.pt-BR.md)
 
 [Downloads](#downloads) ·
-[What's New](#whats-new--v090) ·
+[What's New](#whats-new--v0130) ·
 [Features](#features) ·
 [Getting Started](#quick-start) ·
 [Report an issue](../../issues) ·
@@ -34,23 +34,25 @@
 >
 > I inherited this project from [fabioschmidt01](https://github.com/fabioschmidt01), since he was going to focus on Legends Arceus. Big thanks @fabioschmidt01, it has been a great project.
 
-## What's New — v0.9.0
+## What's New — v0.13.1
 
-**PokeV-Recomp v0.9.0** ([release notes](docs/releases/v0.9.0.md)) adds deterministic date control for scripted test runs and improves Vulkan shadow-worker scheduling for water draws:
+**PokeV-Recomp v0.13.1** ([release notes](docs/releases/v0.13.1.md)) is a Windows hotfix on top of [`v0.13.0`](docs/releases/v0.13.0.md) ([#107](../../pull/107), Refs [#105](../../issues/105)):
 
-- **Fixed test clock:** `LARECOMP_CLOCK` accepts `HH:MM` or a full local date and time (`YYYY-MM-DD HH:MM` / `YYYY-MM-DDTHH:MM`), validates the complete value, and logs whether it applied or rejected it.
-- **Water rendering work distribution:** after the first water surface prepares the frame's shared inputs, later water draws can run on shadow workers. The render thread waits for earlier async jobs before consuming their results.
+- **Windows Nextendo OAuth TLS Fix (`runtime/services/nextendo_auth.c`, `Makefile`):**
+  - Fixes `Token request: TLS handshake or certificate verification failed` on standalone Windows ZIP installations by loading trusted root CAs natively from Windows CryptoAPI (`CurrentUser` and `LocalMachine` `ROOT` stores, read-only), honoring `Disallowed` stores and EKU constraints while preserving strict TLS 1.2+, SNI, and hostname verification.
+  - Adds sanitized TLS failure diagnostics to `lasrecomp.log` (never logging OAuth codes or tokens) and standalone Windows CI TLS smoke tests.
+  - Verified end-to-end on real **Windows 11** (standalone ZIP without MSYS2); **Windows 10** confirmation tracked in [#105](../../issues/105).
 
-*(Earlier features, including the in-game trade-evolution toggle from `v0.8.0`, remain included.)*
+*(Includes all [`v0.13.0`](docs/releases/v0.13.0.md) Tera Raid online multiplayer improvements, [`v0.12.0`](docs/releases/v0.12.0.md) Plug-and-Play Nextendo Online & RecompLauncher Verified Copies, and prior releases; `GAMELIB_ID` (`65ac11c64c56a0bb`) is unchanged and offline mode / `net_enabled = 0` remains the default.)*
 
 ## Downloads
 
 | Platform | Package | Notes |
 |---|---|---|
-| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.9.0/PokeV-Recomp-linux-x86_64.AppImage) | Portable AppImage (`GLIBC_2.35` baseline), includes `zaimport` & `zaprompts` |
-| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.9.0/PokeV-Recomp-windows-x64.zip) | Portable ZIP built with MSYS2 UCRT64 & .NET 8 |
-| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.9.0/SHA256SUMS) | Verify download integrity |
-| **Release Notes** | [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md) | Candidate changelog; GitHub release is not published yet |
+| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.1/PokeV-Recomp-linux-x86_64.AppImage) | Portable AppImage (`GLIBC_2.35` baseline), includes `zaimport` & `zaprompts` |
+| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.1/PokeV-Recomp-windows-x64.zip) | Portable ZIP built with MSYS2 UCRT64 & .NET 8 |
+| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.1/SHA256SUMS) | Verify download integrity |
+| **Release Notes** | [`docs/releases/v0.13.1.md`](docs/releases/v0.13.1.md) | Full changelog, BETA notice & known limitations |
 
 > [!NOTE]
 > Release downloads are published for **Linux x86_64** and **Windows x64**. macOS (Apple Silicon) builds are validated in CI, but no downloadable macOS release package is published yet.

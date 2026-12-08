@@ -1,5 +1,6 @@
 // Exercise the actual parser/resolver/save path with isolated configuration files.
 #include <assert.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include "settings.h"
@@ -57,6 +58,24 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "rando-options")) {  // the New seed options (an opaque seed ID), kept as saved
         settings_load();
         assert(!strcmp(g_settings.rando_options, argv[2]));
+        settings_save();
+        return 0;
+    }
+    if (argc == 8 && !strcmp(argv[1], "world")) {  // World detail's parts: far objects, land, models, trees, buildings; world_detail
+        settings_load();
+        for (int i = 0; i < 5; i++) {
+            if (g_settings.world_parts[i] != atoi(argv[2 + i]))
+                fprintf(stderr, "part %d: %d, not %s\n", i, g_settings.world_parts[i], argv[2 + i]);
+            assert(g_settings.world_parts[i] == atoi(argv[2 + i]));
+        }
+        assert(g_settings.world_detail == atoi(argv[7]));
+        settings_save();
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "net-toggle")) {  // Nextendo Online (BETA) opt-in persistence: default 0, on/off roundtrip
+        settings_load();
+        assert(g_settings.net_enabled == (atoi(argv[2]) != 0));
+        g_settings.net_enabled = (atoi(argv[3]) != 0);
         settings_save();
         return 0;
     }

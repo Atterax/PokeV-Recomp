@@ -60,7 +60,7 @@ jobs:
           sudo apt-get update
           if [ "${{ steps.linux-deps-cache.outputs.cache-hit }}" = "true" ]; then
             sudo -E apt-get install -y --no-install-recommends \
-              clang lld ccache pkg-config libvulkan-dev libopus-dev
+              clang lld ccache pkg-config libvulkan-dev libopus-dev libssl-dev
           else
             sudo -E apt-get install -y --no-install-recommends \
               clang lld ccache cmake ninja-build pkg-config nasm python3-venv curl git \
@@ -68,7 +68,7 @@ jobs:
               libxss-dev libxfixes-dev libxtst-dev libxkbcommon-dev \
               libwayland-dev wayland-protocols libdecor-0-dev libegl-dev \
               libdrm-dev libgbm-dev libpulse-dev libasound2-dev libpipewire-0.3-dev \
-              libdbus-1-dev libudev-dev libibus-1.0-dev libvulkan-dev libopus-dev
+              libdbus-1-dev libudev-dev libibus-1.0-dev libvulkan-dev libopus-dev libssl-dev
           fi
 
       # ---- Windows (MSYS2 UCRT64) Dependencies ----
@@ -96,6 +96,7 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-vulkan-memory-allocator
             mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-openssl
 
       - name: Configure Windows UCRT64 PATH
         if: matrix.platform == 'windows'
@@ -168,7 +169,7 @@ jobs:
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
           HOMEBREW_NO_ENV_HINTS: "1"
         run: |
-          brew install --quiet sdl3 ffmpeg opus ccache
+          brew install --quiet sdl3 ffmpeg opus ccache openssl@3
 
       # ---- Compiler Cache (ccache) ----
       - name: Configure ccache
@@ -282,6 +283,8 @@ jobs:
             tools/test_movie_box.py
             tools/test_objmv_cbuf.py
             tools/test_pace.py
+            tools/test_perfmon_threads.py
+            tools/test_vcache.py
             tools/test_recomplauncher.py
             tools/test_regpromote.py
             tools/test_save.py
@@ -294,8 +297,10 @@ jobs:
           )
           if [ "${{ matrix.platform }}" = "linux" ]; then
             tests+=(
+              tools/test_bcat.py
               tools/test_data_dir.py
               tools/test_issue22_fix.py
+              tools/test_net_services.py
               tools/test_sv_indoor_camera.py
               tools/test_sv_timeline.py
             )
@@ -351,7 +356,7 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           set -euo pipefail
-          SCHEMA_URL="https://raw.githubusercontent.com/elripalda/RecompLauncher/7d8bc7a59d472402ada20e2fff2fbbf806e10797/docs/recomplauncher.schema.json"
+          SCHEMA_URL="https://raw.githubusercontent.com/elripalda/RecompLauncher/66382da636f09926921f0f321e5a7b5b7656c5d4/docs/recomplauncher.schema.json"
           curl -fsSL "$SCHEMA_URL" -o "$RUNNER_TEMP/recomplauncher.schema.json"
           python3 -m venv "$RUNNER_TEMP/schema-venv"
           if [ -x "$RUNNER_TEMP/schema-venv/Scripts/python.exe" ]; then SPY="$RUNNER_TEMP/schema-venv/Scripts/python.exe"; else SPY="$RUNNER_TEMP/schema-venv/bin/python"; fi

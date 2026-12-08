@@ -18,19 +18,34 @@ def test_manifest_and_schema():
     assert data["repo"] == "didslima/PokeV-Recomp"
     assert data["$schema"] == "https://recomplauncher.com/schema/recomplauncher.json"
 
-    # Inputs: game (folder or nsp/xci requiring keys), optional update, optional dlc1/dlc2, shared switch.prod-keys
+    # Inputs: game (folder or nsp/xci requiring keys), optional update, optional dlc1/dlc2, prod.keys as a .keys
+    # file picked for this game (RecompLauncher 0.95 no longer shares switch.prod-keys), and an optional title.keys
+    # right after it (only packages without their tickets need one: listed on the nsp/xci forms only, never the folder)
     inputs = {x["id"]: x for x in data["inputs"]}
-    assert set(inputs) == {"game", "update", "dlc1", "dlc2", "keys"}
+    assert set(inputs) == {"game", "update", "dlc1", "dlc2", "keys", "title-keys"}
     assert inputs["keys"]["role"] == "key"
-    assert inputs["keys"]["shared"] == "switch.prod-keys"
+    assert "shared" not in inputs["keys"]
+    assert inputs["keys"]["formats"] == [{"type": "file", "extensions": ["keys"]}]
+    assert inputs["title-keys"]["role"] == "key"
+    assert inputs["title-keys"]["optional"] is True
+    assert "shared" not in inputs["title-keys"]
+    assert inputs["title-keys"]["formats"] == [{"type": "file", "extensions": ["keys"]}]
+    ids = [x["id"] for x in data["inputs"]]
+    assert ids.index("title-keys") == ids.index("keys") + 1
+    for x in data["inputs"]:
+        for fmt in x["formats"]:
+            nsp_xci = fmt["type"] == "file" and bool({"nsp", "xci"} & set(fmt.get("extensions", [])))
+            assert ("title-keys" in fmt.get("requires", [])) == nsp_xci, f'{x["id"]}: {fmt}'
     assert inputs["update"]["role"] == "update"
     assert inputs["update"]["optional"] is True
     for dlc_id in ("dlc1", "dlc2"):
         assert inputs[dlc_id]["role"] == "dlc"
         assert inputs[dlc_id]["optional"] is True
-        assert inputs[dlc_id]["formats"] == [{"type": "file", "extensions": ["nsp", "xci"], "requires": ["keys"]}]
+        assert inputs[dlc_id]["formats"] == [
+            {"type": "file", "extensions": ["nsp", "xci"], "requires": ["keys", "title-keys"]}
+        ]
     assert inputs["game"]["formats"][0] == {"type": "folder"}
-    assert inputs["game"]["formats"][1]["requires"] == ["keys"]
+    assert inputs["game"]["formats"][1]["requires"] == ["keys", "title-keys"]
 
     # Prepare and start
     assert "--prepare" in data["prepare"]["args"]
@@ -39,6 +54,10 @@ def test_manifest_and_schema():
     assert "--dlc={input:dlc1}" in data["prepare"]["args"]
     assert "--dlc={input:dlc2}" in data["prepare"]["args"]
     assert "--keys={input:keys}" in data["prepare"]["args"]
+    # (one argument, right after --keys; left unpicked it is "--title-keys=", which runtime/main.c takes as not
+    # given and launcher.mm then looks for title.keys next to prod.keys)
+    args = data["prepare"]["args"]
+    assert args.index("--title-keys={input:title-keys}") == args.index("--keys={input:keys}") + 1
     assert data["prepare"]["keeps_copy"] is True
     assert data["prepare"]["done"] == ["{data}/extracted/exefs/main"]
     assert data["start"]["args"] == ["--play"]
@@ -49,7 +68,7 @@ def test_manifest_and_schema():
     assert data["saves"] == ["{data}/save/save_0"]
 
     # External jsonschema validation against the official RecompLauncher schema
-    # (pinned to elripalda/RecompLauncher@7d8bc7a59d472402ada20e2fff2fbbf806e10797).
+    # (pinned to elripalda/RecompLauncher@66382da636f09926921f0f321e5a7b5b7656c5d4).
     schema_env = os.environ.get("RECOMPLAUNCHER_SCHEMA")
     require_schema = os.environ.get("REQUIRE_RECOMPLAUNCHER_SCHEMA") == "1"
     if require_schema and (not schema_env or not Path(schema_env).is_file()):
@@ -105,6 +124,39 @@ def test_packaging_and_readme():
         text = (ROOT / readme).read_text(encoding="utf-8")
         assert "https://recomplauncher.com/assets/press/launcher/badge-light.svg" in text
         assert "https://recomplauncher.com/assets/press/launcher/badge-dark.svg" in text
+        # (the game's own catalog page, not the homepage: id "pokev-recomp" in recomplauncher.com/pc-catalog-web.json)
+        assert re.search(r'<a href="https://recomplauncher\.com/game/pokev-recomp"><picture>', text), readme
+
+
+def test_verified_copies_ids():
+    """Verified Copies (issue #98): the game input names Scarlet's and Violet's title IDs, the same ones the importer
+    (tools/zaimport/ZaImportLogic.cs SupportedGames, the one source of truth) sets up. No dumps (no verifiable CRC32s
+    for Switch packages) and no nup_build_id (one build only, and never read from an NSP/XCI)."""
+    data = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
+    game = {x["id"]: x for x in data["inputs"]}["game"]
+    assert set(game["check"]) == {"ids"}, game["check"]
+    assert "dumps" not in game and "nup_build_id" not in game["check"]
+    ids = game["check"]["ids"]
+    assert len(ids) == len(set(ids)) == 2
+    assert all(re.fullmatch(r"[0-9A-F]{16}", i) for i in ids), ids  # (the schema's pattern is looser: 3-16 chars)
+
+    cs = (ROOT / "tools/zaimport/ZaImportLogic.cs").read_text(encoding="utf-8")
+    # (comments out first: a commented-out `new(0x..., "name")` is no longer a supported game. A string literal is
+    # matched first and kept, so a "//" inside one - a URL, say - is not taken for a comment)
+    cs = re.sub(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|/\*.*?\*/',
+                lambda m: m.group(0) if m.group(0)[0] == '"' else " ", cs, flags=re.S)
+    supported = {name: f"{int(h, 16):016X}"
+                 for h, name in re.findall(r'new\(\s*0x([0-9A-Fa-f]+)\s*,\s*"([^"]+)"\s*\)', cs)}
+    assert len(supported) >= 4, supported  # (the pattern still finds the table)
+    sv = {supported["Pokémon Violet"], supported["Pokémon Scarlet"]}
+    assert set(ids) == sv, f"manifest {sorted(ids)} vs importer {sorted(sv)}"
+    for other in ("Pokémon Legends Z-A", "Pokémon Legends Arceus"):
+        assert supported[other] not in ids
+
+    # the update and DLC rows and the keys stay unchecked (the base game's check is the only one)
+    for x in data["inputs"]:
+        if x["id"] != "game":
+            assert "check" not in x and "dumps" not in x, x["id"]
 
 
 def test_runtime_cli_and_env_helpers():
@@ -183,11 +235,11 @@ int main(void) {
 
     char *argv[] = {
         "PokeV-Recomp", "--prepare", "--game=/a/game.nsp", "--update", "/a/upd.nsp",
-        "--dlc=/a/dlc1.nsp", "--dlc", "/a/dlc2.nsp", "--keys=/a/prod.keys"
+        "--dlc=/a/dlc1.nsp", "--dlc", "/a/dlc2.nsp", "--keys=/a/prod.keys", "--title-keys=/a/title.keys"
     };
-    int argc = 9;
+    int argc = 10;
     bool prepare = false;
-    const char *game = NULL, *upd = NULL, *keys = NULL, *v = NULL;
+    const char *game = NULL, *upd = NULL, *keys = NULL, *tkeys = NULL, *v = NULL;
     const char *dlcs[32] = {0};
     int dlc_count = 0;
     for (int i = 1; i < argc; i++) {
@@ -206,6 +258,7 @@ int main(void) {
             dlcs[dlc_count++] = v;
         }
         else if (take_flag_value(argc, argv, &i, "--keys", &v)) keys = v;
+        else if (take_flag_value(argc, argv, &i, "--title-keys", &v)) tkeys = v;
     }
     assert(prepare);
     assert(strcmp(game, "/a/game.nsp") == 0);
@@ -213,6 +266,18 @@ int main(void) {
     assert(dlc_count == 2);
     assert(strcmp(dlcs[0], "/a/dlc1.nsp") == 0);
     assert(strcmp(dlcs[1], "/a/dlc2.nsp") == 0);
+    assert(strcmp(keys, "/a/prod.keys") == 0);
+    assert(strcmp(tkeys, "/a/title.keys") == 0);
+
+    // title.keys not picked: the launcher passes "--title-keys=" (one argument, empty), which must not take the
+    // next argument as its value; resolve_cli_path then makes it NULL (not given)
+    char *argv2[] = {"PokeV-Recomp", "--title-keys=", "--keys=/a/prod.keys"};
+    tkeys = keys = NULL;
+    for (int i = 1; i < 3; i++) {
+        if (take_flag_value(3, argv2, &i, "--keys", &v)) keys = v;
+        else if (take_flag_value(3, argv2, &i, "--title-keys", &v)) tkeys = v;
+    }
+    assert(tkeys && !*tkeys);
     assert(strcmp(keys, "/a/prod.keys") == 0);
     printf("cli and env helper checks passed\n");
     return 0;
@@ -691,6 +756,7 @@ if __name__ == "__main__":
     test_manifest_and_schema()
     test_settings_match_za_default_and_settings_c()
     test_packaging_and_readme()
+    test_verified_copies_ids()
     test_runtime_cli_and_env_helpers()
     test_path_overlap_guard()
     test_aoc_cleanup_and_save_preservation()

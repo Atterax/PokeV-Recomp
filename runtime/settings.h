@@ -73,7 +73,9 @@ typedef struct {
     int ssgi_strength;   // its strength, percent (50-300; 100 one physical bounce)
     bool water_ssr;      // water reflections (vulkan/exec.c water_apply)
     int npc_shown;       // Scarlet / Violet: town people shown at once; 0 the game's (12) (hle/npc_shown.c)
-    int world_detail;    // Scarlet / Violet: every model's LOD distances times this; 0/1 the game's (hle/npc_detail.c)
+    int world_parts[5];  // Scarlet / Violet's World detail, its parts' levels (1: the game's): far objects, land,
+                         // models, trees, far buildings (hle/npc_detail.c rt_sv_world_part)
+    int world_detail;    // (not a setting of its own) the highest part's level: the game's memory is sized for it at start
     int npc_detail;      // Scarlet / Violet: town people's model detail distances times this; 0/1 the game's (hle/npc_detail.c)
     int pokemon_detail;  // Scarlet / Violet: Pokémon's model detail distances times this; 0/1 the game's (hle/npc_detail.c)
     int anim_distance;   // Scarlet / Violet: how far moving scenery animates at full rate, times the game's 50 m; 0/1 the game's (hle/npc_detail.c)
@@ -148,6 +150,10 @@ typedef struct {
     char mods_off[1024];
     char mods_violet_off[1024];
     char mods_scarlet_off[1024];
+    // online multiplayer (opt-in, off by default; runtime/services/net_common.h, bsd.c, nifm.c, sfdnsres.c, nsd.c, ssl.c)
+    bool net_enabled;             // false: offline state and coherent network errors; true: native sockets/DNS/TLS
+    char net_redirect_host[128];  // optional hostname/endpoint redirect for NPLN/Nintendo hosts (only when net_enabled)
+    char net_ca_file[512];        // optional additional CA PEM file for TLS verification (never disables verification)
 } Settings;
 
 
@@ -175,6 +181,7 @@ static inline bool settings_mod_enabled_for(const Settings *s, const char *name,
 extern Settings g_settings;
 
 void settings_load(void);
+void settings_world_sync(void);  // (World detail's parts changed: world_detail, their highest, follows)
 void settings_save(void);
 // At device init: the defaults that depend on the GPU. integrated (Vulkan: an integrated GPU; never on macOS): plain
 // bilinear upscaling instead of the sharp upscaler, whose pass at the window's size costs as much as the game's frame
