@@ -383,6 +383,68 @@ int main(int argc, char **argv) {
         printf("[test] 19. invalid local cache is downloaded again (failed try keeps it, 0x1907a; good one heals it) passed\n");
     }
 
+    // 20. What counts as "invalid" (content wrong: the sync downloads again) and what does not (the machine's or an
+    // attack's: reported as 0x1907a, the folder left alone, no download). dest_v is valid here; a file of it:
+    {
+        char fpath[PATH_MAX];
+        snprintf(fpath, sizeof fpath, "%s/raid/event_raid_identifier_3_0_0", dest_v);
+        uint8_t orig[4];
+        FILE *ff = fopen(fpath, "rb");
+        assert(ff && fread(orig, 1, 4, ff) == 4 && fclose(ff) == 0);
+        uint8_t flipped[4] = {orig[0] ^ 0xffu, orig[1], orig[2], orig[3]};
+
+        // a) MD5 mismatch (same size): a failed download keeps the damaged file, a good one heals it
+        ff = fopen(fpath, "wb");
+        assert(ff && fwrite(flipped, 1, 4, ff) == 4 && fclose(ff) == 0);
+        assert(!bcat_cache_dir_valid(dest_v));
+        nextendo_bcat_set_test_endpoint("127.0.0.1", port_404, ca_pem, 5);
+        poll_sync(bsvc, &st, &rc);
+        assert(st == BCAT_PROGRESS_DONE && rc == BCAT_RESULT_IO_ERROR);
+        uint8_t again[4] = {0};
+        ff = fopen(fpath, "rb");
+        assert(ff && fread(again, 1, 4, ff) == 4 && fclose(ff) == 0 && memcmp(again, flipped, 4) == 0);
+        nextendo_bcat_set_test_endpoint("127.0.0.1", port_valid, ca_pem, 5);
+        poll_sync(bsvc, &st, &rc);
+        assert(st == BCAT_PROGRESS_DONE && rc == 0 && bcat_cache_dir_valid(dest_v));
+
+        // b) a declared file missing: content, downloaded again
+        assert(remove(fpath) == 0);
+        assert(!bcat_cache_dir_valid(dest_v));
+        poll_sync(bsvc, &st, &rc);
+        assert(st == BCAT_PROGRESS_DONE && rc == 0 && bcat_cache_dir_valid(dest_v));
+
+        // c) a valid cache is left alone (no download: a server that would fail changes nothing)
+        nextendo_bcat_set_test_endpoint("127.0.0.1", port_404, ca_pem, 5);
+        poll_sync(bsvc, &st, &rc);
+        assert(st == BCAT_PROGRESS_DONE && rc == 0 && bcat_cache_dir_valid(dest_v));
+        nextendo_bcat_set_test_endpoint("127.0.0.1", port_valid, ca_pem, 5);
+#ifndef _WIN32
+        // d) a symlink where a declared file is: refused by the loader, not a damaged copy - no download over it
+        assert(remove(fpath) == 0);
+        assert(symlink(mpath, fpath) == 0);
+        poll_sync(bsvc, &st, &rc);
+        assert(st == BCAT_PROGRESS_DONE && rc == BCAT_RESULT_IO_ERROR);
+        char lnk[PATH_MAX];
+        ssize_t ln = readlink(fpath, lnk, sizeof lnk - 1);
+        assert(ln > 0 && !bcat_cache_dir_valid(dest_v));  // (the symlink is still there: nothing was downloaded)
+        assert(remove(fpath) == 0);
+        ff = fopen(fpath, "wb");
+        assert(ff && fwrite(orig, 1, 4, ff) == 4 && fclose(ff) == 0 && bcat_cache_dir_valid(dest_v));
+
+        // e) a file that can't be opened (permissions): the machine's, not the cache's - no download over it
+        if (geteuid() != 0) {
+            assert(chmod(fpath, 0) == 0);
+            poll_sync(bsvc, &st, &rc);
+            assert(st == BCAT_PROGRESS_DONE && rc == BCAT_RESULT_IO_ERROR);
+            assert(chmod(fpath, 0644) == 0 && bcat_cache_dir_valid(dest_v));  // (the same files, back: valid, untouched)
+            printf("[test] 20e. unreadable file reported, not downloaded over (non-root)\n");
+        } else {
+            printf("[test] 20e. permission case SKIPPED (running as root: chmod 0 does not stop open)\n");
+        }
+#endif
+        printf("[test] 20. invalid = content only: MD5 mismatch and a missing file heal; valid cache, symlink and unreadable file are left alone passed\n");
+    }
+
     // 15. Valid local cache reused without network download (point at 404 server to prove zero network call)
     nextendo_bcat_set_test_endpoint("127.0.0.1", port_404, ca_pem, 5);
     assert(nextendo_bcat_fetch(NEXTENDO_BCAT_TITLE_VIOLET, dest_v, false) == NEXTENDO_BCAT_CACHED);

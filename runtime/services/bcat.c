@@ -496,9 +496,12 @@ static bool bcat_pkg_add_file(BcatPackage *pkg, BcatPkgDir *d, const char fname[
 }
 
 // Verify an already-open regular file fd matches expected size & MD5 by streaming every byte.
-static bool bcat_verify_fd_integrity(int fd, uint64_t expected_size, const uint8_t expected_md5[16]) {
+// fault (optional): set when the check could not be made (fstat or read failed) - as against a file that was read and
+// does not match (not regular, wrong size, wrong MD5), which is what a damaged cache looks like.
+static bool bcat_verify_fd_integrity_ex(int fd, uint64_t expected_size, const uint8_t expected_md5[16], bool *fault) {
     struct stat sb;
-    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) return false;
+    if (fstat(fd, &sb) != 0) { if (fault) *fault = true; return false; }
+    if (!S_ISREG(sb.st_mode)) return false;
     if (sb.st_size < 0 || (uint64_t)sb.st_size != expected_size) return false;
 
     BcatMd5 md5;
@@ -514,7 +517,7 @@ static bool bcat_verify_fd_integrity(int fd, uint64_t expected_size, const uint8
             n = read(fd, buf, sizeof buf);
         } while (n < 0 && errno == EINTR);
 #endif
-        if (n < 0) return false;
+        if (n < 0) { if (fault) *fault = true; return false; }
         if (n == 0) break;
         total += (uint64_t)n;
         if (total > expected_size) return false;
@@ -524,6 +527,9 @@ static bool bcat_verify_fd_integrity(int fd, uint64_t expected_size, const uint8
     uint8_t got[16];
     md5_final(&md5, got);
     return memcmp(got, expected_md5, 16) == 0;
+}
+static bool bcat_verify_fd_integrity(int fd, uint64_t expected_size, const uint8_t expected_md5[16]) {
+    return bcat_verify_fd_integrity_ex(fd, expected_size, expected_md5, NULL);
 }
 
 #ifndef _WIN32
@@ -809,7 +815,14 @@ static bool bcat_parse_manifest(const char *text, size_t len, BcatPackage *pkg) 
 
 // Load and strictly validate the entire local BCAT cache package at `root`:
 // manifest syntax + limits + real directories/files (no symlinks/traversal) + exact size & MD5 for every file.
-static BcatLoadStatus bcat_load_package_inner(const char *root, BcatPackage *pkg) {
+// BCAT_LOAD_IO_ERROR is every way that fails, so `invalid` (optional) says which: set only when the cache was read and
+// its CONTENT is wrong - a manifest that doesn't parse, is oversized or is no regular file; a declared directory or file
+// that is missing; a file of the wrong size or MD5. Left false for the rest: a path that is a symlink / reparse point /
+// outside the root, a failed open for another reason (permissions, too many files, a sharing violation), a failed
+// fstat or read, no memory, a manifest that changed while read. Those are the machine's or an attack's, not a damaged
+// copy: the sync reports them and never downloads over the folder.
+static BcatLoadStatus bcat_load_package_why(const char *root, BcatPackage *pkg, bool *invalid) {
+    if (invalid) *invalid = false;
     memset(pkg, 0, sizeof *pkg);
     if (!root || !*root) return BCAT_LOAD_NO_CACHE;
 
@@ -826,8 +839,9 @@ static BcatLoadStatus bcat_load_package_inner(const char *root, BcatPackage *pkg
         return (e == ENOENT) ? BCAT_LOAD_NO_CACHE : BCAT_LOAD_IO_ERROR;
     }
     struct stat msb;
-    if (fstat(mfd, &msb) != 0 || !S_ISREG(msb.st_mode) || msb.st_size < 0 ||
-        (uint64_t)msb.st_size > BCAT_MAX_MANIFEST_SIZE) {
+    bool mstat = fstat(mfd, &msb) == 0;
+    if (!mstat || !S_ISREG(msb.st_mode) || msb.st_size < 0 || (uint64_t)msb.st_size > BCAT_MAX_MANIFEST_SIZE) {
+        if (mstat && invalid) *invalid = true;  // (stat worked: not a regular file, or too big)
         close(mfd);
         close(rfd);
         return BCAT_LOAD_IO_ERROR;
@@ -870,6 +884,7 @@ static BcatLoadStatus bcat_load_package_inner(const char *root, BcatPackage *pkg
     bool parsed = bcat_parse_manifest(mbuf, msz, pkg);
     free(mbuf);
     if (!parsed) {
+        if (invalid) *invalid = true;
         bcat_pkg_free(pkg);
         close(rfd);
         return BCAT_LOAD_IO_ERROR;
@@ -880,6 +895,7 @@ static BcatLoadStatus bcat_load_package_inner(const char *root, BcatPackage *pkg
         const BcatPkgDir *d = &pkg->dirs[i];
         int dfd = openat(rfd, d->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (dfd < 0) {
+            if (invalid && (errno == ENOENT || errno == ENOTDIR)) *invalid = true;  // (declared, and not there)
             bcat_pkg_free(pkg);
             close(rfd);
             return BCAT_LOAD_IO_ERROR;
@@ -896,6 +912,7 @@ static BcatLoadStatus bcat_load_package_inner(const char *root, BcatPackage *pkg
             const BcatDirEntry *e = &d->files[j];
             int ffd = openat(dfd, e->name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
             if (ffd < 0) {
+                if (invalid && errno == ENOENT) *invalid = true;  // (declared, and not there)
                 close(dfd);
                 bcat_pkg_free(pkg);
                 close(rfd);
@@ -903,10 +920,12 @@ static BcatLoadStatus bcat_load_package_inner(const char *root, BcatPackage *pkg
             }
             char fpath[PATH_MAX + 2u * BCAT_NAME_SIZE + 4];
             int fn = snprintf(fpath, sizeof fpath, "%s/%s", dpath, e->name);
-            bool ok = fn >= 0 && (size_t)fn < sizeof fpath && path_within_root(canon_root, fpath) &&
-                      bcat_verify_fd_integrity(ffd, (uint64_t)e->size, e->digest);
+            bool path_ok = fn >= 0 && (size_t)fn < sizeof fpath && path_within_root(canon_root, fpath);
+            bool fault = false;
+            bool ok = path_ok && bcat_verify_fd_integrity_ex(ffd, (uint64_t)e->size, e->digest, &fault);
             close(ffd);
             if (!ok) {
+                if (invalid && path_ok && !fault) *invalid = true;  // (read, and wrong: size or MD5)
                 close(dfd);
                 bcat_pkg_free(pkg);
                 close(rfd);
@@ -930,12 +949,16 @@ static BcatLoadStatus bcat_load_package_inner(const char *root, BcatPackage *pkg
         DWORD err = GetLastError();
         return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? BCAT_LOAD_NO_CACHE : BCAT_LOAD_IO_ERROR;
     }
-    if (mattr & FILE_ATTRIBUTE_DIRECTORY) return BCAT_LOAD_IO_ERROR;
+    if (mattr & FILE_ATTRIBUTE_DIRECTORY) {
+        if (invalid) *invalid = true;  // (the manifest is a directory)
+        return BCAT_LOAD_IO_ERROR;
+    }
     int mfd = _open(mpath, _O_RDONLY | _O_BINARY);
     if (mfd < 0) return BCAT_LOAD_IO_ERROR;
     struct stat msb;
-    if (fstat(mfd, &msb) != 0 || !S_ISREG(msb.st_mode) || msb.st_size < 0 ||
-        (uint64_t)msb.st_size > BCAT_MAX_MANIFEST_SIZE) {
+    bool mstat = fstat(mfd, &msb) == 0;
+    if (!mstat || !S_ISREG(msb.st_mode) || msb.st_size < 0 || (uint64_t)msb.st_size > BCAT_MAX_MANIFEST_SIZE) {
+        if (mstat && invalid) *invalid = true;  // (stat worked: not a regular file, or too big)
         _close(mfd);
         return BCAT_LOAD_IO_ERROR;
     }
@@ -967,6 +990,7 @@ static BcatLoadStatus bcat_load_package_inner(const char *root, BcatPackage *pkg
     bool parsed = bcat_parse_manifest(mbuf, msz, pkg);
     free(mbuf);
     if (!parsed) {
+        if (invalid) *invalid = true;
         bcat_pkg_free(pkg);
         return BCAT_LOAD_IO_ERROR;
     }
@@ -976,8 +1000,16 @@ static BcatLoadStatus bcat_load_package_inner(const char *root, BcatPackage *pkg
         char dpath[MAX_PATH + 64];
         snprintf(dpath, sizeof dpath, "%s\\%s", canon_root, d->name);
         DWORD dattr = 0;
-        if (win_is_reparse(dpath, &dattr) || dattr == INVALID_FILE_ATTRIBUTES ||
-            !(dattr & FILE_ATTRIBUTE_DIRECTORY) || !win_path_within_root(canon_root, dpath)) {
+        bool drep = win_is_reparse(dpath, &dattr);
+        DWORD derr = dattr == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+        if (drep || dattr == INVALID_FILE_ATTRIBUTES || !(dattr & FILE_ATTRIBUTE_DIRECTORY) ||
+            !win_path_within_root(canon_root, dpath)) {
+            // (declared and absent, or there as a file: content; a reparse point, a path outside the root or any
+            // other failure to look: not)
+            if (invalid && !drep && win_path_within_root(canon_root, dpath) &&
+                (dattr == INVALID_FILE_ATTRIBUTES ? (derr == ERROR_FILE_NOT_FOUND || derr == ERROR_PATH_NOT_FOUND)
+                                                  : !(dattr & FILE_ATTRIBUTE_DIRECTORY)))
+                *invalid = true;
             bcat_pkg_free(pkg);
             return BCAT_LOAD_IO_ERROR;
         }
@@ -986,19 +1018,28 @@ static BcatLoadStatus bcat_load_package_inner(const char *root, BcatPackage *pkg
             char fpath[MAX_PATH + 128];
             snprintf(fpath, sizeof fpath, "%s\\%s", dpath, e->name);
             DWORD fattr = 0;
-            if (win_is_reparse(fpath, &fattr) || fattr == INVALID_FILE_ATTRIBUTES ||
-                (fattr & FILE_ATTRIBUTE_DIRECTORY) || !win_path_within_root(canon_root, fpath)) {
+            bool frep = win_is_reparse(fpath, &fattr);
+            DWORD ferr = fattr == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+            if (frep || fattr == INVALID_FILE_ATTRIBUTES || (fattr & FILE_ATTRIBUTE_DIRECTORY) ||
+                !win_path_within_root(canon_root, fpath)) {
+                if (invalid && !frep && win_path_within_root(canon_root, fpath) &&
+                    (fattr == INVALID_FILE_ATTRIBUTES ? (ferr == ERROR_FILE_NOT_FOUND || ferr == ERROR_PATH_NOT_FOUND)
+                                                      : (bool)(fattr & FILE_ATTRIBUTE_DIRECTORY)))
+                    *invalid = true;  // (declared and absent, or a directory where a file is declared)
                 bcat_pkg_free(pkg);
                 return BCAT_LOAD_IO_ERROR;
             }
             int ffd = _open(fpath, _O_RDONLY | _O_BINARY);
             if (ffd < 0) {
+                if (invalid && errno == ENOENT) *invalid = true;
                 bcat_pkg_free(pkg);
                 return BCAT_LOAD_IO_ERROR;
             }
-            bool ok = bcat_verify_fd_integrity(ffd, (uint64_t)e->size, e->digest);
+            bool fault = false;
+            bool ok = bcat_verify_fd_integrity_ex(ffd, (uint64_t)e->size, e->digest, &fault);
             _close(ffd);
             if (!ok) {
+                if (invalid && !fault) *invalid = true;  // (read, and wrong: size or MD5)
                 bcat_pkg_free(pkg);
                 return BCAT_LOAD_IO_ERROR;
             }
@@ -1010,8 +1051,12 @@ static BcatLoadStatus bcat_load_package_inner(const char *root, BcatPackage *pkg
 
 static _Thread_local bool t_bcat_in_recover = false;
 
-static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
-    BcatLoadStatus ls = bcat_load_package_inner(root, pkg);
+static BcatLoadStatus bcat_load_package_inner(const char *root, BcatPackage *pkg) {
+    return bcat_load_package_why(root, pkg, NULL);
+}
+
+static BcatLoadStatus bcat_load_package_diag(const char *root, BcatPackage *pkg, bool *invalid) {
+    BcatLoadStatus ls = bcat_load_package_why(root, pkg, invalid);
     if (ls == BCAT_LOAD_NO_CACHE && !t_bcat_in_recover && root && *root) {
         pthread_mutex_lock(&g_bcat_lock);
         BcatRecoverHook rec = g_bcat_recover_hook;
@@ -1021,10 +1066,14 @@ static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
             t_bcat_in_recover = true;
             rec(root);
             t_bcat_in_recover = false;
-            ls = bcat_load_package_inner(root, pkg);
+            ls = bcat_load_package_why(root, pkg, invalid);
         }
     }
     return ls;
+}
+
+static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
+    return bcat_load_package_diag(root, pkg, NULL);
 }
 
 // Safely open a single manifest-verified file and return its open fd (after re-verifying size + MD5).
@@ -1341,19 +1390,23 @@ static Service *bcat_start_sync_progress(uint64_t app_id, const char *opt_dir, u
     }
 
     BcatPackage pkg;
-    BcatLoadStatus ls = bcat_load_package(root, &pkg);
+    bool invalid = false;
+    BcatLoadStatus ls = bcat_load_package_diag(root, &pkg, &invalid);
     if (ls == BCAT_LOAD_OK) {
         uint32_t rc = (opt_dir && !bcat_pkg_find_dir(&pkg, opt_dir, false)) ? BCAT_RESULT_FAILED_OPEN_ENTITY : 0;
         bcat_pkg_free(&pkg);
         if (out_rc) *out_rc = rc;
         return bcat_new_progress(rc);
     }
-    // No cache, or one that fails validation (a manifest or MD5 that doesn't match: an interrupted copy, a hand-edited
-    // folder): the downloader gets a try, so a broken cache heals itself instead of staying 0x1907a until the folder is
-    // deleted by hand. nextendo_bcat_fetch_ex checks the cache again and replaces it atomically (the broken one is
-    // only dropped once the new one is in place); a failed download reports what this call found, as before.
-    // A VALID cache is never refreshed here (seed-only: the server gives no version to compare against).
-    if (ls == BCAT_LOAD_NO_CACHE || ls == BCAT_LOAD_IO_ERROR) {
+    // No cache, or one whose CONTENT is wrong (invalid: a manifest that doesn't parse, a declared file missing, a size or
+    // MD5 that doesn't match - an interrupted copy, a hand-edited folder): the downloader gets a try, so a damaged cache
+    // heals itself instead of staying 0x1907a until the folder is deleted by hand. nextendo_bcat_fetch_ex checks the
+    // cache again and replaces it atomically (the damaged one is only dropped once the new one is in place); a failed
+    // download reports what this call found, as before. An IO_ERROR that is not that (permissions, a failed read or
+    // open, a symlink in the path: see bcat_load_package_why) is reported and the folder left alone - downloading over
+    // a cache we merely could not read could replace a good one. A VALID cache is never refreshed here (seed-only: the
+    // server gives no version to compare against).
+    if (ls == BCAT_LOAD_NO_CACHE || (ls == BCAT_LOAD_IO_ERROR && invalid)) {
         const uint32_t fail_rc = ls == BCAT_LOAD_NO_CACHE ? BCAT_RESULT_NO_CACHE : BCAT_RESULT_IO_ERROR;
         pthread_mutex_lock(&g_bcat_lock);
         uint64_t tid = app_id ? app_id : g_bcat_title_id;
