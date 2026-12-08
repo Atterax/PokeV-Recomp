@@ -284,6 +284,7 @@ jobs:
             tools/test_movie_box.py
             tools/test_objmv_cbuf.py
             tools/test_pace.py
+            tools/test_panim.py
             tools/test_perfmon_threads.py
             tools/test_vcache.py
             tools/test_recomplauncher.py
