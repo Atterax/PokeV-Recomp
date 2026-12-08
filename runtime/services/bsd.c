@@ -72,6 +72,8 @@ typedef struct {
     uint64_t tt_poll_ms;
     int32_t tt_max_timeout;
     uint64_t nxe_rx, nxe_tx;
+    uint64_t nxe_nncs1_tx, nxe_nncs1_rx;  // UDP datagrams sent/received for NNCS1 (nncs1-*)
+    uint64_t nxe_nncs2_tx, nxe_nncs2_rx;  // UDP datagrams sent/received for NNCS2 (nncs2-*)
 } BsdSocket;
 static uint64_t tls_time_ms(void);
 static void tls_time_poll(BsdSocket *bs, bool ready, bool with_ev, uint64_t ms, int32_t timeout);
@@ -127,6 +129,19 @@ RT_ON_RESET(bsd_reset) { bsd_close_all(); }
 static const char *nxe_kind(const BsdSocket *bs) { return bs->type == BSD_SOCK_DGRAM ? "udp" : "tcp"; }
 static void nxe_tx(BsdSocket *bs, int r, const void *dst, size_t dlen) {
     if (r <= 0) return;
+    // (NAT-check datagrams: counted per NNCS server for the close summary. A socket that has no class yet gets NCS here,
+    // before the address-class lookup below: when nncs1-* shares its IP with the NPLN tenant that lookup would call the
+    // socket "tenant", so its "[npln-stage] udp" lines now say ncs-nat - intended. A class already set is never replaced)
+    if (bs->type == BSD_SOCK_DGRAM && dst && nxe_profile() == NXE_NPLN_REFERENCE) {
+        NxeNncsServer srv = nxe_nncs_of(dst, dlen);
+        if (srv == NXE_NNCS_1) {
+            __atomic_fetch_add(&bs->nxe_nncs1_tx, 1, __ATOMIC_RELAXED);
+            if (!bs->nxe_class) bs->nxe_class = NXE_HOST_NCS;
+        } else if (srv == NXE_NNCS_2) {
+            __atomic_fetch_add(&bs->nxe_nncs2_tx, 1, __ATOMIC_RELAXED);
+            if (!bs->nxe_class) bs->nxe_class = NXE_HOST_NCS;
+        }
+    }
     if (!bs->nxe_class && dst && nxe_profile() == NXE_NPLN_REFERENCE) bs->nxe_class = (uint8_t)nxe_class_of(dst, dlen);
     if (!bs->nxe_class) return;
     __atomic_fetch_add(&bs->nxe_tx, (uint64_t)r, __ATOMIC_RELAXED);
@@ -136,6 +151,16 @@ static void nxe_tx(BsdSocket *bs, int r, const void *dst, size_t dlen) {
 }
 static void nxe_rx(BsdSocket *bs, int r, const void *src, size_t slen) {
     if (r <= 0) return;
+    if (bs->type == BSD_SOCK_DGRAM && src && nxe_profile() == NXE_NPLN_REFERENCE) {
+        NxeNncsServer srv = nxe_nncs_of(src, slen);
+        if (srv == NXE_NNCS_1) {
+            __atomic_fetch_add(&bs->nxe_nncs1_rx, 1, __ATOMIC_RELAXED);
+            if (!bs->nxe_class) bs->nxe_class = NXE_HOST_NCS;
+        } else if (srv == NXE_NNCS_2) {
+            __atomic_fetch_add(&bs->nxe_nncs2_rx, 1, __ATOMIC_RELAXED);
+            if (!bs->nxe_class) bs->nxe_class = NXE_HOST_NCS;
+        }
+    }
     if (!bs->nxe_class && src && nxe_profile() == NXE_NPLN_REFERENCE && nxe_class_of(src, slen) == NXE_HOST_NCS)
         bs->nxe_class = NXE_HOST_NCS;
     if (!bs->nxe_class) return;
@@ -1132,6 +1157,16 @@ static void bsd_handler(Service *s, IpcReq *req, IpcResp *resp) {
         if (bs->nxe_class)
             LOG("[npln-stage] %s %s: closed by the game (sent %llu bytes, received %llu bytes)\n", nxe_kind(bs),
                 nxe_host_class_name(bs->nxe_class), (unsigned long long)bs->nxe_tx, (unsigned long long)bs->nxe_rx);
+        if (bs->type == BSD_SOCK_DGRAM) {
+            uint64_t n1_tx = __atomic_load_n(&bs->nxe_nncs1_tx, __ATOMIC_RELAXED);
+            uint64_t n1_rx = __atomic_load_n(&bs->nxe_nncs1_rx, __ATOMIC_RELAXED);
+            uint64_t n2_tx = __atomic_load_n(&bs->nxe_nncs2_tx, __ATOMIC_RELAXED);
+            uint64_t n2_rx = __atomic_load_n(&bs->nxe_nncs2_rx, __ATOMIC_RELAXED);
+            if (n1_tx || n1_rx || n2_tx || n2_rx)
+                LOG("[npln-stage] NAT check summary: nncs1 tx=%llu rx=%llu, nncs2 tx=%llu rx=%llu\n",
+                    (unsigned long long)n1_tx, (unsigned long long)n1_rx,
+                    (unsigned long long)n2_tx, (unsigned long long)n2_rx);
+        }
         put_fd(bs);
         set_bsd_ret(resp, 0, 0);
         return;

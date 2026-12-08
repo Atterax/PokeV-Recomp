@@ -33,6 +33,7 @@ static uint32_t g_next_handle = 1;
 bool bind_settings_load(const char *key, const char *val) { (void)key; (void)val; return false; }
 void bind_settings_save(FILE *file) { (void)file; }
 bool net_is_enabled(void) { return g_settings.net_enabled; }
+void kernel_note_ipc(const char *svc, uint32_t cmd) { (void)svc, (void)cmd; }  // (crash diagnostics: ipc.c's note of a thread's last request; kernel.c's, not under test)
 
 uint32_t kernel_new_handle(KObject *o) {
     pthread_mutex_lock(&g_hlock);
@@ -488,6 +489,67 @@ static void test_integrity_and_io_errors(void) {
         rmdir(p_noaccess);
     }
 
+    // (f) Manifest lists a file that is missing on disk -> BCAT_RESULT_IO_ERROR (0x1907a)
+    {
+        char man_missing[256];
+        char absent_hex[33];
+        md5_hex((const uint8_t *)"0123456789abcdef", 16, absent_hex);
+        int mn = snprintf(man_missing, sizeof man_missing, "raid/absent.bin 16 %s\n", absent_hex);
+        write_file_bytes(p_man, man_missing, (size_t)mn);
+        poll_sync(bsvc, 10100, NULL, &st, &rc);
+        assert(st == BCAT_PROGRESS_DONE && rc == BCAT_RESULT_IO_ERROR);
+    }
+
+    // (g) Default relative path bcat/<title_id> resolution and LARECOMP_BCAT_DIR precedence
+    {
+        char orig_cwd[PATH_MAX];
+        assert(getcwd(orig_cwd, sizeof orig_cwd) != NULL);
+        char work[PATH_MAX];
+        make_canon_tmpdir("pokev_bcat_default_path", work);
+        assert(chdir(work) == 0);
+
+        bcat_set_cache_dir(NULL);
+        unsetenv("LARECOMP_BCAT_DIR");
+        bcat_set_title_id(0x01008f6008c5e000ull);
+        g_settings.net_enabled = true;
+
+        // Missing bcat/01008f6008c5e000 -> BCAT_RESULT_NO_CACHE (0x147a)
+        poll_sync(bsvc, 10100, NULL, &st, &rc);
+        assert(st == BCAT_PROGRESS_DONE && rc == BCAT_RESULT_NO_CACHE);
+
+        // Create valid bcat/01008f6008c5e000 -> sync succeeds (0x0)
+        assert(mkdir("bcat", 0700) == 0);
+        assert(mkdir("bcat/01008f6008c5e000", 0700) == 0);
+        assert(mkdir("bcat/01008f6008c5e000/raid", 0700) == 0);
+        const uint8_t payload[] = "default-path-ok";
+        char dhex[33];
+        md5_hex(payload, sizeof payload - 1, dhex);
+        write_file_bytes("bcat/01008f6008c5e000/raid/data.bin", payload, sizeof payload - 1);
+        char dman[256];
+        int dn = snprintf(dman, sizeof dman, "raid/data.bin %zu %s\n", sizeof payload - 1, dhex);
+        write_file_bytes("bcat/01008f6008c5e000/bcat_manifest.txt", dman, (size_t)dn);
+
+        poll_sync(bsvc, 10100, NULL, &st, &rc);
+        assert(st == BCAT_PROGRESS_DONE && rc == 0);
+
+        // LARECOMP_BCAT_DIR overrides default bcat/<title_id>
+        char env_missing[PATH_MAX];
+        snprintf(env_missing, sizeof env_missing, "%s/override_missing", work);
+        setenv("LARECOMP_BCAT_DIR", env_missing, 1);
+        poll_sync(bsvc, 10100, NULL, &st, &rc);
+        assert(st == BCAT_PROGRESS_DONE && rc == BCAT_RESULT_NO_CACHE);
+        unsetenv("LARECOMP_BCAT_DIR");
+
+        unlink("bcat/01008f6008c5e000/raid/data.bin");
+        unlink("bcat/01008f6008c5e000/bcat_manifest.txt");
+        rmdir("bcat/01008f6008c5e000/raid");
+        rmdir("bcat/01008f6008c5e000");
+        rmdir("bcat");
+        assert(chdir(orig_cwd) == 0);
+        rmdir(work);
+        bcat_set_cache_dir(tmp);
+    }
+
     close_svc(sto);
     close_svc(bsvc);
     close_svc(creator);
@@ -496,7 +558,7 @@ static void test_integrity_and_io_errors(void) {
     unlink(p_man);
     rmdir(p_raid);
     rmdir(tmp);
-    printf("[test] bcat integrity (MD5, wrong size, pre/post-Open truncation, real I/O error) passed\n");
+    printf("[test] bcat integrity (MD5, wrong size, pre/post-Open truncation, missing manifest file, default path, real I/O error) passed\n");
 }
 
 // ------------------------------------------------------------------ 6. Path traversal & symlink escapes

@@ -82,6 +82,14 @@ const char *nxe_host_class_name(NxeHostClass c);
 void nxe_note_resolved(NxeHostClass c, const void *sockaddr, size_t len);
 // The class of an address sfdnsres resolved for a redirected host (NXE_HOST_OTHER when unknown).
 NxeHostClass nxe_class_of(const void *sockaddr, size_t len);
+
+// Independent NNCS1/NNCS2 classification for UDP NAT-check summaries (parallel to NxeHostClass so sharing an IP with
+// the NPLN tenant never overwrites the NNCS1 tag). Matches (family, ip, port) first when port != 0, else wildcard port 0.
+typedef enum NxeNncsServer { NXE_NNCS_NONE = 0, NXE_NNCS_1 = 1, NXE_NNCS_2 = 2 } NxeNncsServer;
+NxeNncsServer nxe_nncs_server(const char *host);
+void nxe_note_nncs_resolved(NxeNncsServer srv, const void *sockaddr, size_t len);
+NxeNncsServer nxe_nncs_of(const void *sockaddr, size_t len);
+void nxe_nncs_reset(void);
 // npln-reference only: a TCP connect to an unspecified address (0.0.0.0 / ::) on port 443 after an NPLN host was
 // resolved gets that resolved address (Nextendo's documented symptom: the game's gRPC loses the address, keeps the
 // port). Rewrites *sockaddr in place (same family; v4 -> v4-mapped v6 on a v6 socket); 1 when it did.

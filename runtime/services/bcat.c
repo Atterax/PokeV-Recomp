@@ -1311,6 +1311,8 @@ static Service *bcat_new_progress(uint32_t result) {
     return svc;
 }
 
+static const char *bcat_sync_reason(uint32_t rc);  // (below, with the IBcatService)
+
 static void *bcat_async_sync_worker(void *arg) {
     BcatProgress *p = (BcatProgress *)arg;
     uint32_t rc = p->fail_rc ? p->fail_rc : BCAT_RESULT_NO_CACHE;
@@ -1366,7 +1368,7 @@ static void *bcat_async_sync_worker(void *arg) {
         kernel_signal(ev);
         pthread_mutex_unlock(&g_klock);
     }
-    LOG("[bcat] RequestSyncDeliveryCache (async) -> Done (result 0x%x)\n", rc);
+    LOG("[bcat] RequestSyncDeliveryCache (async) -> Done (result 0x%x: %s)\n", rc, bcat_sync_reason(rc));
     __atomic_store_n(&p->worker_done, 1, __ATOMIC_RELEASE);
     return NULL;
 }
@@ -1931,6 +1933,18 @@ static Service *bcat_new_notifier(void) {
     return svc;
 }
 
+static const char *bcat_sync_reason(uint32_t rc) {
+    switch (rc) {
+    case 0: return "ok";
+    case BCAT_RESULT_INTERNET_DENIED: return "networking disabled";
+    case BCAT_RESULT_NO_CACHE: return "no local cache, and none downloaded (no bundle, download failed, or no downloader)";
+    case BCAT_RESULT_CANCELLED: return "cancelled (CancelSyncDeliveryCacheRequest or reset)";
+    case BCAT_RESULT_FAILED_OPEN_ENTITY: return "requested directory not found";
+    case BCAT_RESULT_IO_ERROR: return "invalid manifest, integrity mismatch, or path/symlink error";
+    default: return "error";
+    }
+}
+
 static void bcat_service_impl(Service *s, IpcReq *req, IpcResp *resp) {
     (void)s;
     switch (req->cmd) {
@@ -1945,7 +1959,7 @@ static void bcat_service_impl(Service *s, IpcReq *req, IpcResp *resp) {
         ipc_return_object(resp, prog);
         resp->result = 0;
         if (async) LOG("[bcat] RequestSyncDeliveryCache -> Queued (async fetch)\n");
-        else LOG("[bcat] RequestSyncDeliveryCache -> Done (result 0x%x)\n", rc);
+        else LOG("[bcat] RequestSyncDeliveryCache -> Done (result 0x%x: %s)\n", rc, bcat_sync_reason(rc));
         break;
     }
     case 10101: {  // RequestSyncDeliveryCacheWithDirectoryName(DirectoryName[32] inline)
@@ -1964,7 +1978,7 @@ static void bcat_service_impl(Service *s, IpcReq *req, IpcResp *resp) {
         ipc_return_object(resp, prog);
         resp->result = 0;
         if (async) LOG("[bcat] RequestSyncDeliveryCacheWithDirectoryName('%s') -> Queued (async fetch)\n", dir_name);
-        else LOG("[bcat] RequestSyncDeliveryCacheWithDirectoryName('%s') -> Done (result 0x%x)\n", dir_name, rc);
+        else LOG("[bcat] RequestSyncDeliveryCacheWithDirectoryName('%s') -> Done (result 0x%x: %s)\n", dir_name, rc, bcat_sync_reason(rc));
         break;
     }
     case 10200:  // CancelSyncDeliveryCacheRequest (no argument: it names no request, so it cancels every sync in flight -

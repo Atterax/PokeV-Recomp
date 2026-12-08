@@ -161,13 +161,11 @@ static void manager(Service *s, IpcReq *req, IpcResp *resp) {
         // (docs/investigations/NEXTENDO_BAAS_AUTH_BLOCKER.md). The result stays ACC_ERR_NO_TOKEN, so the game takes its
         // own error path; the async context below completes at once (event signalled, HasDone 1). Never logs a token.
         NextendoSessionState st = nextendo_id_token_ensure_fresh((uint64_t)time(NULL), 3600);
-        size_t need = 0;
-        NextendoIdTokenResult tr = nextendo_id_token_get(NULL, 0, &need);
-        if (net_trace_enabled())
-            LOG("[acc] id token: session %s; %s (last handoff check: %s)\n", nextendo_session_state_name(st),
-                nextendo_id_token_result_string(tr), nextendo_id_token_last_reject());
         NxeProfile xp = nxe_profile();
         if (xp != NXE_OFF) {  // opt-in candidate (nextendo_experiment.h); any failure keeps 0xca7c
+            if (net_trace_enabled())
+                LOG("[acc] id token: session %s (profile %s; last handoff check: %s)\n",
+                    nextendo_session_state_name(st), nxe_profile_name(xp), nextendo_id_token_last_reject());
             static char jwt[16384];
             static pthread_mutex_t jl = PTHREAD_MUTEX_INITIALIZER;
             pthread_mutex_lock(&jl);
@@ -195,6 +193,11 @@ static void manager(Service *s, IpcReq *req, IpcResp *resp) {
             else resp->result = rc;
             break;
         }
+        size_t need = 0;
+        NextendoIdTokenResult tr = nextendo_id_token_get(NULL, 0, &need);
+        if (net_trace_enabled())
+            LOG("[acc] id token: session %s; %s (last handoff check: %s)\n", nextendo_session_state_name(st),
+                nextendo_id_token_result_string(tr), nextendo_id_token_last_reject());
         if (req->cmd == 2) ipc_return_object(resp, service_new("acc:IAsyncContext", async_ctx, (void *)(uintptr_t)ACC_ERR_NO_TOKEN));
         else resp->result = ACC_ERR_NO_TOKEN;
         break;

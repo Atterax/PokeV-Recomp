@@ -8,14 +8,14 @@
 
 **Port nativo para PC e recompilador estático de *Pokémon Violet* e *Pokémon Scarlet* (v4.0.0), rodando diretamente sobre Vulkan.**
 
-[![Release v0.12.0](https://img.shields.io/badge/release-v0.12.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.12.0)
+[![Release v0.13.1](https://img.shields.io/badge/release-v0.13.1-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.13.1)
 [![Plataformas](https://img.shields.io/badge/plataformas-Windows%20x64%20%7C%20Linux%20x86__64-2563eb?style=flat-square)](#downloads)
 [![Licença: MIT](https://img.shields.io/badge/licen%C3%A7a-MIT-10b981?style=flat-square)](LICENSE)
 
 [English](README.md) · **Português (Brasil)**
 
 [Downloads](#downloads) ·
-[Novidades](#novidades--v0120) ·
+[Novidades](#novidades--v0130) ·
 [Recursos](#recursos) ·
 [Como jogar](#como-jogar) ·
 [Relatar um problema](../../issues) ·
@@ -35,29 +35,25 @@
 > **O desenvolvimento vai andar mais devagar por um tempo**, porque meu foco principal agora é o
 > [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp).
 
-## Novidades — v0.12.0
+## Novidades — v0.13.1
 
-O **PokeV-Recomp v0.12.0** ([notas da release](docs/releases/v0.12.0.md)) entrega **Nextendo Online (BETA) plug-and-play**, proteção **Play Gate** no launcher, **Union Circle multiplayer validado** em qualidade total e suporte a **Verified Copies no RecompLauncher**:
+O **PokeV-Recomp v0.13.1** ([notas da release](docs/releases/v0.13.1.md)) é um hotfix para Windows sobre a [`v0.13.0`](docs/releases/v0.13.0.md) ([#107](../../pull/107), Refs [#105](../../issues/105)):
 
-- **Nextendo Online (BETA) Plug-and-Play e Play Gate ([#100](../../pull/100)):**
-  - Ativar **Enable Nextendo Online (BETA)** na aba Online seleciona automaticamente o perfil `npln-reference`, sem precisar configurar `LARECOMP_NEXTENDO_EXPERIMENT` manualmente (**o modo offline / `net_enabled = 0` continua sendo o padrão**).
-  - O **Play Gate** no launcher impede iniciar o jogo enquanto o login Nextendo estiver em andamento, não vinculado, incompleto ou com override incompatível, oferecendo botões diretos para **Abrir aba Online** ou **Desligar Online (jogar offline)**.
-  - Preserva credenciais somente em memória, validação TLS completa e revogação imediata de sessão/CA/sockets ao desligar.
-- **Union Circle Multiplayer Validado (2 Instâncias Locais, Qualidade Normal):**
-  - Validado entre duas instâncias independentes com duas contas Nextendo distintas, seleção automática de `npln-reference` e configurações gráficas normais (resolução `1.5x`, `60 FPS`, sombras e detalhes elevados): criação de sala, entrada do segundo jogador, visibilidade mútua e interação dentro da sala.
-  - *Ainda não validados:* multiplayer WAN entre redes diferentes, grupos com mais de 2 jogadores, Surprise Trade, Poké Portal News, Link Trade, Link Battle e Pokémon Scarlet online.
-- **RecompLauncher Verified Copies ([#101](../../pull/101)):** adiciona os Title IDs (`check.ids`) de Pokémon Scarlet e Violet em `recomplauncher.json` e atualiza o link do badge do RecompLauncher.
+- **Correção de TLS no login OAuth Nextendo no Windows (`runtime/services/nextendo_auth.c`, `Makefile`):**
+  - Corrige o erro `Token request: TLS handshake or certificate verification failed` no ZIP portátil do Windows carregando as CAs confiáveis nativamente via Windows CryptoAPI (`CurrentUser` e `LocalMachine` `ROOT`, somente leitura), respeitando stores `Disallowed` e restrições de EKU e mantendo validação estrita TLS 1.2+, SNI e hostname.
+  - Adiciona diagnósticos TLS sanitizados em `lasrecomp.log` (sem registrar códigos ou tokens OAuth) e smoke tests TLS standalone no CI Windows.
+  - Validado de ponta a ponta em **Windows 11** real (ZIP standalone sem MSYS2); validação em **Windows 10** acompanhada em [#105](../../issues/105).
 
-*(Melhorias anteriores da [`v0.11.0`](docs/releases/v0.11.0.md) e versões prévias continuam incluídas; `GAMELIB_ID` (`65ac11c64c56a0bb`) permanece inalterado, sem exigir recompilação do código do jogo.)*
+*(Inclui todas as melhorias da [`v0.13.0`](docs/releases/v0.13.0.md) para Tera Raids online, da [`v0.12.0`](docs/releases/v0.12.0.md) para Nextendo Online plug-and-play e Verified Copies no RecompLauncher, e versões anteriores; `GAMELIB_ID` (`65ac11c64c56a0bb`) permanece inalterado e o modo offline / `net_enabled = 0` continua sendo o padrão.)*
 
 ## Downloads
 
 | Plataforma | Pacote | Observações |
 |---|---|---|
-| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.12.0/PokeV-Recomp-linux-x86_64.AppImage) | AppImage portátil (base `GLIBC_2.35`), inclui `zaimport` e `zaprompts` |
-| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.12.0/PokeV-Recomp-windows-x64.zip) | ZIP portátil compilado com MSYS2 UCRT64 e .NET 8 |
-| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.12.0/SHA256SUMS) | Verificação de integridade dos downloads |
-| **Notas da Release** | [`docs/releases/v0.12.0.md`](docs/releases/v0.12.0.md) | Changelog completo, aviso BETA e limitações conhecidas |
+| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.1/PokeV-Recomp-linux-x86_64.AppImage) | AppImage portátil (base `GLIBC_2.35`), inclui `zaimport` e `zaprompts` |
+| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.1/PokeV-Recomp-windows-x64.zip) | ZIP portátil compilado com MSYS2 UCRT64 e .NET 8 |
+| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.1/SHA256SUMS) | Verificação de integridade dos downloads |
+| **Notas da Release** | [`docs/releases/v0.13.1.md`](docs/releases/v0.13.1.md) | Changelog completo, aviso BETA e limitações conhecidas |
 
 > [!NOTE]
 > Os downloads oficiais são publicados para **Linux x86_64** e **Windows x64**. Compilações de macOS (Apple Silicon) são validadas no CI, mas ainda não há pacote de release para macOS.
