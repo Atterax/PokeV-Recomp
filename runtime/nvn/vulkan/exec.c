@@ -10304,7 +10304,10 @@ static bool fsr2_copy_(Prog *pr, NvnTexture *early) {
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, sb->format, &fp);
         ofmt = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ? sb->format : VK_FORMAT_R16G16B16A16_SFLOAT;
     }
-    TexBackend *ob = fsr2_image(hdr ? 4 : 2, ofmt, w, h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    // (TRANSFER_DST: DLSS clears its output when its history is reset - vkCmdClearColorImage, which the validation
+    // layer reports on an image without it)
+    TexBackend *ob = fsr2_image(hdr ? 4 : 2, ofmt, w, h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     if (!mvb || !rb || !ob) return false;
     static const VkComponentMapping id = {0};
     VkImageView zv = vk_image_view(zb, VK_IMAGE_VIEW_TYPE_2D, zb->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -10434,12 +10437,14 @@ static bool fsr2_copy_(Prog *pr, NvnTexture *early) {
     bool dlaa = g_settings.taa == TAA_DLAA && vk_dlaa_available();  // (NVIDIA DLAA: the same inputs - dlaa.c)
     bool ok = dlaa ? vk_dlaa_record(g_vk.dev, sec, &fr) : vk_fsr2_record(g_vk.phys, g_vk.dev, sec, &fr);
     VK_CHECK(vkEndCommandBuffer(sec));
+    // (run even when it failed: NGX records a feature's set-up into the command buffer it is given - a later
+    // feature, as the picture's after a failed scene's-light one, must not miss it)
+    rec_CmdExecuteCommands(cb, 1, &sec);
+    vk_full_barrier(cb);
     if (!ok) return false;
     // (the shown image's first pass this frame is now the HUD's: a target's first pass in a frame clears it -
     // renderer_texture_frame_fresh - which would wipe the copy below. Taken as done here.)
     if (dst) renderer_texture_frame_fresh(dst), renderer_texture_level_fresh(dst), renderer_texture_first_write(dst);
-    rec_CmdExecuteCommands(cb, 1, &sec);
-    vk_full_barrier(cb);
     VkImageCopy c = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                      .extent = {w, h, 1}};
     if (early) {  // (back into the picture: encoded values copied as they are, linear ones encoded by a blit)

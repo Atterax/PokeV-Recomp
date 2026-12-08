@@ -244,6 +244,12 @@ static bool hdr_fail(const char *what, NgxResult r) {
     return false;
 }
 
+static int fail_hdr(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("LARECOMP_DLAA_FAIL_HDR") ? atoi(getenv("LARECOMP_DLAA_FAIL_HDR")) : 0;
+    return v;
+}
+
 bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f) {
     if (!vk_dlaa_available()) return false;
     if (f->hdr && N.hdr_failed) return false;  // (the caller asks vk_dlaa_scene_available first: a late one)
@@ -275,11 +281,14 @@ bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f) {
         }
         // DLAA's quality value; an older DLSS (before it had one) gets Max Quality at the same size
         p_seti(p, "PerfQualityValue", NGX_PERFQ_DLAA);
-        NgxResult r = N.create(cmd, NGX_FEATURE_SUPERSAMPLING, p, &N.feat);
+        // LARECOMP_DLAA_FAIL_HDR=1 (test): the scene's-light (HDR) feature's creation taken as failed, as NGX's own
+        // failure; =2 its evaluation (below)
+        bool fake = f->hdr && fail_hdr() == 1;
+        NgxResult r = fake ? (NgxResult)0xBAD00005u : N.create(cmd, NGX_FEATURE_SUPERSAMPLING, p, &N.feat);
         if (!NGX_OK(r) || !N.feat) {
             N.feat = NULL;
             p_seti(p, "PerfQualityValue", NGX_PERFQ_MAXQUALITY);
-            r = N.create(cmd, NGX_FEATURE_SUPERSAMPLING, p, &N.feat);
+            r = fake ? (NgxResult)0xBAD00005u : N.create(cmd, NGX_FEATURE_SUPERSAMPLING, p, &N.feat);
             if (!NGX_OK(r) || !N.feat) {
                 N.feat = NULL;
                 return f->hdr ? hdr_fail("DLSS feature creation", r) : fail("DLSS feature creation", r);
@@ -315,7 +324,7 @@ bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f) {
     p_setf(p, "DLSS.Pre.Exposure", 1.0f);
     p_setf(p, "DLSS.Exposure.Scale", 1.0f);
     p_setf(p, "FrameTimeDeltaInMsec", f->dt_ms);
-    NgxResult r = N.evaluate(cmd, N.feat, p, NULL);
+    NgxResult r = f->hdr && fail_hdr() == 2 ? (NgxResult)0xBAD00005u : N.evaluate(cmd, N.feat, p, NULL);
     if (!NGX_OK(r)) return f->hdr ? hdr_fail("DLSS evaluation", r) : fail("DLSS evaluation", r);
     return true;
 }
