@@ -55,8 +55,11 @@ void bcat_md5(const uint8_t *data, size_t len, uint8_t out[16]);
 // Full cache directory validation using bcat.c's exact manifest, symlink, size, and MD5 rules.
 bool bcat_cache_dir_valid(const char *root);
 
-// Optional opt-in cache fetch hook invoked ONLY when net_is_enabled() is true and no local cache is present.
-// Returns true if a validated cache was installed at dest_dir so bcat can load it.
+// Optional opt-in cache fetch hook invoked ONLY when net_is_enabled() is true and the sync finds no usable local cache:
+// none at all, or one whose content is invalid (bad manifest, missing file, size/MD5 mismatch). A valid cache is never
+// downloaded over, and neither is one that is merely unreadable (permissions, symlink, I/O error): those report an error.
+// The same rule applies to the cancel-aware variant below. Returns true if a validated cache was installed at dest_dir
+// so bcat can load it; on failure the previous (damaged) folder is left in place.
 typedef bool (*BcatFetchHook)(uint64_t title_id, const char *dest_dir);
 void bcat_set_fetch_hook(BcatFetchHook fn);
 
