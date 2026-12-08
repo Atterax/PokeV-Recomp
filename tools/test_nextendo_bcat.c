@@ -78,6 +78,7 @@ KObject *handle_get(uint32_t h) {
     return o;
 }
 void kernel_signal(KObject *o) { if (o) o->signaled = true; }
+void kernel_note_ipc(const char *svc, uint32_t cmd) { (void)svc, (void)cmd; }  // (crash diagnostics: ipc.c's note of a thread's last request; kernel.c's, not under test)
 static bool ev_is_signaled(KObject *o) {
     pthread_mutex_lock(&g_klock);
     bool s = o && o->signaled;
