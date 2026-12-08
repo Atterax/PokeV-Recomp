@@ -118,12 +118,15 @@ int main(void) {
     poke(0x7300000000ull, 0xcc74);
     diag_break_report(b, sizeof b, &full, 0, 0x7300000000ull, 4, 0x7100001010ull, 0xFFFFFFFFu);
     HAS(b, "reason 0x0 = Panic"); HAS(b, "main+0x1010 (nn::diag::AbortImpl+0x10)");
-    HAS(b, "failed result 0xcc74 (2116-0102"); HAS(b, "failed check is not identified" /* the text of the check is not known */ );
+    HAS(b, "the info block reads as result 0xcc74 (2116-0102"); LACKS(b, "holds the failed result"); HAS(b, "failed check is not identified" /* the text of the check is not known */ );
     LACKS(b, "SetTerminateResult");  // never set: not mentioned
     // a zero result: not an error, said so (Issue #108's log)
     poke(0x7300000100ull, 0);
     diag_break_report(b, sizeof b, &full, 0, 0x7300000100ull, 4, 0x7100001010ull, 0xFFFFFFFFu);
-    HAS(b, "failed result 0x0"); HAS(b, "0 is Success; the info block may not contain a Result for this break.");
+    // the whole two lines, in order: what the block reads as, then that 0 is Success and what that does not tell
+    HAS(b, "[break] the info block reads as result 0x0 (2000-0000, module 0 desc 0) = success\n"
+           "[break] 0 is Success; the info block may not contain a Result for this break.\n");
+    LACKS(b, "failed result");  // (neither line calls a 0 a failure)
     LACKS(b, "not a Result"); LACKS(b, "is not an error");  // (no claim about what the check was)
     // SetTerminateResult recorded
     diag_break_report(b, sizeof b, &full, 0, 0x7300000000ull, 4, 0x7100001010ull, 0xcc74);
@@ -223,6 +226,16 @@ int main(void) {
     diag_hle_note("I0", 1, &cnt, &shared);
     CHECK(cnt == 2 && !shared, "a command in the table keeps its own count: %u", cnt);
 
+    // ---- which image a backtrace frame is in (macOS's rule): only the image holding the game library is "game"
+    CHECK(diag_frame_kind(0x1000, 0x1000, false) == DIAG_FRAME_GAME, "same image as the game library, no symbol");
+    CHECK(diag_frame_kind(0x1000, 0x1000, true) == DIAG_FRAME_GAME, "same image: a symbol does not change that");
+    CHECK(diag_frame_kind(0x2000, 0x1000, true) == DIAG_FRAME_HOST_SYMBOL, "another image with a symbol: host");
+    CHECK(diag_frame_kind(0x2000, 0x1000, false) == DIAG_FRAME_HOST, "another image, no symbol: host, never a guest name");
+    CHECK(diag_frame_kind(0x2000, 0, false) == DIAG_FRAME_HOST, "game library not found: nothing is game");
+    CHECK(diag_frame_kind(0, 0, false) == DIAG_FRAME_HOST, "two unknown bases are not the same image");
+    CHECK(diag_frame_kind(0, 0, true) == DIAG_FRAME_HOST_SYMBOL, "two unknown bases, with a symbol");
+    CHECK(diag_frame_kind(0, 0x1000, false) == DIAG_FRAME_HOST, "the frame's image unknown");
+
     // ---- the guest window checks: the real helpers (runtime/diag.c) against a real mapping with unreadable pages
     // either side. A rejected address is never dereferenced - if one were, the guard page would kill this test.
     {
@@ -256,6 +269,13 @@ int main(void) {
         CHECK(!diag_window_read64(&w, hi + 8, &v64), "past the end");
         CHECK(!diag_window_read64(&w, hi - 4, &v64), "a 64-bit read that starts 4 below hi (and is misaligned)");
         CHECK(!diag_window_read32(&w, hi, &v32), "exactly hi (32)");
+        // the window's last three bytes: a 4-byte read from any of them runs past hi (the plain LD32 of the abort log did)
+        for (uint64_t k = 1; k <= 3; k++) {
+            v32 = 0xdead;
+            CHECK(!diag_window_read32(&w, hi - k, &v32) && v32 == 0xdead, "32-bit read %llu byte(s) below hi", (unsigned long long)k);
+            CHECK(!diag_range_ok(&w, hi - k, 4, 1), "4 bytes from %llu byte(s) below hi, unaligned allowed", (unsigned long long)k);
+        }
+        CHECK(diag_range_ok(&w, hi - 4, 4, 1) && !diag_range_ok(&w, hi - 4, 5, 1), "exactly 4 bytes left: 4 fit, 5 do not");
         CHECK(!diag_range_ok(&w, hi - 4, 8, 1), "a read that starts inside and ends past hi (unaligned)");
         CHECK(!diag_range_ok(&w, hi - 8, 16, 8), "a length that runs past hi");
         CHECK(!diag_window_read64(&w, lo + 4, &v64), "misaligned");

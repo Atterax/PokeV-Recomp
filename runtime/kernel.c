@@ -448,6 +448,14 @@ int kernel_live_threads(void) {  // (the "[mem]" log line: guest threads started
 
 uint32_t kernel_current_thread_handle(void) { return t_cur ? t_cur->handle : 0; }
 Cpu *kernel_current_cpu(void) { return t_cur ? &t_cur->cpu : NULL; }
+Cpu *kernel_diag_cpu(bool *trusted) {
+    *trusted = false;
+    if (!t_cur) return NULL;
+    Cpu *c = t_cur->run_cpu ? t_cur->run_cpu : &t_cur->cpu;
+    *trusted = c->thread == t_cur;  // (fiber.c copies the thread's identity into a fiber's Cpu at every switch)
+    return c;
+}
+void kernel_note_run_cpu(Cpu *c) { if (t_cur) t_cur->run_cpu = c; }
 KThread *kernel_current_thread(void) { return t_cur; }
 uint64_t kernel_current_thread_id(void) { return t_cur ? t_cur->id : 0; }
 // The thread's own record: only it writes last_ipc_*, and it is the one reporting (a crash on this thread), so no lock.
@@ -1069,9 +1077,16 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     }
     case 0x26:  // Break
         if (x[0] & 0x80000000u) { LOG("[kernel] Break notification %llx\n", x[0]); x[0] = R_OK; break; }
-        if (x[2] == 4 && x[1] >= GUEST_LO && x[1] < GUEST_HI) {  // an abort: info is the failed Result (module, description)
-            uint32_t rc = LD32(x[1]);  // (no info pointer: reading address 0 crashed here, hiding the abort's own report)
-            LOG("[kernel] abort on result 0x%x (%u-%u)\n", rc, 2000 + (rc & 0x1FF), (rc >> 9) & 0x1FFF);  // (kept: scripts)
+        if (x[2] == 4 && x[1]) {  // an abort: info is the failed Result (module, description)
+            // (read through the checked helper: the whole 4 bytes must be inside the guest window and aligned - a plain
+            // LD32 at the window's last bytes read past it. No info pointer: reading address 0 crashed here, hiding the
+            // abort's own report)
+            uint32_t rc;
+            const DiagEnv *ienv = (const DiagEnv *)rt_diag_env();
+            if (ienv->read32(ienv->ctx, x[1], &rc))
+                LOG("[kernel] abort on result 0x%x (%u-%u)\n", rc, 2000 + (rc & 0x1FF), (rc >> 9) & 0x1FFF);  // (kept: scripts)
+            else
+                LOG("[kernel] abort info at %llx could not be read\n", (unsigned long long)x[1]);
         }
         {   // the report (runtime/diag.c): what the break says, which thread, where; then the guest's call chain
             // (frame records: [fp] = caller's fp, [fp + 8] = return address). Read once, only here.

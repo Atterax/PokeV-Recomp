@@ -218,6 +218,9 @@ static int cmp_host(const void *a, const void *b) {
 // of the game: ~tens of ms). dispatch_init starts a thread that builds it at boot, so a crash handler finds it ready;
 // a handler never builds it itself (malloc / qsort are not safe in a signal handler, and two threads crashing would
 // race on the build), it just gets no f_<addr> name when the thread has not finished. Immutable once published.
+// ("A handler" = rt_fault_report's path, which sets g_in_fault. The opt-in debug handlers - the LARECOMP_WATCH_ADDR watch
+// log in rt_fault_watch and the renderer's LARECOMP_LOG_FAULTS line via rt_host_sym - call host_sym with it clear and may
+// build the index right there, as they always did.)
 typedef struct { uint64_t (*v)[2]; uint64_t n, tail; } HostIndex;
 static HostIndex *g_hidx;  // (atomic: published with release, read with acquire)
 static pthread_mutex_t g_hidx_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -261,6 +264,12 @@ static void host_index_prepare(void) {  // (dispatch_init, once: the tables do n
     pthread_t t;
     if (started++ || __atomic_load_n(&g_hidx, __ATOMIC_ACQUIRE)) return;
     if (!pthread_create(&t, NULL, host_index_thread, NULL)) pthread_detach(t);
+}
+
+// One function of the recompiled game code (NULL before the tables exist): a platform backtrace asks the system which
+// image holds it, to tell the game library's frames (the game is a separate library, runtime/gamelib.c) from the rest.
+const void *rt_game_code_sample(void) {
+    return ntables > 0 && tables[0].count && tables[0].fns ? (const void *)(uintptr_t)tables[0].fns[0] : NULL;
 }
 
 const char *rt_host_fn_name(uint64_t pc, uint64_t *offset) {
@@ -319,8 +328,12 @@ const struct DiagEnv *rt_diag_env(void) {
 void rt_fatal_trace(void) {
     fprintf(stderr, "host backtrace (guest functions are f_<addr>):\n");
     plat_print_backtrace();
-    Cpu *c = kernel_current_cpu();
-    if (c) {
+    bool trusted = false;
+    Cpu *c = kernel_diag_cpu(&trusted);  // (the fiber's Cpu when the thread is on a fiber: runtime/hle/fiber.c)
+    if (c && !trusted) {
+        fprintf(stderr, "[crash] guest registers and call chain not shown: the Cpu found for this thread does not "
+                        "belong to it, so they could be another context's\n");
+    } else if (c) {
         char regs[1024], th[320], fr[3072];
         const DiagEnv *env = (const DiagEnv *)rt_diag_env();
         uint64_t tid = 0, entry = 0;

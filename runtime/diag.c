@@ -42,10 +42,19 @@ bool diag_window_read32(const DiagWindow *w, uint64_t addr, uint32_t *out) {
     return true;
 }
 
+// ---- host backtrace frames
+
+DiagFrameKind diag_frame_kind(uint64_t image_base, uint64_t game_base, bool has_symbol) {
+    if (image_base && game_base && image_base == game_base) return DIAG_FRAME_GAME;
+    return has_symbol ? DIAG_FRAME_HOST_SYMBOL : DIAG_FRAME_HOST;
+}
+
 // ---- results
 
 // Names are added only for results with a source; every other result stays numeric. Sources:
-//  - 0: the runtime's own R_OK (runtime/kernel.c: #define R_OK 0), the value every SVC returns on success.
+//  - 0: NOT from an external source (the switchbrew page has no row saying 0 is success). It is the runtime's own
+//    convention: R_OK is 0 (runtime/kernel.c: #define R_OK 0), the value every SVC here returns on success. Shown as
+//    "success" for that reason only.
 //  - 0xE401 InvalidHandle (module 1, desc 114) and 0xEA01 TimedOut (module 1, desc 117): switchbrew.org/wiki/Error_codes
 //    (Result Errors table, revision oldid=14808, read 2026-12-07).
 // (Not listed: 0xCC01 is desc 102, "InvalidAddress" on that page - not "InvalidState", which an earlier version of this
@@ -115,7 +124,7 @@ void diag_break_report(char *out, size_t n, const DiagEnv *env, uint64_t reason,
         uint32_t rc;
         if (env && env->read32 && env->read32(env->ctx, info, &rc)) {
             diag_result_str(r, sizeof r, rc);
-            put(&o, "[break] the info block holds the failed result %s\n", r);
+            put(&o, "[break] the info block reads as result %s\n", r);
             if (!rc) put(&o, "[break] 0 is Success; the info block may not contain a Result for this break.\n");
         } else {
             put(&o, "[break] the info block at 0x%" PRIx64 " could not be read\n", info);

@@ -9,7 +9,7 @@ Tests: `python3 tools/test_diag.py` (any C compiler; `CC=` to choose).
 ```
 [kernel] abort on result 0x0 (2000-0)            <- unchanged (scripts read it)
 [break] svcBreak reason 0x0 = Panic, info 0x... size 0x4, at main+0x1234 (func+0x10)
-[break] the info block holds the failed result 0xcc74 (2116-0102, module 116 desc 102)
+[break] the info block reads as result 0xcc74 (2116-0102, module 116 desc 102)
 [break] the game last called IApplicationFunctions::SetTerminateResult(0x...)   <- only if it did
 [break] the failed check is not identified: ...
 [break] thread id 7 handle 0xd001 entry main+0x4d0 (name not tracked), last IPC IApplicationFunctions cmd 22
@@ -37,8 +37,9 @@ a bad frame pointer would fault again inside the handler.
   binaries: with no symbol the line is just `module+offset`, which is always available inside a loaded module (outside
   every module, e.g. an HLE stub address, it says so). The nearest earlier symbol is deliberately never used.
 - **Result codes** print as `0xHEX (2XXX-YYYY, module M desc D)`. A name is added only for a result with a source in
-  `k_results` (`runtime/diag.c`): 0 (the runtime's own `R_OK`), `0xE401` InvalidHandle and `0xEA01` TimedOut
-  (switchbrew.org/wiki/Error_codes, oldid=14808), and the module names Svc (1) and Fs (2). Every other result stays
+  `k_results` (`runtime/diag.c`): `0xE401` InvalidHandle and `0xEA01` TimedOut and the module names Svc (1) and Fs (2),
+  all from switchbrew.org/wiki/Error_codes (oldid=14808, read in full twice). **0 shown as "success" is not from
+  that page** (it has no row saying so): it is the runtime's own convention, `R_OK` is 0 (`runtime/kernel.c`). Every other result stays
   numeric. Add a name only with a source next to it.
 - **Break reasons** (`x0 & 0xFF`): Panic, Assert, User, PreLoadDll, PostLoadDll, PreUnloadDll, PostUnloadDll,
   CppException. Bit 31 is a notification (logged, not fatal, as before).
@@ -52,6 +53,11 @@ a bad frame pointer would fault again inside the handler.
   (`tools/regpromote.py` promotes x19..x28 only), so at an svc or any runtime call from guest code they are the
   values the guest had. In a *host fault* in the middle of recompiled code they are "as last stored", and the walk
   is not run at all (see below).
+- **Which Cpu**: a `svcBreak` report uses the Cpu of the svc itself. Any other fatal stop (`FATAL`) asks the kernel for
+  the Cpu the thread is running on (`kernel_diag_cpu`): guest fibers (`runtime/hle/fiber.c`) each have their own Cpu, and
+  the fiber code records the one the thread resumed on, so a crash inside a fiber shows that fiber's registers and chain,
+  not the thread's. If the Cpu found does not belong to the thread (`Cpu.thread` differs) nothing from it is shown
+  and the log says so. Not run on a real game yet: no test here drives a fiber switch.
 - **Registers**: the Cpu struct's. Inside a recompiled function **x19..x28 can be stale** (the function keeps them
   in C locals and writes them back at its exits), so the dump says so. Do not read them as the crash-time values.
 - **Thread**: id, handle and entry function. The guest thread's *name* is kept in guest memory by nn::os and is not
@@ -69,10 +75,16 @@ a bad frame pointer would fault again inside the handler.
   walks the stack it may have crashed on.
 - No allocation or locking in the report: fixed stack buffers, `diag.c` takes only its own table mutex (never
   `g_klock`) and only in the service-command note, which no fatal path calls.
-- The host symbol index (`rt_host_fn_name`, `f_<addr>` names) is built by a thread started in `dispatch_init`. A fault
-  handler never builds it (malloc/qsort are not async-signal-safe): if the thread has not finished, host frames in
-  the game code just have no `f_<addr>` name. A pc past the last function is named only within the largest gap
-  between functions, not the old fixed 1 MiB.
+- The host symbol index (`rt_host_fn_name`, `f_<addr>` names) is built by a thread started in `dispatch_init`.
+  `rt_fault_report`'s path (every signal / exception crash report) sets `g_in_fault` and never builds it (malloc/qsort
+  are not async-signal-safe): if the thread has not finished, host frames in the game code just have no `f_<addr>`
+  name. Other paths still can build it, in whatever context they run in: the opt-in debug logs (`LARECOMP_WATCH_ADDR`'s
+  watch log in `rt_fault_watch`, the renderer's `LARECOMP_LOG_FAULTS` line via `rt_host_sym`) call `host_sym` with
+  `g_in_fault` clear - inside a SEGV handler - and a non-fault `FATAL` (svcBreak) builds it if the thread has not.
+  A pc past the last function is named only within the largest gap between functions, not the old fixed 1 MiB.
+- Cost of the index: 16 bytes per recompiled function (a `{host, guest}` pair) held for the whole run, plus a sort on
+  a background thread at boot. The function count of the Z-A build has not been looked up and nothing was timed, so
+  there is no figure for either here.
 
 ## Service commands that nothing implements
 
@@ -98,13 +110,16 @@ commands known to be harmless to skip*, not a recorded design decision.
 |---|---|---|---|
 | guest report (`[break]`, frames, registers, thread) | same | same | same (portable code) |
 | host backtrace | `backtrace` + `dladdr` | `RtlCaptureStackBackTrace` | `backtrace` + `dladdr`, **written to match Linux's logic, never compiled or run** |
-| recompiled guest functions named `f_<addr>` | frames in our image with no exported symbol | frames with no symbol | same rule as Linux |
+| recompiled guest functions named `f_<addr>` | frames in the executable's image with no exported symbol (the game is a separate library, so by reading the code its frames show as `lasgame.so+offset` there - the flaw macOS had; not run) | frames with no symbol | frames in the image holding the game library (found with `dladdr` on one of its functions); other images never |
 | non-exported host functions | `module+offset` | `PokeV-Recomp+offset` | `module+offset` |
 
-macOS: the first version tried guest names before the system's symbols and could mislabel host frames; it now follows
-Linux's order. It still has not been built: CI's macOS job (`.github/workflows/ci.yml`) compiles it on the first
-push, which has not happened for this branch. `dladdr` on macOS may also return local symbols, which only changes
-which name a frame in our own image gets.
+macOS: the first version tried guest names before the system's symbols and could mislabel host frames; the second
+copied Linux's rule (a frame in the executable's own image) and so never named the game's frames, since the game is
+`lasgame.dylib` loaded with `dlopen`. It now asks `dladdr` which image holds one of the game's functions
+(`rt_game_code_sample`) and names only frames of that image as guest functions (`diag_frame_kind`, unit-tested: an
+unknown image never matches). CI's macOS job compiled the previous version (run 48001465301); this logic has not been
+run on macOS, and `dladdr` there may also name local symbols, which only affects host frames. Linux has the flaw macOS
+had (not changed here: outside this task).
 
 Tests: `python3 tools/test_diag.py` (in CI on all three platforms, but CI has not run it yet). It checks the
 formatter, the real guest-window read helpers against a real mapping with unreadable pages around it (a rejected

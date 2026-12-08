@@ -48,6 +48,7 @@ struct KThread {
     uint64_t wait_since;
     uint64_t sync_handles;
     int32_t sync_count;
+    Cpu *run_cpu;           // (crash diagnostics) the fiber Cpu this thread last resumed on (runtime/hle/fiber.c); NULL: its own
     char last_ipc_svc[32];  // (crash diagnostics: runtime/diag.h) the last IPC request this thread sent
     uint32_t last_ipc_cmd;
 };

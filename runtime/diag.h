@@ -62,6 +62,13 @@ void diag_regs_str(char *out, size_t n, const uint64_t x[32], uint64_t sp, uint6
 void diag_thread_str(char *out, size_t n, const DiagEnv *env, uint64_t id, uint32_t handle, uint64_t entry,
                      const char *last_svc, uint32_t last_cmd);
 
+// Which image a host backtrace frame is in, so a recompiled guest function (named f_<addr>) is never confused with
+// the runtime or a system library. image_base: the base of the image holding the frame's pc (0: unknown, the
+// platform's lookup failed); game_base: the base of the image holding the recompiled game code (0: unknown, the
+// game library is not loaded yet). An unknown base never matches anything - two zeros are not "the same image".
+typedef enum { DIAG_FRAME_GAME, DIAG_FRAME_HOST_SYMBOL, DIAG_FRAME_HOST } DiagFrameKind;
+DiagFrameKind diag_frame_kind(uint64_t image_base, uint64_t game_base, bool has_symbol);
+
 // A service command nothing in the runtime implements. IGNORED: on the list of commands known to be harmless to skip
 // (telemetry, recording, crash-report switches); UNHANDLED: not on it (answered with success, as before).
 // FAILED: the runtime answered with an error result.

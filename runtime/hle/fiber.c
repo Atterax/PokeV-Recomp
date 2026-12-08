@@ -119,6 +119,7 @@ static void identity(Cpu *to, const Cpu *from) {
 static void co_main(void) {
     Co *co = co_starting;
     Cpu *c = co->cpu;
+    kernel_note_run_cpu(c);  // (crash reports: this thread now runs on this fiber's Cpu)
     frame_load(c, LD64(co->key));
     c->pc = c->x[30];
     rt_dispatch(c);
@@ -211,5 +212,6 @@ HLE_FUNC("_ZN2nn2os6detail20DispatchFiberContextEPPNS1_22FiberContextForHorizonE
     swapcontext(&me->uc, &t_tramp_uc);
 #endif
     // resumed (perhaps on another thread: whoever switched back copied its identity into c)
+    kernel_note_run_cpu(c);  // (crash reports: this thread runs on c from here)
     frame_load(c, LD64(from));
 }

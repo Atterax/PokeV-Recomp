@@ -98,6 +98,11 @@ extern uint32_t g_am_terminate_result;  // IApplicationFunctions::SetTerminateRe
 bool kernel_current_thread_info(uint64_t *id, uint32_t *handle, uint64_t *entry, char *last_svc, size_t last_svc_n,
                                 uint32_t *last_cmd);
 void kernel_note_ipc(const char *svc, uint32_t cmd);
+// The Cpu the calling thread is running guest code on: its fiber's own when it is on a fiber (hle/fiber.c records it at
+// every resume), else the thread's. Crash reports only (kernel_current_cpu stays the thread's: other code relies on it).
+// *trusted is false when that Cpu does not belong to this thread (then nothing from it may be shown as the crash's).
+Cpu *kernel_diag_cpu(bool *trusted);
+void kernel_note_run_cpu(Cpu *c);  // hle/fiber.c: this thread now runs on c
 uint64_t kernel_current_thread_id(void);
 extern int rt_romfs_files;
 void crash_handler_install(void);  // per thread (alternate signal stack)
