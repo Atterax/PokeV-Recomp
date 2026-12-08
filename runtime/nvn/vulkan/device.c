@@ -1837,9 +1837,10 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
     b->presented = true;
     vk_end_pass();
     // the HD texture switch (F1 > Textures, applied while playing): between frames, on the thread that uploads the
-    // textures (the render thread when it is on)
-    extern void vk_hd_switch_frame(void);
-    vk_hd_switch_frame();
+    // textures (the render thread when it is on), and the texture dump's queue saved (tex_dump / LARECOMP_TEX_DUMP=1:
+    // textures/dump, a few a frame; it had stopped being called, so a dump left the folder empty)
+    extern void vk_texdump_process(void);
+    vk_texdump_process();
     black_probe(b, t, frame);
     // the frame's work goes to the GPU now, in a submission of its own: it starts while we wait for the window's image.
     // Its GPU time is counted, and the window image's submission's from after its wait (exec.c gpu_timer_add)
