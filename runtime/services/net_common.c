@@ -283,26 +283,90 @@ typedef struct { NxeHostClass c; int family; uint8_t a[16]; } NxeAddr;
 static NxeAddr g_addrs[16];
 static int g_naddr, g_next;
 static NxeAddr g_npln;  // the last NPLN tenant address (for the lost-address fallback)
+// (NNCS table: diagnostics only - the NAT-check summary in bsd.c. Two limits, both on purpose. A datagram is attributed by
+// its (family, IP, port) alone, so two servers resolved to the same IP and port (nncs1-* and nncs2-* pointed at one host)
+// can't be told apart: the later registration wins and the summary shows the traffic under it. Distinct ports on one IP
+// stay distinct. And the table is not cleared by the in-place reboot, like g_addrs above: the next GetAddrInfo of the
+// nncs hosts overwrites its entries, and a stale one only labels datagrams to an address the game resolved before.)
+typedef struct { NxeNncsServer srv; int family; uint16_t port; uint8_t a[16]; } NxeNncsAddr;
+static NxeNncsAddr g_nncs_addrs[16];
+static int g_nnncs, g_nncs_next;
 static pthread_mutex_t g_addr_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static int addr_of(const void *sa, size_t len, int *family, uint8_t a[16]) {
+static int addr_port_of(const void *sa, size_t len, int *family, uint16_t *port, uint8_t a[16]) {
     const struct sockaddr *s = (const struct sockaddr *)sa;
     if (!sa || len < sizeof(struct sockaddr)) return 0;
     memset(a, 0, 16);
     if (s->sa_family == AF_INET && len >= sizeof(struct sockaddr_in)) {
-        memcpy(a, &((const struct sockaddr_in *)sa)->sin_addr, 4);
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        memcpy(a, &sin->sin_addr, 4);
         *family = AF_INET;
+        if (port) *port = ntohs(sin->sin_port);
         return 1;
     }
     if (s->sa_family == AF_INET6 && len >= sizeof(struct sockaddr_in6)) {
-        const uint8_t *b = (const uint8_t *)&((const struct sockaddr_in6 *)sa)->sin6_addr;
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        const uint8_t *b = (const uint8_t *)&sin6->sin6_addr;
         static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        if (port) *port = ntohs(sin6->sin6_port);
         if (!memcmp(b, mapped, 12)) { memcpy(a, b + 12, 4); *family = AF_INET; return 1; }  // (v4-mapped: compare as v4)
         memcpy(a, b, 16);
         *family = AF_INET6;
         return 1;
     }
     return 0;
+}
+
+static int addr_of(const void *sa, size_t len, int *family, uint8_t a[16]) {
+    return addr_port_of(sa, len, family, NULL, a);
+}
+
+NxeNncsServer nxe_nncs_server(const char *host) {
+    if (!host || !*host) return NXE_NNCS_NONE;
+    if (!strncasecmp(host, "nncs1-", 6)) return NXE_NNCS_1;
+    if (!strncasecmp(host, "nncs2-", 6)) return NXE_NNCS_2;
+    return NXE_NNCS_NONE;
+}
+
+void nxe_note_nncs_resolved(NxeNncsServer srv, const void *sa, size_t len) {
+    NxeNncsAddr e = {srv, 0, 0, {0}};
+    if (srv == NXE_NNCS_NONE || !addr_port_of(sa, len, &e.family, &e.port, e.a)) return;
+    pthread_mutex_lock(&g_addr_lock);
+    int i;
+    for (i = 0; i < g_nnncs; i++)
+        if (g_nncs_addrs[i].family == e.family && g_nncs_addrs[i].port == e.port &&
+            !memcmp(g_nncs_addrs[i].a, e.a, 16)) break;
+    if (i == g_nnncs) {
+        i = g_nnncs < (int)(sizeof g_nncs_addrs / sizeof *g_nncs_addrs)
+                ? g_nnncs++
+                : g_nncs_next++ % (int)(sizeof g_nncs_addrs / sizeof *g_nncs_addrs);
+    }
+    g_nncs_addrs[i] = e;
+    pthread_mutex_unlock(&g_addr_lock);
+}
+
+NxeNncsServer nxe_nncs_of(const void *sa, size_t len) {
+    int family = 0;
+    uint16_t port = 0;
+    uint8_t a[16];
+    if (!addr_port_of(sa, len, &family, &port, a)) return NXE_NNCS_NONE;
+    NxeNncsServer exact = NXE_NNCS_NONE, wild = NXE_NNCS_NONE;
+    pthread_mutex_lock(&g_addr_lock);
+    for (int i = 0; i < g_nnncs; i++) {
+        if (g_nncs_addrs[i].family != family || memcmp(g_nncs_addrs[i].a, a, 16) != 0) continue;
+        if (port && g_nncs_addrs[i].port == port) { exact = g_nncs_addrs[i].srv; break; }
+        if (g_nncs_addrs[i].port == 0) wild = g_nncs_addrs[i].srv;
+    }
+    pthread_mutex_unlock(&g_addr_lock);
+    return exact != NXE_NNCS_NONE ? exact : wild;
+}
+
+void nxe_nncs_reset(void) {
+    pthread_mutex_lock(&g_addr_lock);
+    g_nnncs = 0;
+    g_nncs_next = 0;
+    memset(g_nncs_addrs, 0, sizeof g_nncs_addrs);
+    pthread_mutex_unlock(&g_addr_lock);
 }
 
 void nxe_note_resolved(NxeHostClass c, const void *sa, size_t len) {

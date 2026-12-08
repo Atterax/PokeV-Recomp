@@ -1539,6 +1539,17 @@ static Service *bcat_new_notifier(void) {
     return svc;
 }
 
+static const char *bcat_sync_reason(uint32_t rc) {
+    switch (rc) {
+    case 0: return "ok";
+    case BCAT_RESULT_INTERNET_DENIED: return "networking disabled";
+    case BCAT_RESULT_NO_CACHE: return "no local cache directory or bcat_manifest.txt";
+    case BCAT_RESULT_FAILED_OPEN_ENTITY: return "requested directory not found";
+    case BCAT_RESULT_IO_ERROR: return "invalid manifest, integrity mismatch, or path/symlink error";
+    default: return "error";
+    }
+}
+
 static void bcat_service_impl(Service *s, IpcReq *req, IpcResp *resp) {
     (void)s;
     switch (req->cmd) {
@@ -1551,7 +1562,7 @@ static void bcat_service_impl(Service *s, IpcReq *req, IpcResp *resp) {
         }
         ipc_return_object(resp, prog);
         resp->result = 0;
-        LOG("[bcat] RequestSyncDeliveryCache -> Done (result 0x%x)\n", rc);
+        LOG("[bcat] RequestSyncDeliveryCache -> Done (result 0x%x: %s)\n", rc, bcat_sync_reason(rc));
         break;
     }
     case 10101: {  // RequestSyncDeliveryCacheWithDirectoryName(DirectoryName[32] inline)
