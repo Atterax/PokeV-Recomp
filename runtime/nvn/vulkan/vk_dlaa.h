@@ -18,6 +18,9 @@ void vk_dlaa_init(VkInstance inst, VkPhysicalDevice phys, VkDevice dev);
 bool vk_dlaa_available(void);
 // ... and DLSS feature `slot` (1, 2: exec.c pv_resolve's) didn't fail to be made this run (false: it's not tried again)
 bool vk_dlaa_slot_usable(int slot);
+// DLAA can also resolve the scene's light before the game's post-processing (false once its HDR feature failed: the
+// picture's own resolve goes on)
+bool vk_dlaa_scene_available(void);
 // Records DLAA into cmd (a command buffer the caller records itself): f->color resolved with its history into f->out
 // (f->reactive unused); false: not done (logged)
 bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f);

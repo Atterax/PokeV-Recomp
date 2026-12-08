@@ -3713,6 +3713,9 @@ static float fsr2_jx, fsr2_jy;
 static uint64_t fsr2_jit_frame = ~0ull, fsr2_ok_frame = ~0ull;
 static NvnTexture *fsr2_pic;  // the picture resolved last (fsr2_copy: its interface's first draw starts the early resolve)
 static NvnTexture *fsr2_scol;  // the scene's light: the HDR image drawn with the scene's depth (fsr2_scene_on)
+// (its size, set with it: sw_walk_risky_ runs on the shadow workers, ahead of the render thread that sets and clears
+// fsr2_scol, and only compares the pointer - as for fsr2_pic - never reads the texture it names)
+static uint32_t fsr2_scol_w, fsr2_scol_h;
 static uint32_t fsr2_scene_w, fsr2_scene_h;  // (the scene depth's size: mv_note_draw)
 static bool fsr2_wanted(void) {  // (F1 > Video > Temporal anti-aliasing; LARECOMP_FSR2=0 / 1 overrides it)
     static int env = -2;
@@ -3868,7 +3871,7 @@ void vk_exec_texture_destroyed(NvnTexture *t) {
     if (hdr_game && hdr_game == t->backend) hdr_game = NULL;
     if (mv_depth == t) mv_depth = NULL;
     if (fsr2_pic == t) fsr2_pic = NULL;
-    if (fsr2_scol == t) fsr2_scol = NULL;
+    if (fsr2_scol == t) fsr2_scol = NULL, fsr2_scol_w = fsr2_scol_h = 0;
     gtao_forget(t);
     if (pvao.tex == t || pvao.depth == t) pvao.tex = pvao.depth = NULL;
     if (pv_cur.tex == t || pv_cur.depth == t) pv_cur.tex = pv_cur.depth = NULL;
@@ -10209,7 +10212,9 @@ static VkImageView post_view(TexBackend *d) {
 static TexBackend *fsr2_image(int i, VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags usage) {
     static TexBackend img[9];
     TexBackend *d = &img[i];
-    if (d->image && (d->width != w || d->height != h)) {
+    // (the format too: slot 4's follows the scene's light - B10G11R11 and RGBA16F aren't copy-compatible, and the
+    // views and NGX's resource description are made from d->format)
+    if (d->image && (d->width != w || d->height != h || d->format != f)) {
         vk_views_forget(d);
         vk_defer_image(d->image, d->mem);
         d->image = VK_NULL_HANDLE;
@@ -10319,7 +10324,7 @@ static bool fsr2_early_on(void) {
 static bool fsr2_scene_on(void) {
     static int on = -1;
     if (on < 0) on = !ENV("LARECOMP_DLAA_SCENE") || atoi(ENV("LARECOMP_DLAA_SCENE")) != 0;
-    return on && g_settings.taa == TAA_DLAA && vk_dlaa_available();
+    return on && g_settings.taa == TAA_DLAA && vk_dlaa_scene_available();  // (not once its HDR feature failed: the picture's resolve)
 }
 static bool fsr2_reads(Prog *pr, NvnTexture *t) {
     for (int i = 0; t && pr && pr->fi && i < pr->fi->ntex; i++) if (frag_tex(pr, i) == t) return true;
@@ -10358,7 +10363,7 @@ static bool fsr2_copy(Prog *pr) {
                 if (fsr2_ok_frame == f && rt == fsr2_scol && nlate++ < 5)
                     LOG("[dlaa] frame %llu: the scene's light drawn again after its resolve (fs %llx)\n", (unsigned long long)f,
                         (unsigned long long)(pr->code[1] ? pr->code[1] : pr->prep_fh));
-                fsr2_scol = rt;
+                fsr2_scol = rt, fsr2_scol_w = rb->width, fsr2_scol_h = rb->height;
             }
         } else if (!st.rt.depth && fsr2_ok_frame != f && fsr2_scol && rt != fsr2_scol && fsr2_scol->backend &&
                    rb->width == ((TexBackend *)fsr2_scol->backend)->width && rb->height == ((TexBackend *)fsr2_scol->backend)->height &&
@@ -10420,7 +10425,10 @@ static bool fsr2_copy_(Prog *pr, NvnTexture *early) {
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, sb->format, &fp);
         ofmt = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ? sb->format : VK_FORMAT_R16G16B16A16_SFLOAT;
     }
-    TexBackend *ob = fsr2_image(hdr ? 4 : 2, ofmt, w, h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    // (TRANSFER_DST: DLSS clears its output when its history is reset - vkCmdClearColorImage, which the validation
+    // layer reports on an image without it)
+    TexBackend *ob = fsr2_image(hdr ? 4 : 2, ofmt, w, h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     if (!mvb || !rb || !ob) return false;
     static const VkComponentMapping id = {0};
     VkImageView zv = vk_image_view(zb, VK_IMAGE_VIEW_TYPE_2D, zb->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -10550,12 +10558,14 @@ static bool fsr2_copy_(Prog *pr, NvnTexture *early) {
     bool dlaa = g_settings.taa == TAA_DLAA && vk_dlaa_available();  // (NVIDIA DLAA: the same inputs - dlaa.c)
     bool ok = dlaa ? vk_dlaa_record(g_vk.dev, sec, &fr) : vk_fsr2_record(g_vk.phys, g_vk.dev, sec, &fr);
     VK_CHECK(vkEndCommandBuffer(sec));
+    // (run even when it failed: NGX records a feature's set-up into the command buffer it is given - a later
+    // feature, as the picture's after a failed scene's-light one, must not miss it)
+    rec_CmdExecuteCommands(cb, 1, &sec);
+    vk_full_barrier(cb);
     if (!ok) return false;
     // (the shown image's first pass this frame is now the HUD's: a target's first pass in a frame clears it -
     // renderer_texture_frame_fresh - which would wipe the copy below. Taken as done here.)
     if (dst) renderer_texture_frame_fresh(dst), renderer_texture_level_fresh(dst), renderer_texture_first_write(dst);
-    rec_CmdExecuteCommands(cb, 1, &sec);
-    vk_full_barrier(cb);
     VkImageCopy c = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                      .extent = {w, h, 1}};
     if (early) {  // (back into the picture: encoded values copied as they are, linear ones encoded by a blit)
@@ -12820,7 +12830,7 @@ static bool sw_walk_risky_(void) {
         if (r0 == fsr2_pic && (st.color_state[0] & 1) && fsr2_early_on()) return true;
         // (and the scene's light's resolve - fsr2_scene_on: a full-size draw without depth target into another image)
         NvnTexture *sc = fsr2_scol;
-        if (sc && r0 != sc && r0->width == sc->width && r0->height == sc->height && fsr2_scene_on()) return true;
+        if (sc && r0 != sc && r0->width == fsr2_scol_w && r0->height == fsr2_scol_h && fsr2_scene_on()) return true;
         if (!(st.color_state[0] & 1) && r0->backend && ((TexBackend *)r0->backend)->presented) return true;
     }
     if (!st.tpool || !st.program) return false;
