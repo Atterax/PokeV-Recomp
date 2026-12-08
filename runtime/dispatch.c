@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "diag.h"
 #include "gamelib.h"
 #include "hle.h"
 
@@ -248,15 +249,57 @@ static const char *host_sym(uint64_t pc, uint64_t *offset) {
     return s ? s : plat_symbol(pc, offset);
 }
 
+// ---- crash diagnostics' view of the guest (runtime/diag.h)
+static bool diag_read64(void *ctx, uint64_t a, uint64_t *out) {
+    (void)ctx;
+    if (a < GUEST_LO || a + 8 > GUEST_HI || (a & 7)) return false;  // (the guest window only, as svcBreak always did)
+    *out = *(const uint64_t *)(uintptr_t)a;
+    return true;
+}
+static bool diag_read32(void *ctx, uint64_t a, uint32_t *out) {
+    (void)ctx;
+    if (a < GUEST_LO || a + 4 > GUEST_HI || (a & 3)) return false;
+    *out = *(const uint32_t *)(uintptr_t)a;
+    return true;
+}
+static bool diag_module(void *ctx, uint64_t a, const char **name, uint64_t *off) {
+    (void)ctx;
+    for (int i = 0; i < g_nmodules; i++)
+        if (a >= g_modules[i].base && a < g_modules[i].base + g_modules[i].size) {
+            *name = g_modules[i].name ? g_modules[i].name : "?";
+            *off = a - g_modules[i].base;
+            return true;
+        }
+    return false;
+}
+static const char *diag_symbol(void *ctx, uint64_t a, uint64_t *off) { (void)ctx; return loader_symbol_covering(a, off); }
+const struct DiagEnv *rt_diag_env(void) {
+    static const DiagEnv env = {diag_read64, diag_read32, diag_module, diag_symbol, NULL};
+    return &env;
+}
+static volatile int g_in_fault;  // rt_fault_report: a signal / exception handler is running (guest stack unreadable at will)
+
 void rt_fatal_trace(void) {
     fprintf(stderr, "host backtrace (guest functions are f_<addr>):\n");
     plat_print_backtrace();
     Cpu *c = kernel_current_cpu();
     if (c) {
-        fprintf(stderr, "guest: sp=%llx lr=%llx\n", c->sp, c->x[30]);
-        for (int i = 0; i < 31; i += 4)
-            fprintf(stderr, "  x%-2d %016llx  x%-2d %016llx  x%-2d %016llx  x%-2d %016llx\n", i, c->x[i], i + 1,
-                    c->x[i + 1], i + 2, c->x[i + 2], i + 3, c->x[i + 3]);
+        char regs[1024], th[320], fr[3072];
+        const DiagEnv *env = (const DiagEnv *)rt_diag_env();
+        uint64_t tid = 0, entry = 0;
+        uint32_t handle = 0, last_cmd = 0;
+        const char *last_svc = NULL;
+        kernel_current_thread_info(&tid, &handle, &entry, &last_svc, &last_cmd);
+        diag_thread_str(th, sizeof th, env, tid, handle, entry, last_svc, last_cmd);
+        diag_regs_str(regs, sizeof regs, c->x, c->sp, 0);
+        fprintf(stderr, "[crash] %s\n%s", th, regs);
+        // (the walk reads guest stack memory: not from a fault handler, where a bad frame pointer would fault again)
+        if (!g_in_fault) {
+            diag_guest_frames(fr, sizeof fr, env, 0, c->x[30], c->x[29], 24);
+            fprintf(stderr, "%s", fr);
+        } else {
+            fprintf(stderr, "  (guest stack walk skipped: crashed in a fault handler)\n");
+        }
     }
     plat_fatal_notice();
     // our crash handler also catches SIGABRT: without this abort() re-entered it forever (a 5 GB log)
@@ -343,6 +386,7 @@ bool rt_fault_watch(uint64_t fa, uint64_t pc) {
 }
 
 void rt_fault_report(const char *what, uint64_t fa, uint64_t pc, uint64_t lr) {
+    g_in_fault = 1;
     rt_crash_fault(what, fa, pc);
     uint64_t po = 0, lo = 0;
     const char *ps = host_sym(pc, &po), *ls = host_sym(lr, &lo);

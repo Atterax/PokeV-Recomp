@@ -4,6 +4,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "diag.h"
 #include "hle.h"
 #include "kernel.h"
 #include "settings.h"
@@ -449,6 +450,17 @@ uint32_t kernel_current_thread_handle(void) { return t_cur ? t_cur->handle : 0; 
 Cpu *kernel_current_cpu(void) { return t_cur ? &t_cur->cpu : NULL; }
 KThread *kernel_current_thread(void) { return t_cur; }
 uint64_t kernel_current_thread_id(void) { return t_cur ? t_cur->id : 0; }
+bool kernel_current_thread_info(uint64_t *id, uint32_t *handle, uint64_t *entry, const char **last_svc, uint32_t *last_cmd) {
+    if (!t_cur) return false;
+    *id = t_cur->id, *handle = t_cur->handle, *entry = t_cur->entry;
+    *last_svc = t_cur->last_ipc_svc, *last_cmd = t_cur->last_ipc_cmd;
+    return true;
+}
+void kernel_note_ipc(const char *svc, uint32_t cmd) {  // (a name copy and a store per request: no lock, the thread's own)
+    if (!t_cur) return;
+    snprintf(t_cur->last_ipc_svc, sizeof t_cur->last_ipc_svc, "%s", svc ? svc : "?");
+    t_cur->last_ipc_cmd = cmd;
+}
 
 // ------------------------------------------------------------------ mutex / condvar (Horizon semantics)
 // Mutex word: owner handle | WAITERS_BIT. Waiting threads sleep on the global cond and are handed ownership.
@@ -1047,12 +1059,20 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         if (x[0] & 0x80000000u) { LOG("[kernel] Break notification %llx\n", x[0]); x[0] = R_OK; break; }
         if (x[2] == 4 && x[1] >= GUEST_LO && x[1] < GUEST_HI) {  // an abort: info is the failed Result (module, description)
             uint32_t rc = LD32(x[1]);  // (no info pointer: reading address 0 crashed here, hiding the abort's own report)
-            LOG("[kernel] abort on result 0x%x (%u-%u)\n", rc, 2000 + (rc & 0x1FF), (rc >> 9) & 0x1FFF);
+            LOG("[kernel] abort on result 0x%x (%u-%u)\n", rc, 2000 + (rc & 0x1FF), (rc >> 9) & 0x1FFF);  // (kept: scripts)
         }
-        {   // the guest's call chain (frame records: [fp] = caller's fp, [fp + 8] = return address)
-            uint64_t fp = c->x[29];
-            for (int i = 0; i < 16 && fp >= GUEST_LO && fp < GUEST_HI && !(fp & 7); i++, fp = LD64(fp))
-                LOG("  guest #%d %llx\n", i, (unsigned long long)LD64(fp + 8));
+        {   // the report (runtime/diag.c): what the break says, which thread, where; then the guest's call chain
+            // (frame records: [fp] = caller's fp, [fp + 8] = return address). Read once, only here.
+            char rep[1536], th[320], fr[3072];
+            const DiagEnv *env = (const DiagEnv *)rt_diag_env();
+            uint64_t tid = 0, entry = 0;
+            uint32_t th_handle = 0, last_cmd = 0;
+            const char *last_svc = NULL;
+            kernel_current_thread_info(&tid, &th_handle, &entry, &last_svc, &last_cmd);
+            diag_break_report(rep, sizeof rep, env, x[0], x[1], x[2], pc, g_am_terminate_result);
+            diag_thread_str(th, sizeof th, env, tid, th_handle, entry, last_svc, last_cmd);
+            diag_guest_frames(fr, sizeof fr, env, pc, c->x[30], c->x[29], 24);
+            LOG("%s[break] %s\n%s", rep, th, fr);
         }
         FATAL("svcBreak(reason=%llx, info=%llx, size=%llx) at %llx\n", x[0], x[1], x[2], pc);
     case 0x27: debug_string(x[0], x[1]); x[0] = R_OK; break;

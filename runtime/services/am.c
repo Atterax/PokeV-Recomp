@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../diag.h"
 #include "../hle.h"
 #include "../ipc.h"
 #include "../settings.h"
@@ -37,7 +38,19 @@ static uint32_t new_event(void) {
     return r;
 }
 
-#define UNHANDLED(iface) LOG("[am] %s cmd %u (unhandled, ok)\n", iface, req->cmd)
+uint32_t g_am_terminate_result = 0xFFFFFFFFu;  // (runtime/diag.h: svcBreak's report quotes it)
+
+// An unimplemented command is answered with success, as always; what changed is the log line (which command is
+// named when it is known, whether it is one that is harmless to skip, which thread) and that a repeating one is
+// logged at its 1st, 10th, 100th and 1000th call instead of every time (runtime/diag.c).
+static void am_unhandled(const char *iface, const IpcReq *req) {
+    uint32_t count;
+    if (!diag_hle_note(iface, req->cmd, &count)) return;
+    char line[256];
+    diag_hle_line(line, sizeof line, iface, req->cmd, diag_am_cmd_kind(iface, req->cmd), kernel_current_thread_id(), count);
+    LOG("[am] %s\n", line);
+}
+#define UNHANDLED(iface) am_unhandled(iface, req)
 
 // The mode the game is told: docked (1080p, performance boost) or handheld (720p, normal). Handheld draws far fewer pixels, which is what
 // a Steam Deck's GPU can carry (docked: ~140 ms of GPU per frame in the city at 1920x1080, 1600 MHz).
@@ -174,6 +187,10 @@ static void application_functions(Service *s, IpcReq *req, IpcResp *resp) {
     case 23: memcpy(resp->data, "1.0.0", 6); resp_size(resp, 0x10); break;
     case 40: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;  // NotifyRunning
     case 130: case 140: resp->copy_handles[resp->ncopy++] = new_event(); break;
+    case 22:  // SetTerminateResult(Result): only recorded (still answered ok, as before), for a later svcBreak's report
+        if (req->data_size >= 4) g_am_terminate_result = IN(uint32_t, 0);
+        UNHANDLED("IApplicationFunctions");
+        break;
     default: UNHANDLED("IApplicationFunctions");
     }
 }

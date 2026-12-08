@@ -1,0 +1,66 @@
+// Crash and service diagnostics: pure formatting, no kernel or platform dependencies (tools/test_diag.c tests it
+// with fake memory and symbols). The callers (runtime/kernel.c svcBreak, runtime/dispatch.c rt_fatal_trace,
+// runtime/services/am.c) gather the facts and log what these produce. Nothing here runs during normal play except
+// diag_hle_note (a small table lookup, once per distinct unhandled command).
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// What the formatter may ask the host. Any member may be NULL: that fact is then reported as unavailable, never guessed.
+typedef struct DiagEnv {
+    bool (*read64)(void *ctx, uint64_t addr, uint64_t *out);   // guest memory (false: not mapped / not readable)
+    bool (*read32)(void *ctx, uint64_t addr, uint32_t *out);
+    // The guest module holding addr ("main", "sdk", ...) and addr's offset in it; false outside every module.
+    bool (*module)(void *ctx, uint64_t addr, const char **name, uint64_t *offset);
+    // The function symbol at or before addr (NULL: none, e.g. a stripped module); offset from its start.
+    const char *(*symbol)(void *ctx, uint64_t addr, uint64_t *offset);
+    void *ctx;
+} DiagEnv;
+
+// "0xcc74 (2116-0102, module 116 desc 102)"; known results add a name: "0x0 (success)", "0xe401 (InvalidHandle)".
+// The 2XXX-YYYY form is the Switch's error code display (2000 + module, description).
+void diag_result_str(char *out, size_t n, uint32_t rc);
+
+// The break reason's kind (svcBreak's x0 & 0xFF, bit 31 = notification only): "Panic", "Assert", "User", ...
+// Unknown kinds say so with their number.
+const char *diag_break_kind(uint64_t reason);
+
+// "main+0x1234 (func+0x10)" / "main+0x1234" (no symbol) / "0x1234 (outside every module)".
+void diag_addr_str(char *out, size_t n, const DiagEnv *env, uint64_t addr);
+
+// The svcBreak report as lines (each ends in \n; the buffer holds all of them): what was asked, what the info block
+// says (an abort's failed Result when it can be read), and a note on what could not be determined. `terminate`:
+// IApplicationFunctions::SetTerminateResult's last value (0xffffffff: never set).
+void diag_break_report(char *out, size_t n, const DiagEnv *env, uint64_t reason, uint64_t info, uint64_t size,
+                       uint64_t pc, uint32_t terminate);
+
+// The guest's call chain by frame records ([fp] = caller's fp, [fp + 8] = return address), at most max_frames
+// ("  guest #0 main+0x1234 ..." per line). pc and lr come first when non-zero. Stops at an unreadable or
+// non-increasing frame; says why when it stops early.
+void diag_guest_frames(char *out, size_t n, const DiagEnv *env, uint64_t pc, uint64_t lr, uint64_t fp, int max_frames);
+
+// "guest: sp=.. lr=.. [pc=..]" then x0..x30, four per line (pc 0: not known, left out).
+void diag_regs_str(char *out, size_t n, const uint64_t x[32], uint64_t sp, uint64_t pc);
+
+// "thread id 7 handle 0xd001 entry main+0x4d0 (name not tracked), last IPC IApplicationFunctions cmd 22".
+// Empty strings / zeroes are reported as unknown.
+void diag_thread_str(char *out, size_t n, const DiagEnv *env, uint64_t id, uint32_t handle, uint64_t entry,
+                     const char *last_svc, uint32_t last_cmd);
+
+// A service command nothing in the runtime implements. IGNORED: on the list of commands known to be harmless to skip
+// (telemetry, recording, crash-report switches); UNHANDLED: not on it (answered with success, as before).
+// FAILED: the runtime answered with an error result.
+typedef enum { DIAG_HLE_IGNORED, DIAG_HLE_UNHANDLED, DIAG_HLE_FAILED } DiagHleKind;
+
+// The command's public name ("SetTerminateResult"), or NULL when it is not known: names are never invented.
+const char *diag_am_cmd_name(const char *iface, uint32_t cmd);
+DiagHleKind diag_am_cmd_kind(const char *iface, uint32_t cmd);
+
+// Count one occurrence of (iface, cmd). Returns true when it should be logged: the first time, then at the 10th,
+// 100th and 1000th (a repeating command must not flood the log); *count is the total so far.
+bool diag_hle_note(const char *iface, uint32_t cmd, uint32_t *count);
+void diag_hle_reset(void);  // (tests)
+
+// "[am] IApplicationFunctions cmd 22 (SetTerminateResult) ignored, answered ok, tid 7, 3 so far" - the line's text, no prefix.
+void diag_hle_line(char *out, size_t n, const char *iface, uint32_t cmd, DiagHleKind kind, uint64_t tid, uint32_t count);

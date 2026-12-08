@@ -227,11 +227,24 @@ void plat_notice(const char *text) {
     else free(copy);
 }
 
+const char *rt_host_fn_name(uint64_t pc, uint64_t *offset);  // runtime/dispatch.c
+
+// Same lines as Linux's: the recompiled guest functions by name (f_<addr>: the system's symbol lookup only knows the
+// executable as a whole - before, macOS logs had raw backtrace_symbols lines and no guest function at all).
 void plat_print_backtrace(void) {
     void *bt[64];
     int n = backtrace(bt, 64);
-    char **syms = backtrace_symbols(bt, n);
-    for (int i = 0; i < n; i++) fprintf(stderr, "  %s\n", syms[i]);
+    for (int i = 0; i < n; i++) {
+        uint64_t pc = (uint64_t)(uintptr_t)bt[i], off = 0;
+        const char *g = rt_host_fn_name(pc, &off);
+        Dl_info di = {0};
+        if (g) fprintf(stderr, "  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, g, (unsigned long long)off);
+        else if (dladdr(bt[i], &di) && di.dli_sname)
+            fprintf(stderr, "  #%-2d %016llx %s+%llx (%s)\n", i, (unsigned long long)pc, di.dli_sname,
+                    (unsigned long long)(pc - (uint64_t)(uintptr_t)di.dli_saddr),
+                    di.dli_fname ? (strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname) : "?");
+        else fprintf(stderr, "  #%-2d %016llx (no symbol)\n", i, (unsigned long long)pc);
+    }
 }
 
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
