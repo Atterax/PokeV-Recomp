@@ -23,6 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../diag.h"
 #include "../paths.h"
 #include "../platform.h"
 #include "posix_log.h"
@@ -227,11 +228,35 @@ void plat_notice(const char *text) {
     else free(copy);
 }
 
+const char *rt_host_fn_name(uint64_t pc, uint64_t *offset);  // runtime/dispatch.c
+const void *rt_game_code_sample(void);                       // runtime/dispatch.c
+
+// The system's symbol for a host frame, and a recompiled guest function's name (f_<addr>) only for a frame in the image
+// that holds the game code - the game is a separate library (lasgame.dylib, runtime/gamelib.c: dlopen), so "the
+// executable's image" (what this used to compare with) never matched it. The game image is found by asking dladdr
+// about one of the game's own functions; a frame of any other image (the runtime, a system library) is never named as
+// a guest function (runtime/diag.c diag_frame_kind: an unknown base never matches). NOT compiled or run on macOS at
+// the time of writing the logic: CI's macOS job builds it, nothing runs it.
 void plat_print_backtrace(void) {
     void *bt[64];
     int n = backtrace(bt, 64);
-    char **syms = backtrace_symbols(bt, n);
-    for (int i = 0; i < n; i++) fprintf(stderr, "  %s\n", syms[i]);
+    Dl_info game = {0};
+    const void *sample = rt_game_code_sample();
+    if (!sample || !dladdr(sample, &game)) game.dli_fbase = NULL;
+    for (int i = 0; i < n; i++) {
+        uint64_t pc = (uint64_t)(uintptr_t)bt[i], off = 0;
+        Dl_info di = {0};
+        if (!dladdr(bt[i], &di)) memset(&di, 0, sizeof di);
+        DiagFrameKind kind = diag_frame_kind((uint64_t)(uintptr_t)di.dli_fbase, (uint64_t)(uintptr_t)game.dli_fbase,
+                                             di.dli_sname != NULL);
+        const char *s = NULL;
+        if (kind == DIAG_FRAME_GAME) s = rt_host_fn_name(pc, &off);  // (NULL: not inside a function of the table)
+        if (!s && di.dli_sname && kind != DIAG_FRAME_GAME) { s = di.dli_sname; off = pc - (uint64_t)(uintptr_t)di.dli_saddr; }
+        const char *mod = di.dli_fname ? (strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname) : "?";
+        uint64_t moff = pc - (uint64_t)(uintptr_t)di.dli_fbase;
+        if (s) fprintf(stderr, "  #%-2d %016llx %s+%llx (%s)\n", i, (unsigned long long)pc, s, (unsigned long long)off, mod);
+        else fprintf(stderr, "  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, mod, (unsigned long long)moff);
+    }
 }
 
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
@@ -311,3 +336,20 @@ int plat_rename(const char *from, const char *to) {
 bool plat_onedrive_synced(const char *dir) { (void)dir; return false; }
 
 bool plat_window_screen_hash(void *hwnd, uint32_t *out) { (void)hwnd, (void)out; return false; }  // (Windows only)
+
+// (the "[pc]" log line's busiest threads: Windows only)
+int plat_threads_cpu(PlatThreadCpu *out, int max) { (void)out, (void)max; return 0; }
+void plat_thread_name(const char *name) { (void)name; }
+uint32_t plat_thread_id(void) { return 0; }
+void *plat_thread_open(uint32_t tid) { (void)tid; return NULL; }
+uint64_t plat_thread_open_cpu_ns(void *h) { (void)h; return 0; }
+void plat_thread_close(void *h) { (void)h; }
+bool plat_self_read(uint64_t a, void *to, size_t n, size_t *got) {
+    mach_vm_size_t r = 0;
+    kern_return_t kr = mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)a, (mach_vm_size_t)n,
+                                              (mach_vm_address_t)(uintptr_t)to, &r);
+    if (got) *got = (size_t)r;
+    return kr == KERN_SUCCESS && r == n;
+}
+bool plat_profile_focus(double dur, const char *path) { (void)dur, (void)path; return false; }
+bool plat_profile_threads(double dur, const uint32_t *tids, const char *const *labels, int n, const char *path) { (void)dur, (void)tids, (void)labels, (void)n, (void)path; return false; }

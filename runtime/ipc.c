@@ -17,8 +17,13 @@ __attribute__((section(".svc$z"), used)) static const ServiceDef __stop_services
 #endif
 
 static void stub_handler(Service *s, IpcReq *req, IpcResp *resp) {
-    LOG("[ipc] STUB %s cmd %u (in %u bytes, x%d a%d b%d c%d) -> ok\n", s->name, req->cmd, req->data_size, req->nx,
-        req->na, req->nb, req->nc);
+    if (ENV("LARECOMP_NET_TRACE")) {
+        LOG("[ipc-trace] STUB %s cmd %u (in %u bytes, x%d a%d b%d c%d, pid %llu)\n", s->name, req->cmd,
+            req->data_size, req->nx, req->na, req->nb, req->nc, (unsigned long long)req->pid);
+    } else {
+        LOG("[ipc] STUB %s cmd %u (in %u bytes, x%d a%d b%d c%d) -> ok\n", s->name, req->cmd, req->data_size, req->nx,
+            req->na, req->nb, req->nc);
+    }
     resp->result = 0;
     resp_size(resp, 0x40);  // zeroed outputs
 }
@@ -90,6 +95,7 @@ static int tipc_request(KSession *sess, uint32_t *msg, IpcReq *req, const uint32
     req->cmd = req->type - 16;
     req->data = (const uint8_t *)raw;
     req->data_size = raw_words * 4;
+    kernel_note_ipc(sess->svc->name, req->cmd);  // (crash reports: the thread's last request)
     sess->svc->handler(sess->svc, req, &resp);
     for (int i = 0; i < resp.nobjects; i++) resp.move_handles[resp.nmove++] = session_new(resp.objects[i]);
     uint32_t type = req->type;
@@ -199,10 +205,22 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
             target = req.domain_obj < 256 ? sess->domain->objs[req.domain_obj] : NULL;
             if (!target) { LOG("[ipc] domain object %u missing\n", req.domain_obj); return 0xE401; }
         }
+        kernel_note_ipc(target->name, req.cmd);
+        // objects passed in (PushInData's IStorage...): a domain's by id, otherwise moved sessions
+        if (sess->domain) {
+            for (int i = 0; i < req.ndomain_in && i < 8; i++)
+                req.in_objs[req.nin_objs++] = req.domain_in_objs[i] < 256 ? sess->domain->objs[req.domain_in_objs[i]] : NULL;
+        } else {
+            for (int i = 0; i < req.nmove && i < 8; i++) {
+                KObject *o = handle_get(req.move_handles[i]);
+                req.in_objs[req.nin_objs++] = o && o->type == KOBJ_SESSION ? ((KSession *)o)->svc : NULL;
+            }
+        }
         target->handler(target, &req, &resp);
     } else if (req.type == 5 || req.type == 7) {  // control
         req.cmd = *(uint32_t *)(payload + 8);
         LOG("[ipc] control %u on %s (handle %x)\n", req.cmd, sess->svc->name, handle);
+        kernel_note_ipc("(control)", req.cmd);  // (not the service's own command: named so a report can't mistake it for one)
         switch (req.cmd) {
         case 0:  // ConvertCurrentObjectToDomain
             sess->domain = calloc(1, sizeof(Domain));

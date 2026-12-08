@@ -175,7 +175,7 @@ void rq_watch(const char *what, uint64_t arg) {
 // Wait on cv while !ready(arg); guest: give up while the kernel stops the threads. Caller holds the lock. A wait of
 // 2 s and more is logged with the queue's state (a stuck render thread shows up instead of a silent hang).
 static void wait_until(pthread_cond_t *cv, bool (*ready)(uint64_t), uint64_t arg, bool guest, const char *what) {
-    uint64_t t0 = 0;
+    uint64_t t0 = 0, w0 = guest ? plat_now_ns() : 0;  // (w0: a game thread's wait, for the "[pc]" line - kernel.h KW_RENDER)
     bool warned = false;
     bool noted = what && !ready(arg);
     if (noted) rq_watch(what, arg);
@@ -199,6 +199,7 @@ static void wait_until(pthread_cond_t *cv, bool (*ready)(uint64_t), uint64_t arg
         }
     }
     if (noted) rq_watch(NULL, 0);
+    if (guest) { extern void kernel_note_wait(int kind, uint64_t ns); kernel_note_wait(5 /* KW_RENDER */, plat_now_ns() - w0); }
 }
 
 static bool has_room(uint64_t a) { (void)a; return q_enq - q_done < RQ_CAP; }
@@ -254,6 +255,7 @@ static uint64_t enqueue(const Item *it, const uint64_t *fences, int nfences) {
 }
 
 static void *run(void *arg) {
+    { extern void plat_thread_name(const char *); plat_thread_name("render"); }  // (the "[pc]" log line's busiest threads)
     (void)arg;
     plat_thread_guest(44);  // (the game's GPU thread's class: performance cores on a Mac)
     plat_thread_perf_core(PLAT_PERF_RENDER);

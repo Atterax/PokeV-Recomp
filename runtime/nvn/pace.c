@@ -117,6 +117,7 @@ static void hold_cadence(bool held) {
             plat_sleep_until_ns(at > now + 100000ull ? at : now + 100000ull);
         }
         g_blocked_ns += plat_now_ns() - t0;
+        { extern void kernel_note_wait(int kind, uint64_t ns); kernel_note_wait(6 /* KW_PACE */, plat_now_ns() - t0); }
     }
     v_exit = __atomic_load_n(&g_vsync_count, __ATOMIC_ACQUIRE);
 }

@@ -4,6 +4,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "diag.h"
 #include "hle.h"
 #include "kernel.h"
 #include "settings.h"
@@ -356,6 +357,7 @@ void rt_unwind_point(void) {
 static void *thread_main(void *arg) {
     KThread *t = arg;
     t_cur = t;
+    t->host_tid = plat_thread_id();
     plat_thread_guest(t->prio);
     if (t->is_main) plat_thread_perf_core(PLAT_PERF_GAME);  // (the game's frame runs here)
     crash_handler_install();
@@ -447,8 +449,39 @@ int kernel_live_threads(void) {  // (the "[mem]" log line: guest threads started
 
 uint32_t kernel_current_thread_handle(void) { return t_cur ? t_cur->handle : 0; }
 Cpu *kernel_current_cpu(void) { return t_cur ? &t_cur->cpu : NULL; }
+Cpu *kernel_diag_cpu(bool *trusted) {
+    *trusted = false;
+    if (!t_cur) return NULL;
+    Cpu *c = t_cur->run_cpu ? t_cur->run_cpu : &t_cur->cpu;
+    *trusted = c->thread == t_cur;  // (fiber.c copies the thread's identity into a fiber's Cpu at every switch)
+    return c;
+}
+void kernel_note_run_cpu(Cpu *c) { if (t_cur) t_cur->run_cpu = c; }
 KThread *kernel_current_thread(void) { return t_cur; }
 uint64_t kernel_current_thread_id(void) { return t_cur ? t_cur->id : 0; }
+// The thread's own record: only it writes last_ipc_*, and it is the one reporting (a crash on this thread), so no lock.
+// The name is copied out bounded and terminated: a signal that interrupted kernel_note_ipc's copy leaves a mix of the
+// old and new name (documented limit), never an unterminated string.
+bool kernel_current_thread_info(uint64_t *id, uint32_t *handle, uint64_t *entry, char *last_svc, size_t last_svc_n,
+                                uint32_t *last_cmd) {
+    if (!t_cur) return false;
+    *id = t_cur->id, *handle = t_cur->handle, *entry = t_cur->entry;
+    size_t i = 0;
+    for (; last_svc_n && i + 1 < last_svc_n && i < sizeof t_cur->last_ipc_svc && t_cur->last_ipc_svc[i]; i++)
+        last_svc[i] = t_cur->last_ipc_svc[i];
+    if (last_svc_n) last_svc[i] = 0;
+    *last_cmd = t_cur->last_ipc_cmd;
+    return true;
+}
+void kernel_note_ipc(const char *svc, uint32_t cmd) {  // (per request: a bounded copy of <= 31 bytes and a store, no lock)
+    if (!t_cur) return;
+    char *d = t_cur->last_ipc_svc;
+    if (!svc) svc = "?";
+    size_t i = 0;
+    for (; i < sizeof t_cur->last_ipc_svc - 1 && svc[i]; i++) d[i] = svc[i];
+    d[i] = 0;  // (always terminated, also for a reader interrupting this thread inside the copy)
+    t_cur->last_ipc_cmd = cmd;
+}
 
 // ------------------------------------------------------------------ mutex / condvar (Horizon semantics)
 // Mutex word: owner handle | WAITERS_BIT. Waiting threads sleep on the global cond and are handed ownership.
@@ -523,11 +556,16 @@ static void init_kwait_spin(void) {
     g_kwait_spin_ns = us > 0 ? us * 1000L : 0L;
 }
 
+_Static_assert(KW_RENDER == 5 && KW_PACE == 6, "rqueue.c / pace.c pass these as numbers");
+void kernel_note_wait(int kind, uint64_t ns) {
+    if (t_cur && kind >= 0 && kind < KW_N) t_cur->wait_ns[kind] += ns;
+}
 static uint32_t block_current(int64_t timeout_ns) {
     KThread *t = t_cur;
     struct timespec ts;
     if (timeout_ns >= 0) deadline(&ts, timeout_ns);
     t->wait_since = plat_now_ns();
+    int wk = t->wait_kind == WAIT_MUTEX ? KW_LOCK : t->wait_kind == WAIT_CONDVAR ? KW_CONDVAR : KW_ADDRESS;  // ("[pc]")
     waitlist_add(t);
     // A short spin before sleeping. The wait is already on the list - a waker clears wait_kind under g_klock exactly as
     // for a sleeper (the condition signal then finds nobody, harmless) - so only the sleep is put off. Waking a thread
@@ -562,6 +600,7 @@ static uint32_t block_current(int64_t timeout_ns) {
         }
     }
     waitlist_remove(t);
+    t->wait_ns[wk] += plat_now_ns() - t->wait_since;  // (spin included: blocked all the same)
     return t->wait_result;
 }
 
@@ -790,6 +829,7 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
         t->snext = g_syncwaiters;
         g_syncwaiters = t;
         bool ok = kwait(timeout < 0 ? -1 : timeout, &ts);
+        t->wait_ns[KW_HANDLES] += plat_now_ns() - t->wait_since;
         for (KThread **p = &g_syncwaiters; *p; p = &(*p)->snext)
             if (*p == t) { *p = t->snext; break; }
         t->in_sync_wait = false;
@@ -854,6 +894,29 @@ static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc) {
             }
         }
         return;
+    }
+    // [tls-wait] (LARECOMP_NET_TLS_TRACE=1): a wait of 50 ms or more - sleep, WaitSynchronization, mutex, condvar,
+    // address arbiter - on a thread that has sent or read on a TLS stream (bsd.c's [tls-time] number), with the guest
+    // return address and the result. For the ~10 s between the server's last handshake flight and the client's
+    // ClientKeyExchange: [tls-time] shows the thread is not in poll then (timeout 0, 0 ms), so where is it? Only
+    // those threads, and only long waits: a few lines a connection. (The svc's numbers only: no socket data.)
+    static int tls_wait = -1;
+    if (tls_wait < 0) { const char *e = getenv("LARECOMP_NET_TLS_TRACE"); tls_wait = e && *e && strcmp(e, "0"); }
+    if (tls_wait && (imm == 0x0b || imm == 0x18 || imm == 0x1a || imm == 0x1c || imm == 0x34)) {
+        extern int bsd_tls_thread_tag(void);
+        int tag = bsd_tls_thread_tag();
+        if (tag) {
+            uint64_t lr = c->x[30], t0 = plat_now_ns();
+            int64_t timeout = imm == 0x0b ? (int64_t)c->x[0] : imm == 0x18 || imm == 0x1c ? (int64_t)c->x[3]
+                              : imm == 0x34 ? (int64_t)c->x[3] : -1;
+            svc_impl(c, imm, pc);
+            uint64_t ms = (plat_now_ns() - t0) / 1000000;
+            if (ms >= 50)
+                LOG("[tls-wait] thread %d svc %02x waited %llu ms (timeout %lld ms) -> 0x%x, from %llx\n", tag, imm,
+                    (unsigned long long)ms, (long long)(timeout < 0 ? -1 : timeout / 1000000), (unsigned)c->x[0],
+                    (unsigned long long)lr);
+            return;
+        }
     }
     if (trace_svc < 0) trace_svc = getenv("LARECOMP_TRACE_SVC") != NULL;
     if (!trace_svc) return svc_impl(c, imm, pc);
@@ -925,6 +988,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
             struct timespec ts = {(time_t)(d / 1000000000), (long)(d % 1000000000)};
             nanosleep(&ts, NULL);
             g_blocked_ns += plat_now_ns() - now;
+            kernel_note_wait(KW_SLEEP, plat_now_ns() - now);
         }
         break;
     }
@@ -1045,14 +1109,30 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     }
     case 0x26:  // Break
         if (x[0] & 0x80000000u) { LOG("[kernel] Break notification %llx\n", x[0]); x[0] = R_OK; break; }
-        if (x[2] == 4 && x[1] >= GUEST_LO && x[1] < GUEST_HI) {  // an abort: info is the failed Result (module, description)
-            uint32_t rc = LD32(x[1]);  // (no info pointer: reading address 0 crashed here, hiding the abort's own report)
-            LOG("[kernel] abort on result 0x%x (%u-%u)\n", rc, 2000 + (rc & 0x1FF), (rc >> 9) & 0x1FFF);
+        if (x[2] == 4 && x[1]) {  // an abort: info is the failed Result (module, description)
+            // (read through the checked helper: the whole 4 bytes must be inside the guest window and aligned - a plain
+            // LD32 at the window's last bytes read past it. No info pointer: reading address 0 crashed here, hiding the
+            // abort's own report)
+            uint32_t rc;
+            const DiagEnv *ienv = (const DiagEnv *)rt_diag_env();
+            if (ienv->read32(ienv->ctx, x[1], &rc))
+                LOG("[kernel] abort on result 0x%x (%u-%u)\n", rc, 2000 + (rc & 0x1FF), (rc >> 9) & 0x1FFF);  // (kept: scripts)
+            else
+                LOG("[kernel] abort info at %llx could not be read\n", (unsigned long long)x[1]);
         }
-        {   // the guest's call chain (frame records: [fp] = caller's fp, [fp + 8] = return address)
-            uint64_t fp = c->x[29];
-            for (int i = 0; i < 16 && fp >= GUEST_LO && fp < GUEST_HI && !(fp & 7); i++, fp = LD64(fp))
-                LOG("  guest #%d %llx\n", i, (unsigned long long)LD64(fp + 8));
+        {   // the report (runtime/diag.c): what the break says, which thread, where; then the guest's call chain
+            // (frame records: [fp] = caller's fp, [fp + 8] = return address). Read once, only here.
+            char rep[1536], th[320], fr[3072];
+            const DiagEnv *env = (const DiagEnv *)rt_diag_env();
+            uint64_t tid = 0, entry = 0;
+            uint32_t th_handle = 0, last_cmd = 0;
+            char last_svc[32] = "";
+            kernel_current_thread_info(&tid, &th_handle, &entry, last_svc, sizeof last_svc, &last_cmd);
+            diag_break_report(rep, sizeof rep, env, x[0], x[1], x[2], pc,
+                              __atomic_load_n(&g_am_terminate_result, __ATOMIC_RELAXED));
+            diag_thread_str(th, sizeof th, env, tid, th_handle, entry, last_svc, last_cmd);
+            diag_guest_frames(fr, sizeof fr, env, pc, c->x[30], c->x[29], 24);
+            LOG("%s[break] %s\n%s", rep, th, fr);
         }
         FATAL("svcBreak(reason=%llx, info=%llx, size=%llx) at %llx\n", x[0], x[1], x[2], pc);
     case 0x27: debug_string(x[0], x[1]); x[0] = R_OK; break;
@@ -1362,4 +1442,49 @@ KSharedMem *kernel_create_shared_memory(uint64_t size, void (*on_map)(KSharedMem
     s->on_map = on_map;
     *handle = kernel_new_handle(&s->obj);
     return s;
+}
+
+// (the "[pc]" log line's busiest threads) A game thread's label from its host thread id: "game <the game's name for
+// it>" - nn::os keeps the thread's ThreadType at TLS + 0x1f8, and its name there (below), each read through
+// plat_self_read, which can't fault whatever the game unmapped meanwhile (and takes no lock of ours: only g_klock, to
+// find the thread) - or "game <entry point>" when no name turns up there. false: not a game thread.
+static void thread_name_copy(char name[33], const unsigned char *p) {  // (a C string of 1-31 printable characters, or "")
+    int i = 0;
+    while (i < 32 && p[i] >= 0x20 && p[i] < 0x7f) name[i] = (char)p[i], i++;
+    name[i < 32 && p[i] == 0 ? i : 0] = 0;
+    if (i == 32) name[0] = 0;
+}
+bool kernel_thread_label(uint32_t tid, char *out, size_t n) {
+    uint64_t tlr = 0, entry = 0;
+    bool found = false, is_main = false;
+    klock();
+    for (KThread *t = g_threads; t && !found; t = t->anext)
+        if (t->started && !t->finished && t->host_tid == tid) tlr = t->tlr, entry = t->entry, is_main = t->is_main, found = true;
+    pthread_mutex_unlock(&g_klock);
+    if (!found) return false;
+    char name[33] = "";
+    unsigned char raw[32];
+    uint64_t tt = 0;
+    if (tlr && !plat_self_read(tlr + 0x1f8, &tt, 8, NULL)) tt = 0;
+    // (the name's pointer: +0x1a0 in this SDK's ThreadType - version 0; +0x1a8 in version 1; the name's own buffer
+    // at +0x180 if neither holds one - seen in Scarlet / Violet 4.0.0: MainThread, JobThread1...)
+    static const int at[] = {0x1a0, 0x1a8};
+    for (int k = 0; k < 2 && !name[0] && tt; k++) {
+        uint64_t np = 0;
+        if (plat_self_read(tt + at[k], &np, 8, NULL) && np && plat_self_read(np, raw, sizeof raw, NULL)) thread_name_copy(name, raw);
+    }
+    if (!name[0] && tt && plat_self_read(tt + 0x180, raw, sizeof raw, NULL)) thread_name_copy(name, raw);
+    if (name[0]) snprintf(out, n, "game %s", name);
+    else snprintf(out, n, "game %s%llx", is_main ? "main " : "", (unsigned long long)entry);
+    return true;
+}
+
+// (the "[pc]" log line) a game thread's time blocked so far, by kind (KW_*), from its host thread id. false: not one.
+bool kernel_thread_waits(uint32_t tid, uint64_t out[KW_N]) {
+    bool found = false;
+    klock();
+    for (KThread *t = g_threads; t && !found; t = t->anext)
+        if (t->started && !t->finished && t->host_tid == tid) memcpy(out, t->wait_ns, sizeof t->wait_ns), found = true;
+    pthread_mutex_unlock(&g_klock);
+    return found;
 }

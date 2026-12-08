@@ -24,6 +24,8 @@
 #include "../romfs_build.h"
 #include "../input_bind.h"
 #include "../xbox_attack_layout.h"
+#include "nextendo_grpc_roots.h"
+#include "net_common.h"
 
 #ifndef O_BINARY
 #define O_BINARY 0
@@ -263,7 +265,7 @@ static void rom_dir_path(const uint8_t *dmeta, uint32_t dsize, uint32_t dir, cha
 // Pokémon Z-A keeps its files in packs (arc/data.trpfs) listed by arc/data.trpfd, and reads a file from the RomFS
 // only when the list doesn't have it: so the game's data.trpfd is served without the layered files' entries
 // (trpfd_unlist). A mod's own data.trpfd is never used (it's made for the mod's game version).
-static char layer_root[17][1100];  // seed + optional Xbox presentation + 15 user mods
+static char layer_root[18][1100];  // seed + optional Xbox presentation + Nextendo gRPC roots + 15 user mods
 static int nlayers = -1;
 static bool trinity;  // the RomFS has arc/data.trpfd
 static uint8_t *xbox_arc;
@@ -339,6 +341,9 @@ static void layer_init(void) {
     if (xbox_layer_prepare()) strlcpy(layer_root[nlayers++], XBOX_ATTACK_ROOT, sizeof *layer_root);
     const char *seed = rando_seed_dir();
     if (seed) snprintf(layer_root[nlayers++], sizeof *layer_root, "%s/romfs", seed);
+    // npln-reference only: network-config's CA as data:/pokev_nextendo/grpc_roots.pem (nextendo_grpc_roots.c; a
+    // path of its own, so it shadows nothing). Off: no layer, and an earlier run's file is removed.
+    if (ngr_prepare_layer(NULL, layer_root[nlayers], sizeof *layer_root)) nlayers++;
     DIR *d = opendir("mods");
     if (!d) return;
     char names[15][256];
@@ -866,6 +871,12 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
             if (path && path != last) {
                 last = path;
                 if (getenv("LARECOMP_LOG_FILES")) LOG("[fs] read %s\n", path);
+                // npln-reference: proof that gRPC really opened the CA it was offered (getenv answered is not
+                // proof of it) - the read's size only, never the PEM
+                if (net_trace_enabled() && strlen(path) >= strlen(NGR_REL_PATH) &&
+                    !strcmp(path + strlen(path) - strlen(NGR_REL_PATH), NGR_REL_PATH))
+                    LOG("[nextendo-exp] gRPC roots: the game read the CA file from its RomFS (%llu bytes)\n",
+                        (unsigned long long)size);
                 romfs_file_read_hook(path);
             }
         }
@@ -897,6 +908,89 @@ static void plain_storage(Service *s, IpcReq *req, IpcResp *resp) {
     case 4: OUT(uint64_t, 0) = st->size; resp_size(resp, 8); break;  // GetSize
     default: LOG("[fs] IStorage(aoc) cmd %u (ok)\n", req->cmd);
     }
+}
+
+// Read-only in-memory IStorage (backed by a static/singleton immutable buffer such as the synthetic NgWord2 RomFS).
+typedef struct {
+    const uint8_t *data;
+    uint64_t size;
+} MemStorage;
+
+static void mem_storage_close(Service *s) {
+    free(s->state);
+    s->state = NULL;
+}
+
+static void mem_storage(Service *s, IpcReq *req, IpcResp *resp) {
+    MemStorage *st = s->state;
+    switch (req->cmd) {
+    case 0: {  // Read(offset, size) -> B buffer
+        uint64_t off = IN(uint64_t, 0), size = IN(uint64_t, 8);
+        IpcBuf *b = out_buf(req, 0);
+        if (!b) { resp->result = MAKE_RESULT(2, 6001); break; }
+        if (size > b->size) size = b->size;
+        uint8_t *dst = (uint8_t *)(uintptr_t)b->addr;
+        if (!st || !st->data || off >= st->size) {
+            memset(dst, 0, (size_t)size);
+            break;
+        }
+        uint64_t avail = st->size - off;
+        uint64_t n = size < avail ? size : avail;
+        memcpy(dst, st->data + off, (size_t)n);
+        if (n < size) memset(dst + n, 0, (size_t)(size - n));
+        break;
+    }
+    case 4: OUT(uint64_t, 0) = st ? st->size : 0; resp_size(resp, 8); break;  // GetSize
+    default: LOG("[fs] IStorage(mem) cmd %u (ok)\n", req->cmd);
+    }
+}
+
+// Synthetic NgWord2 (System Data Archive 0100000000000823) RomFS for nn::ngc::ProfanityFilter:
+// version.dat (4-byte BE uint32 = 1) + 51 empty Aho-Corasick automata (gzip-compressed 195 zero bytes, shared block).
+// Metadata tables are 2616 bytes (0xa38), well under nn::ngc::ContentsReader::MountContents's 0x2000 cache limit.
+#define NGWORD2_DATA_ID 0x0100000000000823ULL
+#define NCM_STORAGE_BUILTIN_SYSTEM 3u
+static pthread_mutex_t g_ngword2_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_ngword2_img;
+static uint64_t g_ngword2_size;
+static uint64_t g_ngword2_cache_size;
+
+static bool ngword2_romfs_get(const uint8_t **out_buf, uint64_t *out_size, uint64_t *out_cache_size) {
+    pthread_mutex_lock(&g_ngword2_lock);
+    if (!g_ngword2_img) {
+        static const uint8_t k_version_dat[4] = {0x00, 0x00, 0x00, 0x01};
+        // RFC 1952 gzip stream decompressing to 195 zero bytes (CRC32 = 0xacda1ba2, ISIZE = 195 = 0x000000c3).
+        static const uint8_t k_empty_ac_gz[24] = {
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0xff, 0x63, 0x60, 0x18, 0xf2, 0x00, 0x00,
+            0xa2, 0x1b, 0xda, 0xac, 0xc3, 0x00, 0x00, 0x00,
+        };
+        static const char *const k_suffixes[3] = {"not_b_nx", "b1_nx", "b2_nx"};
+        char names[51][32];
+        RomfsMemFile files[52];
+        int n = 0;
+        files[n++] = (RomfsMemFile){"version.dat", k_version_dat, sizeof k_version_dat};
+        for (int t = 0; t < 3; t++) {
+            snprintf(names[n - 1], sizeof names[n - 1], "ac_common_%s", k_suffixes[t]);
+            files[n] = (RomfsMemFile){names[n - 1], k_empty_ac_gz, sizeof k_empty_ac_gz};
+            n++;
+            for (int i = 0; i < 16; i++) {
+                snprintf(names[n - 1], sizeof names[n - 1], "ac_%d_%s", i, k_suffixes[t]);
+                files[n] = (RomfsMemFile){names[n - 1], k_empty_ac_gz, sizeof k_empty_ac_gz};
+                n++;
+            }
+        }
+        g_ngword2_img = romfs_build_flat_mem(files, n, &g_ngword2_size, &g_ngword2_cache_size);
+    }
+    const uint8_t *buf = g_ngword2_img;
+    uint64_t size = g_ngword2_size;
+    uint64_t cache = g_ngword2_cache_size;
+    pthread_mutex_unlock(&g_ngword2_lock);
+    if (!buf || !size) return false;
+    *out_buf = buf;
+    *out_size = size;
+    if (out_cache_size) *out_cache_size = cache;
+    return true;
 }
 
 static Service *open_romfs_storage(void) {
@@ -1525,26 +1619,56 @@ SERVICE("fsp-srv", fsp_srv) {
         break;
     }
     case 200: ipc_return_object(resp, open_romfs_storage()); break;  // OpenDataStorageByCurrentProcess
-    case 202: {  // OpenDataStorageByDataId: add-on content (the game root's aoc/<id>.bin, services/misc.c), no system data
+    case 202: {  // OpenDataStorageByDataId(StorageId storage_id, u64 data_id)
+        uint8_t storage_id = IN(uint8_t, 0);
         uint64_t id = IN(uint64_t, 8);
         char path[1100];
-        snprintf(path, sizeof path, "%s", g_romfs_dir);
-        char *slash = strrchr(path, '/');
-        snprintf(slash ? slash + 1 : path, sizeof path - (slash ? (size_t)(slash + 1 - path) : 0), "aoc/%016llx.bin",
-                 (unsigned long long)id);
-        int fd = open(path, O_RDONLY | O_BINARY);
+        int fd = -1;
+        if (storage_id == NCM_STORAGE_BUILTIN_SYSTEM) {
+            // Prefer real user-provided System Data Archive when present (systemdata/<id>.bin, then aoc/<id>.bin).
+            snprintf(path, sizeof path, "%s", g_romfs_dir);
+            char *slash = strrchr(path, '/');
+            snprintf(slash ? slash + 1 : path, sizeof path - (slash ? (size_t)(slash + 1 - path) : 0),
+                     "systemdata/%016llx.bin", (unsigned long long)id);
+            fd = open(path, O_RDONLY | O_BINARY);
+        }
         if (fd < 0) {
-            LOG("[fs] OpenDataStorageByDataId %llx (not available)\n", (unsigned long long)id);
-            resp->result = MAKE_RESULT(2, 1001);
+            snprintf(path, sizeof path, "%s", g_romfs_dir);
+            char *slash = strrchr(path, '/');
+            snprintf(slash ? slash + 1 : path, sizeof path - (slash ? (size_t)(slash + 1 - path) : 0),
+                     "aoc/%016llx.bin", (unsigned long long)id);
+            fd = open(path, O_RDONLY | O_BINARY);
+        }
+        if (fd >= 0) {
+            Storage *st = calloc(1, sizeof *st);
+            st->fd = fd;
+            struct stat sb;
+            fstat(fd, &sb);
+            st->size = sb.st_size;
+            LOG("[fs] %s %016llx (storage_id=%u): %s\n",
+                storage_id == NCM_STORAGE_BUILTIN_SYSTEM ? "system data" : "add-on content",
+                (unsigned long long)id, storage_id, path);
+            ipc_return_object(resp, service_new("IStorage(aoc)", plain_storage, st));
             break;
         }
-        Storage *st = calloc(1, sizeof *st);
-        st->fd = fd;
-        struct stat sb;
-        fstat(fd, &sb);
-        st->size = sb.st_size;
-        LOG("[fs] add-on content %016llx: %s\n", (unsigned long long)id, path);
-        ipc_return_object(resp, service_new("IStorage(aoc)", plain_storage, st));
+        if (storage_id == NCM_STORAGE_BUILTIN_SYSTEM && id == NGWORD2_DATA_ID) {
+            const uint8_t *buf = NULL;
+            uint64_t size = 0, cache = 0;
+            if (ngword2_romfs_get(&buf, &size, &cache)) {
+                MemStorage *ms = calloc(1, sizeof *ms);
+                ms->data = buf;
+                ms->size = size;
+                Service *svc = service_new("IStorage(ngword2)", mem_storage, ms);
+                svc->on_close = mem_storage_close;
+                LOG("[fs] OpenDataStorageByDataId %016llx (synthetic NgWord2 RomFS, %llu bytes, cache %llu bytes)\n",
+                    (unsigned long long)id, (unsigned long long)size, (unsigned long long)cache);
+                ipc_return_object(resp, svc);
+                break;
+            }
+        }
+        LOG("[fs] OpenDataStorageByDataId %llx (storage_id=%u, not available)\n",
+            (unsigned long long)id, storage_id);
+        resp->result = MAKE_RESULT(2, 1001);
         break;
     }
     case 1005: OUT(uint32_t, 0) = 0; resp_size(resp, 4); break;  // GetGlobalAccessLogMode

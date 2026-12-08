@@ -145,35 +145,7 @@ static void bt_service(Service *s, IpcReq *req, IpcResp *resp) {
 }
 SERVICE("bt", bt) { bt_service(s, req, resp); }
 
-// ------------------------------------------------------------------ bcat:u / bcat:s / bcat:a / bcat:m
-// Background content delivery and in-game distribution events (Mystery Gift, Tera Raid events):
-static void bcat_general(Service *s, IpcReq *req, IpcResp *resp) {
-    (void)s;
-    resp->result = 0;
-    resp->copy_handles[resp->ncopy++] = new_event_handle();
-    OUT(uint8_t, 0) = 1;
-    OUT(uint32_t, 0) = 1;
-    resp_size(resp, 4);
-    LOG("[bcat] IServiceForGeneral cmd %u (ok)\n", req->cmd);
-}
-
-static void bcat_service(Service *s, IpcReq *req, IpcResp *resp) {
-    (void)s;
-    resp->result = 0;
-    switch (req->cmd) {
-    case 0: case 1: case 2:
-        ipc_return_object(resp, service_new("IServiceForGeneral", bcat_general, NULL));
-        break;
-    default:
-        LOG("[bcat] %s cmd %u (ok)\n", s->name, req->cmd);
-        resp_size(resp, 0x10);
-        break;
-    }
-}
-SERVICE("bcat:u", bcat_u) { bcat_service(s, req, resp); }
-SERVICE("bcat:s", bcat_s) { bcat_service(s, req, resp); }
-SERVICE("bcat:a", bcat_a) { bcat_service(s, req, resp); }
-SERVICE("bcat:m", bcat_m) { bcat_service(s, req, resp); }
+// bcat:u / bcat:s / bcat:a / bcat:m moved to runtime/services/bcat.c (local manifest-validated delivery cache).
 
 // ------------------------------------------------------------------ ectx:aw / ectx:r
 static void ectx_context(Service *s, IpcReq *req, IpcResp *resp) {
