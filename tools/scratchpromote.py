@@ -6,10 +6,12 @@ register read after a store is a load again, a register written is a store each 
 temporaries in memory. regpromote.py handles x19..x28 (callee-saved: valid across calls without any work). This pass
 handles the others, which a callee may read and write: the struct is made right exactly where code outside the
 function can see it, and nowhere else -
-  - before a call (a bl / blr, a svc, a brk: `f(c);`, `rt_dispatch(c);`, `rt_call(c);`, `rt_svc(c, ..)`) and before an exit (a return,
+  - before a call (a bl / blr, a svc, a brk: `f(c);`, `rt_dispatch(c);`, `rt_call(c);`, `rt_svc(c, ..)`), before an
+    inline-asm batch (`--simd asm`, AArch64 hosts: lifter.py emit_asm_batch loads its base / index registers from
+    c->x and stores a post-indexed base back there - a sync point, as in regpromote.py) and before an exit (a return,
     a tail call, rt_udf), the locals written since the struct was last right ("dirty", a forward may-analysis) are
     stored back;
-  - after a call the locals read later before being written are loaded again (liveness, backward; a store-back counts
+  - after a call or an asm batch the locals read later before being written are loaded again (liveness, backward; a store-back counts
     as a read, so a local stored back on a path that didn't write it holds the struct's value there);
   - at the entry the locals read before being written are loaded.
 Every call and exit is a full sync (store back what's dirty, reload what's live). The AAPCS shortcuts flagfuse.py
@@ -31,18 +33,16 @@ ALL = (1 << (len(REGS) + 1)) - 1
 # The AAPCS relaxations (x9..x15 not written back before a bl/blr nor reloaded after it, x29/sp not reloaded) are
 # off: Pokémon Violet's code breaks them somewhere (with them on, a hidden route start ran ~12% more guest calls per
 # frame, f_7000b66040 2.3x - the game itself behaved differently), so every call is a full sync. Set the masks to
-# re-enable them for an experiment (SP_ABI_DEBUG: 's' x9..x15, 'k' x29/sp).
+# re-enable them for an experiment, here in the source (x9..x15: sum(BIT[r] for r in range(9, 16)); x29 / sp:
+# BIT[29] | BIT['sp']) - not from the environment: this file is in GAMELIB_ID, an environment variable isn't, and a
+# stray one would build a library that behaves otherwise under the same id.
 ABI_SCRATCH = 0
 ABI_KEPT = 0
-import os as _os
-_m = _os.environ.get('SP_ABI_DEBUG')
-if _m:
-    ABI_SCRATCH = sum(BIT[r] for r in range(9, 16)) if 's' in _m else 0
-    ABI_KEPT = BIT[29] | BIT['sp'] if 'k' in _m else 0
 
 _TOK = re.compile(r'c->x\[(\d+)\](\s*=(?!=))?|c->sp\b(\s*=(?!=))?'
                   r'|(?P<ret>\breturn\b)'
                   r'|(?P<call>\b(?:(?P<abi>f_[0-9a-f]+|rt_dispatch|rt_call)|rt_svc|rt_brk|rt_setjmp_site)\(c[,)])'
+                  r'|(?P<asm>\b__asm__\b)'
                   r'|(?P<udf>\brt_udf\(c,)'
                   r'|(?P<cond>\b(?:if|switch) \()'
                   r'|(?P<goto>\bgoto (L_\w+);)'
@@ -64,7 +64,8 @@ def _parse(ln):
 
 def _parse1(ln):
     """A line as events in execution order: ('r', bit) read, ('w', bit, cond) write, ('sync', pos, cond, abi) a call
-    that returns here (pos: the text offset just after its statement; abi: a bl / blr, not a svc / brk), ('exit', pos,
+    that returns here, or an inline-asm batch (pos: the text offset just after its statement; abi: a bl / blr, not a
+    svc / brk / asm), ('exit', pos,
     cond, abi) a return / tail call / rt_udf (pos: where to put the store-backs; abi: a plain return), ('goto', label,
     cond). A write is an event at its statement's end (its
     right-hand side reads first)."""
@@ -87,6 +88,10 @@ def _parse1(ln):
         elif m.group('call'):
             if in_ret is None:
                 ev.append(('sync', ln.index(';', m.end()) + 1, cond, m.group('abi') is not None))
+        elif m.group('asm'):
+            # (a full sync, not a bl's: the batch reads and writes whichever registers it names. Its string has no ';'
+            # - its lines are joined by \n\t - so its statement ends at the first one)
+            ev.append(('sync', ln.index(';', m.end()) + 1, cond, False))
         elif m.group('udf'):
             ev.append(('exit', m.start(), cond, False))
         elif m.group('cond'):

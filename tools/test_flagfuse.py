@@ -62,6 +62,24 @@ assert fused([('op', CMP, 0), ('op', 'ST64(c->x[1], 0);', 0), ('bcond', BEQ, 0x1
               ('ret', None, 0)]) == {0x1000, 0x1008}  # (a store between: the condition kept)
 assert fused([('op', CMP, 0), ('op', 'c->x[4] = (COND_NE(c)) ? 1 : 0;', 0), ('bcond', BEQ, 0x1010),
               ('op', 'c->x[3] = 1;', 0), ('ret', None, 0)]) == set()  # (a flag reader between)
+# cbz / cbnz / tbz / tbnz test a register, not the flags (lifter.py: `c->x[4] == 0`, `((c->x[4] >> 3) & 1) != 0`):
+# neither a flag reader to fuse a compare with nor a use keeping the flags alive
+CBZ, TBZ = 'c->x[4] == 0', '((c->x[4] >> 3) & 1) != 0'
+assert fused([('op', CMP, 0), ('bcond', CBZ, 0x1010), ('bcond', BEQ, 0x1010), ('op', 'c->x[3] = 1;', 0),
+              ('ret', None, 0)]) == set()  # (cmp; cbz; b.eq: not fused with the cbz, nor across it with the b.eq)
+assert fused([('op', CMP, 0), ('bcond', TBZ, 0x100c), ('op', 'c->x[3] = 1;', 0),
+              ('op', 'c->x[5] = (COND_LT(c)) ? 1 : 0;', 0), ('ret', None, 0)]) == set()  # (cmp; tbz, flags read later)
+assert fused([('op', CMP, 0), ('bcond', TBZ, 0x100c), ('op', 'c->x[3] = 1;', 0),
+              ('bcond', BEQ, 0x1014), ('op', 'c->x[3] = 2;', 0), ('ret', None, 0)]) == set()  # (... read by a b.eq after it)
+# a loop with a cbz at its bottom: the compare and its b.eq fused (with the cbz a flag use - the old rule - the flags
+# stayed live around the loop and nothing in it was fused)
+assert fused([('op', CMP, 0), ('bcond', BEQ, 0x1014), ('op', 'c->x[4] = c->x[4] - 1;', 0),
+              ('bcond', 'c->x[4] != 0', 0x1000), ('op', 'c->x[3] = 1;', 0), ('ret', None, 0)]) == {0x1000, 0x1004}
+assert fused([('op', CMP, 0), ('bcond', BEQ, 0x1014), ('op', 'c->x[4] = c->x[4] - 1;', 0),
+              ('bcond', TBZ, 0x1000), ('op', 'c->x[3] = 1;', 0), ('ret', None, 0)]) == {0x1000, 0x1004}  # (tbz too)
+# ... but not when the loop's exit reads the flags
+assert fused([('op', CMP, 0), ('bcond', BEQ, 0x1014), ('op', 'c->x[4] = c->x[4] - 1;', 0),
+              ('bcond', 'c->x[4] != 0', 0x1000), ('op', 'c->x[3] = (COND_NE(c)) ? 1 : 0;', 0), ('ret', None, 0)]) == set()
 print('liveness checks ok')
 d = tempfile.mkdtemp()
 c_path, exe = os.path.join(d, 't.c'), os.path.join(d, 't.exe')
