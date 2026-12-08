@@ -5,9 +5,15 @@ https://github.com/powzix/ooz (commit 05038060aa68f9187ae9923b2388ca8db40e58d1),
 `kraken.cpp`, `lzna.cpp`, `stdafx.*`, `targetver.h`, `README.md`. **GNU GPL version 3 or later** (`COPYING`).
 `ooz_lib.cpp` is ours: one C export so Python can call it (GPLv3 too).
 
-It is used only by the **zaprompts** helper (`tools/za/prompt_textures.py` frozen by PyInstaller, shipped as
+It is used by the **zaprompts** helper (`tools/za/prompt_textures.py` frozen by PyInstaller, shipped as
 `zaprompts/` in the Windows release with `ooz.dll` next to it): the start screen runs it once on the player's own game
 files to read Pokémon Legends Z-A's Oodle-compressed packs and redraw its button icons for the keyboard, Xbox and
 PlayStation controllers. zaprompts is a separate program that the start screen runs as its own process; ZA Recomp
 itself (MIT, `LICENSE`) neither links nor loads ooz. zaprompts with ooz inside is distributed under the GPLv3, and its
 complete source is this repository (`tools/za/prompt_textures.py`, `tools/zaprompts.spec`, this folder).
+
+It is also used by the **zahd** helper (`tools/za/hd_pack.py` frozen by `tools/zahd.spec`, shipped as `zahd/` with
+`ooz.dll` inside and `COPYING-GPLv3.txt` next to it): Files > HD Textures runs it on the player's own game files to make
+the HD texture pack. Like zaprompts it is a separate process, distributed under the GPLv3, with its complete source in
+this repository (`tools/za/hd_pack.py`, `tools/za/trinity.py`, `tools/za/hd_native.c`, `tools/zahd.spec`, this
+folder). `docs/HD-TEXTURES.md` lists every component it ships with.
