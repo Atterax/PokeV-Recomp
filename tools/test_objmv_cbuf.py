@@ -64,6 +64,8 @@ static struct {
 
 static bool run_capture(uint64_t addr, Prog *pr, uint64_t f, uint64_t v0_size, bool *out_have_prev, MvCbuf **out_entry) {
     Range v0 = { addr, v0_size };
+    uint32_t wkeep = 0;  // (not a wind-animated draw: mo_wind_keep's constant buffers, none kept)
+    bool wind = false;
     if (out_have_prev) *out_have_prev = false;
     bool ok = false;
 ''' + cap_block + r'''
