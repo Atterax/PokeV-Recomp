@@ -3713,6 +3713,9 @@ static float fsr2_jx, fsr2_jy;
 static uint64_t fsr2_jit_frame = ~0ull, fsr2_ok_frame = ~0ull;
 static NvnTexture *fsr2_pic;  // the picture resolved last (fsr2_copy: its interface's first draw starts the early resolve)
 static NvnTexture *fsr2_scol;  // the scene's light: the HDR image drawn with the scene's depth (fsr2_scene_on)
+// (its size, set with it: sw_walk_risky_ runs on the shadow workers, ahead of the render thread that sets and clears
+// fsr2_scol, and only compares the pointer - as for fsr2_pic - never reads the texture it names)
+static uint32_t fsr2_scol_w, fsr2_scol_h;
 static uint32_t fsr2_scene_w, fsr2_scene_h;  // (the scene depth's size: mv_note_draw)
 static bool fsr2_wanted(void) {  // (F1 > Video > Temporal anti-aliasing; LARECOMP_FSR2=0 / 1 overrides it)
     static int env = -2;
@@ -3757,7 +3760,7 @@ void vk_exec_texture_destroyed(NvnTexture *t) {
     if (hdr_game && hdr_game == t->backend) hdr_game = NULL;
     if (mv_depth == t) mv_depth = NULL;
     if (fsr2_pic == t) fsr2_pic = NULL;
-    if (fsr2_scol == t) fsr2_scol = NULL;
+    if (fsr2_scol == t) fsr2_scol = NULL, fsr2_scol_w = fsr2_scol_h = 0;
     gtao_forget(t);
 }
 void vk_alias_reset(void) { naliases = 0; }  // (reboot: every texture goes)
@@ -10093,7 +10096,9 @@ static VkImageView post_view(TexBackend *d) {
 static TexBackend *fsr2_image(int i, VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags usage) {
     static TexBackend img[5];
     TexBackend *d = &img[i];
-    if (d->image && (d->width != w || d->height != h)) {
+    // (the format too: slot 4's follows the scene's light - B10G11R11 and RGBA16F aren't copy-compatible, and the
+    // views and NGX's resource description are made from d->format)
+    if (d->image && (d->width != w || d->height != h || d->format != f)) {
         vk_views_forget(d);
         vk_defer_image(d->image, d->mem);
         d->image = VK_NULL_HANDLE;
@@ -10203,7 +10208,7 @@ static bool fsr2_early_on(void) {
 static bool fsr2_scene_on(void) {
     static int on = -1;
     if (on < 0) on = !ENV("LARECOMP_DLAA_SCENE") || atoi(ENV("LARECOMP_DLAA_SCENE")) != 0;
-    return on && g_settings.taa == TAA_DLAA && vk_dlaa_available();
+    return on && g_settings.taa == TAA_DLAA && vk_dlaa_scene_available();  // (not once its HDR feature failed: the picture's resolve)
 }
 static bool fsr2_reads(Prog *pr, NvnTexture *t) {
     for (int i = 0; t && pr && pr->fi && i < pr->fi->ntex; i++) if (frag_tex(pr, i) == t) return true;
@@ -10237,7 +10242,7 @@ static bool fsr2_copy(Prog *pr) {
                 if (fsr2_ok_frame == f && rt == fsr2_scol && nlate++ < 5)
                     LOG("[dlaa] frame %llu: the scene's light drawn again after its resolve (fs %llx)\n", (unsigned long long)f,
                         (unsigned long long)(pr->code[1] ? pr->code[1] : pr->prep_fh));
-                fsr2_scol = rt;
+                fsr2_scol = rt, fsr2_scol_w = rb->width, fsr2_scol_h = rb->height;
             }
         } else if (!st.rt.depth && fsr2_ok_frame != f && fsr2_scol && rt != fsr2_scol && fsr2_scol->backend &&
                    rb->width == ((TexBackend *)fsr2_scol->backend)->width && rb->height == ((TexBackend *)fsr2_scol->backend)->height &&
@@ -12441,7 +12446,7 @@ static bool sw_walk_risky_(void) {
         if (r0 == fsr2_pic && (st.color_state[0] & 1) && fsr2_early_on()) return true;
         // (and the scene's light's resolve - fsr2_scene_on: a full-size draw without depth target into another image)
         NvnTexture *sc = fsr2_scol;
-        if (sc && r0 != sc && r0->width == sc->width && r0->height == sc->height && fsr2_scene_on()) return true;
+        if (sc && r0 != sc && r0->width == fsr2_scol_w && r0->height == fsr2_scol_h && fsr2_scene_on()) return true;
         if (!(st.color_state[0] & 1) && r0->backend && ((TexBackend *)r0->backend)->presented) return true;
     }
     if (!st.tpool || !st.program) return false;

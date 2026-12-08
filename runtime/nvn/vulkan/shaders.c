@@ -945,9 +945,14 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  vec3 V = normalize(pc.cam.xyz - P);\n"
                 // (seen from below - a cutscene's camera down at the waterline, Quaxly's fountain in Scarlet / Violet's first
                 // scene: the far water's surface a few cm above the camera - a mirror ray goes down, into the pool's dark
-                // floor at the bottom of the picture: the water went black. No reflection there, faded over the last
-                // degree: the game's own water)
-                "  ws *= smoothstep(0.0, 0.02, V.y);\n"
+                // floor at the bottom of the picture: the water went black. V.y is the camera's height over the water
+                // over its distance, so its sign is the camera's side of the water's level, the same for every pixel of
+                // it: at or below it nothing of the sky or the scene is mirrored - no reflection, the game's own water.
+                // The width, 0.002, is only that the camera crossing the level (a boat, a wave) doesn't pop the whole
+                // sea: 0.002 is 4 cm of height at 20 m, the scale of that scene. It isn't made wider on purpose - the fade went up to V.y 0.02, over the
+                // distant sea seen from an ordinary camera height (1.7 m: beyond 85 m), where Fresnel mirrors most.
+                // What the width doesn't cover - the ripples tilting the mirror ray under the surface - is R's, below)
+                "  ws *= smoothstep(0.0, 0.002, V.y);\n"
                 "  if (ws <= 0.0) { if (pc.prj.z > 2.5) { o = vec4(0.0, 0.0, 1.0, 1.0); return; } discard; }\n"
                 // (Z-A's water is level: straight up - the depth's own slope left thin lines at its triangles' seams -
                 // tilted by gentle moving ripples, prm.w the time)
@@ -955,6 +960,11 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  vec2 rs = ripple_slope(P.xz, tm);\n"
                 "  vec3 N = normalize(vec3(-rs.x * 0.006, 1.0, -rs.y * 0.006));\n"
                 "  vec3 R = reflect(-V, N);\n"
+                // (the ripples' tilt is at most 0.006 * sum(f^-0.2) = 0.0234 (ripple_slope), which moves R.y by at most
+                // twice that, 0.047, from V.y: over V.y 0.047 no ray goes down and this does nothing. Under it a ray
+                // tilted below the surface - self-shadowed by the ripple in life - is taken up again, mirrored in the
+                // water's plane: it still reflects the sky and the scene, and not the floor below the water)
+                "  R.y = abs(R.y);\n"
                 "  float F = 0.05 + 0.95 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);\n"
                 "  float t = 0.1, found = 0.0, dz;\n"
                 "  vec2 hit = uv, occ_q = uv;\n"
