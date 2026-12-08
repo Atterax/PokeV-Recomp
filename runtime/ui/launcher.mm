@@ -2721,8 +2721,8 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
     g_mods_changed = true, g_save_scanned = false;
     bool play = false;
     // LARECOMP_LAUNCHER_SHOT=<frame>[:<page>] (test): save build/launcher.png at that frame and exit; page: mods /
-    // saves / about / cheats / settings[:<tab>] / askdelete / setup / extracting / fail<1-8> / tip / aspect; :pt or :en after it
-    // picks the language
+    // saves / about / cheats / settings[:<tab>] / askdelete / hdask (the HD textures' question) / setup / extracting /
+    // fail<1-8> / tip / aspect; :pt or :en after it picks the language
     long shot_at = getenv("LARECOMP_LAUNCHER_SHOT") ? atol(getenv("LARECOMP_LAUNCHER_SHOT")) : 0, frame = 0;
     bool test_busy = false;
     if (shot_at) {
@@ -2736,7 +2736,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
         if (pg && !strncmp(pg + 1, "saves", 5)) g_tab = TAB_SAVES;
         if (pg && !strncmp(pg + 1, "about", 5)) g_tab = TAB_ABOUT;
         if (pg && !strncmp(pg + 1, "cheats", 6)) g_tab = TAB_CHEATS, g_cheat_cat = CHEAT_CAT_ITEMS;
-        if (pg && (!strncmp(pg + 1, "files", 5) || !strcmp(pg + 1, "askdelete"))) g_tab = TAB_FILES;
+        if (pg && (!strncmp(pg + 1, "files", 5) || !strcmp(pg + 1, "askdelete") || !strncmp(pg + 1, "hdask", 5))) g_tab = TAB_FILES;
         if (pg && !strncmp(pg + 1, "settings", 8)) g_tab = TAB_SETTINGS, menu_tabs_focus(true);
         if (pg && !strncmp(pg + 1, "settings", 8) && pg[9] == ':' && isdigit((unsigned char)pg[10])) g_tab_request_ext = atoi(pg + 10);
         if (pg && !strncmp(pg + 1, "setup", 5)) g_changing_folder = true;
@@ -4224,6 +4224,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                     // (a finished pack this build can't use: made for another texture hash)
                     bool usable = !is_dir("textures/hd") ||
                                   hd_pack_check("textures/hd", "tex_hash_full", TEX_HASH_PACK_VERSION, why, sizeof why);
+                    if (scode == 6) usable = false;  // (zahd found a pack of another hash: Continue would only stop again)
                     bool ready = prog && done >= total && scode == 0 && usable;
                     // (this run's rate, for the time left: from its first finished batch - not from its start, which
                     // first counts the game's textures for a minute or two with the last run's numbers in the file)
@@ -4283,7 +4284,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                         snprintf(st, sizeof st, TR("Paused at %ld / %ld", "Pausado em %ld / %ld"), done, total);
                     else
                         snprintf(st, sizeof st, "%s", TR("Not created", "Não criadas"));
-                    hy += text(dl, F_LABEL, 15, rx + 26, hy, sc_col, st).y + 8;
+                    hy += text(dl, F_LABEL, 15, rx + 26, hy, sc_col, st, cw - 52).y + 8;  // (wrapped: the errors are long)
                     if (prog) {  // (the bar)
                         float bw = cw - 52, f = total > 0 ? (float)done / total : 0;
                         dl->AddRectFilled(P(rx + 26, hy), P(rx + 26 + bw, hy + 8), IM_COL32(255, 255, 255, 30), 4 * g_s);
@@ -4302,11 +4303,12 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                                            "Configurações > Texturas (F1 no jogo).");
                     hy += text(dl, F_BODY, 14, rx + 26, hy, C_SOFT, hdesc, cw - 52).y + 14;
                     float hbx = rx + 26;
+                    static bool shot_hd = getenv("LARECOMP_LAUNCHER_SHOT") && strstr(getenv("LARECOMP_LAUNCHER_SHOT"), ":hdask");
                     if (!run) {
                         const char *lbl = prog && done < total ? TR("Continue", "Continuar") : TR("Create HD textures", "Criar texturas HD");
                         if (button("##hdmake", lbl, hbx, hy, 0, 44, BTN_PRIMARY, have_tool && have_game && !busy && !ready && usable,
-                                   IC_PLAY, F_LABEL, 15, false))
-                            ImGui::OpenPopup("##hdmake_q");
+                                   IC_PLAY, F_LABEL, 15, false) || shot_hd)
+                            shot_hd = false, ImGui::OpenPopup("##hdmake_q");
                     } else if (button("##hdstop", TR("Pause", "Pausar"), hbx, hy, 0, 44, BTN_SECONDARY))
                         hd_stop(true);
                     hbx += ImGui::GetItemRectSize().x / g_s + 10;
