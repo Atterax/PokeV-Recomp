@@ -114,9 +114,11 @@ void *hle_alloc(uint64_t size) {
     return (void *)a;
 }
 
+static uint64_t g_l2[1 << 16];  // (dispatch_lookup_cached)
 static void host_index_prepare(void);
 void dispatch_init(void) {  // (after gamelib_load)
     const GameLibTables *g = gamelib_tables();
+    memset(g_l2, 0, sizeof g_l2);  // (a reboot may bring other tables)
     ntables = 0;
     for (uint32_t i = 0; i < g->nmods && i < GAMELIB_MAX_MODULES; i++) {
         const GameLibModule *m = &g->mods[i];
@@ -137,6 +139,42 @@ GuestFn dispatch_lookup(uint64_t addr) {
             else hi = mid;
         }
         if (lo < ft->count && ft->addrs[lo] == addr) return ft->fns[lo];
+    }
+    return NULL;
+}
+
+// A second level behind each thread's dispatch cache (cpu.h, 4096 entries, direct-mapped - its size is in the game
+// code's ABI): one for all threads, 64K entries, so a target evicted from a thread's cache is found again without the
+// binary search over ~200K functions (~18 dependent cache misses). On Scarlet / Violet's route ~1.7K of those a frame
+// across the game threads (the rest of the ~12.6K misses are HLE calls, never cached). An entry is one 64-bit word -
+// (address - first table's base) / 4 + 1 in the high 32 bits, table and index below - so it's read and written whole,
+// no lock. Only for the lookup's results (overrides and HLE stubs are found before it). LARECOMP_DISPATCH_L2=0 off.
+static int g_l2_on = -1;
+static GuestFn dispatch_lookup_cached(uint64_t addr) {
+    if (__builtin_expect(g_l2_on < 0, 0)) { const char *e = getenv("LARECOMP_DISPATCH_L2"); g_l2_on = !e || atoi(e) != 0; }
+    uint64_t base = ntables ? tables[0].lo & ~0xffffffffull : 0, off = (addr - base) >> 2;
+    bool fits = g_l2_on && ntables && addr >= base && off < 0xffffffffull && !(addr & 3);
+    unsigned h = (unsigned)((addr >> 2) ^ (addr >> 18)) & 0xffff;
+    if (fits) {
+        uint64_t e = __atomic_load_n(&g_l2[h], __ATOMIC_RELAXED);
+        if ((e >> 32) == off + 1) {
+            unsigned t = (unsigned)(e >> 28) & 0xf, i = (unsigned)e & 0x0fffffff;
+            if (t < (unsigned)ntables && i < tables[t].count) return tables[t].fns[i];
+        }
+    }
+    for (int t = 0; t < ntables; t++) {
+        FnTable *ft = &tables[t];
+        if (addr < ft->lo || addr > ft->hi) continue;
+        uint64_t lo = 0, hi = ft->count;
+        while (lo < hi) {
+            uint64_t mid = (lo + hi) / 2;
+            if (ft->addrs[mid] < addr) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < ft->count && ft->addrs[lo] == addr) {
+            if (fits && lo < 0x10000000) __atomic_store_n(&g_l2[h], (off + 1) << 32 | (uint64_t)t << 28 | lo, __ATOMIC_RELAXED);
+            return ft->fns[lo];
+        }
     }
     return NULL;
 }
@@ -167,7 +205,7 @@ __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
     }
     for (int i = 0; i < override_count; i++)
         if (overrides[i].addr == pc) return overrides[i].fn;
-    GuestFn f = dispatch_lookup(pc);
+    GuestFn f = dispatch_lookup_cached(pc);
     if (!f) {
         for (int i = 0; i < NJMP; i++)  // a guest longjmp returning to its setjmp (exact SP match first)
             if (c->jmps[i].buf && c->jmps[i].ret == pc && c->jmps[i].sp == c->sp) longjmp(c->jmps[i].host, 1);
