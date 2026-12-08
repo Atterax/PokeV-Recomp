@@ -6,6 +6,7 @@
 
 #include "../kernel.h"
 #include "nvn.h"
+#include "present_lock.h"
 #include "rqueue.h"
 #include "../settings.h"
 
@@ -1014,6 +1015,10 @@ NVN(nvnQueueAcquireTexture) {
 // The console presents once per `interval` vsyncs of its 60 Hz display (Pokémon Z-A: 2, 30 fps) and the game steps its
 // world a fixed amount per frame, so presenting at the host's pace (mailbox, a 75 / 144 Hz monitor) sped it up.
 // LARECOMP_PRESENT_INTERVAL=<n> overrides the game's interval (0: no pacing).
+//
+// Interval 2 (Scarlet / Violet's 30 fps): on a display that has shown it is a steady ~60 Hz, the timer follows its
+// vsyncs (present_lock.c: the period measured from when the images were shown, each frame's phase steered); anything
+// else - other rates, VRR, immediate, no VK_KHR_present_wait, Metal, LARECOMP_PRESENT_LOCK=0 - the timer as before.
 static void present_pace(int interval) {
     static int forced = -2;
     static uint64_t next;
@@ -1028,8 +1033,9 @@ static void present_pace(int interval) {
     if (interval <= 0) return;
     if (interval > 4) interval = 1;  // (not a sane interval: the console's default)
     uint64_t period = 16666667ull * (uint64_t)interval, now = plat_now_ns();
+    if (interval == 2) { uint64_t p = plock_period30(); if (p) period = p; }
     if (next > now && next - now <= period) plat_sleep_until_ns(next);
-    else next = now;  // (first frame, or more than a period late: no catching up)
+    else { next = now; if (interval == 2) plock_rephase(); }  // (first frame, or more than a period late: no catching up)
     next += period;
 }
 
