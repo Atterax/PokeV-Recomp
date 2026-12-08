@@ -2,6 +2,7 @@
 #include "net_common.h"
 
 #include <ctype.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,10 +10,31 @@
 #include "../settings.h"
 #include "nextendo_experiment.h"
 
+static pthread_mutex_t g_net_state_lock = PTHREAD_MUTEX_INITIALIZER;
+
 bool net_is_enabled(void) {
     const char *e = getenv("LARECOMP_NET_ENABLED");
     if (e && *e) return atoi(e) != 0;
-    return g_settings.net_enabled;
+    return __atomic_load_n(&g_settings.net_enabled, __ATOMIC_ACQUIRE);
+}
+
+void net_set_enabled(bool enabled) {
+    pthread_mutex_lock(&g_net_state_lock);
+    __atomic_store_n(&g_settings.net_enabled, enabled, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_net_state_lock);
+}
+
+bool net_commit_begin(void) {
+    pthread_mutex_lock(&g_net_state_lock);
+    if (!net_is_enabled()) {
+        pthread_mutex_unlock(&g_net_state_lock);
+        return false;
+    }
+    return true;
+}
+
+void net_commit_end(void) {
+    pthread_mutex_unlock(&g_net_state_lock);
 }
 
 bool net_trace_enabled(void) {

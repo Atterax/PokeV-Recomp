@@ -290,7 +290,7 @@ void settings_load(void) {
         if (!strcmp(key, "mods_off")) { strlcpy(g_settings.mods_off, val, sizeof g_settings.mods_off); continue; }
         if (!strcmp(key, "mods_violet_off")) { strlcpy(g_settings.mods_violet_off, val, sizeof g_settings.mods_violet_off); continue; }
         if (!strcmp(key, "mods_scarlet_off")) { strlcpy(g_settings.mods_scarlet_off, val, sizeof g_settings.mods_scarlet_off); continue; }
-        if (!strcmp(key, "net_enabled")) { g_settings.net_enabled = atoi(val) != 0; continue; }
+        if (!strcmp(key, "net_enabled")) { __atomic_store_n(&g_settings.net_enabled, atoi(val) != 0, __ATOMIC_RELEASE); continue; }
         if (!strcmp(key, "net_redirect_host")) { strlcpy(g_settings.net_redirect_host, val, sizeof g_settings.net_redirect_host); continue; }
         if (!strcmp(key, "net_ca_file")) { strlcpy(g_settings.net_ca_file, val, sizeof g_settings.net_ca_file); continue; }
         if (!strcmp(key, "launcher_language")) {
