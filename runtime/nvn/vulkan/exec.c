@@ -3746,7 +3746,8 @@ static bool fsr2_scene_pass(void) {
     return !(st.rt.has_dview && (st.rt.dview.setmask & 1) && st.rt.dview.base_level);
 }
 
-// ---- DLAA for the clothing screen's character (pv_*: the outfit screen, the clothing shop, the hair salon). The menu
+// ---- DLAA for the clothing screen's character (pv_*: the outfit screen, the clothing shop, the hair salon; also the
+// Pokémon in the summary screen and the boxes, drawn the same way into images of their own). The menu
 // draws the character into an RGBA8 image of its own (1600x1080: alpha 255 on it, 0 and black around) with the
 // scene's depth, then blends it over the blurred background (SRC_ALPHA, ONE_MINUS_SRC_ALPHA) after the scene was
 // resolved. With DLAA, that image is drawn jittered too and
@@ -3781,9 +3782,11 @@ static bool pv_pass(void) {
     if (cb->format != VK_FORMAT_R8G8B8A8_SRGB && cb->format != VK_FORMAT_R8G8B8A8_UNORM) return false;
     if (db->sx != 1 || db->sy != 1 || vp_sx != 1 || vp_sy != 1 || vp_ox != 0 || vp_oy != 0) return false;  // (1x only)
     if (cb->width > db->width || cb->height > db->height) return false;
-    // (the character's image is 1600x1080 at any output size; smaller ones drawn the same way - a 274x262 one while the
-    // game loads after Continue in Z-A - only lose the jitter, as fsr2_scene_pass says: no DLSS features of their own)
-    if (cb->width < 1280 || cb->height < 720) {
+    // (the character's image is 1600x1080 at any output size; the Pokémon's in the summary screen 820x600 and in the
+    // boxes 670x600, drawn the same way - their edges were stair-stepped: no jitter, never resolved. Smaller ones - the
+    // menus' others (292x326, 194x200), a 274x262 one while the game loads after Continue in Z-A - only lose the
+    // jitter, as fsr2_scene_pass says: no DLSS features of their own)
+    if (cb->width < 512 || cb->height < 512) {
         static int nl;
         if (nl++ < 3) LOG("[dlaa] %ux%u image drawn with the scene's depth: no jitter, not resolved (not the clothing screen's)\n", cb->width, cb->height);
         return false;
@@ -8513,6 +8516,8 @@ typedef struct { int kind; bool indexed; VkBuffer buf; VkDeviceSize off; uint32_
 static void objmv_capture(Prog *pr, Pipe *pp, uint32_t streams, const VkDescriptorSet sets[2], const uint32_t *dyn,
                           uint32_t nv_dyn, bool gmem, const MvDrawCall *dc);
 static void objmv_replay(TexBackend *mvb, VkImageView zv, uint32_t w, uint32_t h);
+static void objmv_replay_pv(TexBackend *mvb, VkImageView zv, uint32_t w, uint32_t h);
+static bool mo_pv_draw;  // (this draw goes into a menu's character / Pokémon image that DLAA resolves: pv_pass)
 static void objmv_check(TexBackend *sb, TexBackend *mvb, uint32_t w, uint32_t h, bool cam);
 static bool water_is_surface(Prog *pr);
 static void water_before(void);
@@ -8993,9 +8998,10 @@ static void draw_(CmdRec *r, bool indexed) {
         if (k > 1.0f) { vx -= vw * (k - 1) / 2; vw *= k; }
         float vy = vp[1] * vp_sy + vp_oy;
         fsr2_frame_jitter();
+        mo_pv_draw = false;
         if ((fsr2_jx != 0 || fsr2_jy != 0) && fsr2_scene_pass())  // (FSR 2: the frame's sub-pixel offset)
             vx += fsr2_jx * vw / (float)fsr2_scene_w, vy += fsr2_jy * fabsf(vp[3] * vp_sy) / (float)fsr2_scene_h;
-        else if (pv_pass() && pv_note() && (fsr2_jx != 0 || fsr2_jy != 0))  // (the clothing screen's character: its own pixels)
+        else if ((mo_pv_draw = pv_pass()) && pv_note() && (fsr2_jx != 0 || fsr2_jy != 0))  // (the clothing screen's character: its own pixels)
             vx += fsr2_jx * vw / (float)st.rt.color[0]->width, vy += fsr2_jy * fabsf(vp[3] * vp_sy) / (float)st.rt.color[0]->height;
         pvao_note();  // (the clothing screen's character: its ambient occlusion, when the menu leaves its image)
         set_viewport(vx, vy, vw, vp[3] * vp_sy, zn, zf);
@@ -10677,6 +10683,30 @@ static void pv_set_images(VkDescriptorSet set, const VkImageView *views, int n, 
 
 // (CMD_SET_RENDER_TARGETS) the menu is leaving the character's image: DLSS resolves it now, before the scene's
 // passes reuse the depth and before the menu draws it
+// (check) LARECOMP_PV_CHECK=<frame>: a menu image's colour (before DLSS) and motion (camera x model alone: mvcam, with
+// objmv_replay_pv: mv), that frame and the next, raw, to build/pv_chk<0|1>_<name>_<w>x<h>.bin, with the colour's jitter in
+// pixels (jx, jy) in build/pv_chk<0|1>_jitter.txt (tools/za/pv_warp.py)
+static void pv_check(TexBackend *img, uint32_t w, uint32_t h, const char *name, float jx, float jy) {
+    static long at = -2;
+    if (at == -2) at = ENV("LARECOMP_PV_CHECK") ? atol(ENV("LARECOMP_PV_CHECK")) : -1;
+    extern uint64_t vk_frame_counter(void);
+    uint64_t f = vk_frame_counter();
+    if (at < 0 || (f != (uint64_t)at && f != (uint64_t)at + 1)) return;
+    VkSpan rb = vk_readback((uint64_t)w * h * 4);
+    VkBufferImageCopy c = {.bufferOffset = rb.off, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    rec_CmdCopyImageToBuffer(cb, img->image, VK_IMAGE_LAYOUT_GENERAL, rb.buf, 1, &c);
+    renderer_flush();
+    mkdir("build", 0755);
+    char path[96];
+    snprintf(path, sizeof path, "build/pv_chk%d_%s_%ux%u.bin", (int)(f - (uint64_t)at), name, w, h);
+    FILE *fo = fopen(path, "wb");
+    if (fo) { fwrite(rb.ptr, 1, (size_t)w * h * 4, fo); fclose(fo); }
+    snprintf(path, sizeof path, "build/pv_chk%d_jitter.txt", (int)(f - (uint64_t)at));
+    if ((fo = fopen(path, "w"))) { fprintf(fo, "%.6f %.6f\n", jx, jy); fclose(fo); }
+}
+
 static void pv_resolve(void) {
     extern uint64_t vk_frame_counter(void);
     uint64_t f = vk_frame_counter();
@@ -10736,6 +10766,10 @@ static void pv_resolve(void) {
     pv_set_images(s1, in1, 2, &bi);
     pv_draw(c, prep, prep_l, s1, out1, 2, w, h);
     vk_full_barrier(c);
+    pv_check(cb, w, h, "color", jx, jy), pv_check(mvb, w, h, "mvcam", jx, jy);
+    objmv_replay_pv(mvb, zv, w, h);  // (the Pokémon's / character's own motion over the camera x model's)
+    pv_check(mvb, w, h, "mv", jx, jy);
+    c = vk_cmd();
     // ---- DLSS: the colour, then the alpha (features 1 and 2: histories of their own)
     static uint64_t last_ns;
     uint64_t now = plat_now_ns();
@@ -13903,6 +13937,7 @@ typedef struct {
     uint64_t off, size;       // stream 0's range in the mirror, bytes
     MvDrawCall dc;
     bool wind;                // (mo_wind_keep: stream 0 isn't the mirror's, no last frame's positions)
+    uint8_t pv;               // 1: into a menu's own character / Pokémon image (pv_*: objmv_replay_pv), 2: drawn there
 } MvDraw;
 static struct {
     MvDraw *d;
@@ -14002,7 +14037,8 @@ static MvCbuf *mo_cbuf(uint64_t key, uint64_t f) {
 
 static void objmv_capture(Prog *pr, Pipe *pp, uint32_t streams, const VkDescriptorSet sets[2], const uint32_t *dyn,
                           uint32_t nv_dyn, bool gmem, const MvDrawCall *dc) {
-    if (gmem || !objmv_on() || !fsr2_scene_pass()) return;
+    bool pvd = mo_pv_draw;  // (a menu's character / Pokémon image, pv_*: its own motion image, objmv_replay_pv)
+    if (gmem || !objmv_on() || !(pvd || fsr2_scene_pass())) return;
     uint32_t wkeep = mo_wind_keep(pr);
     bool wind = wkeep != 0;
     if (!wind) {
@@ -14102,6 +14138,7 @@ static void objmv_capture(Prog *pr, Pipe *pp, uint32_t streams, const VkDescript
     d->off = off, d->size = v0.size;
     d->dc = *dc;
     d->wind = wind;
+    d->pv = pvd;
 out:
     pthread_mutex_unlock(&mo_mu);
 }
@@ -14326,6 +14363,83 @@ static VkPipeline objmv_pipe(MoProg *mp, Pipe *pp) {
     return VK_NULL_HANDLE;
 }
 
+// (objmv_replay, objmv_replay_pv: mo_mu held) the captured draws whose pv is `sel` into mvb (w x h) where zv's depth shows
+// them: their motion from last frame's constant buffers and positions (pos_buf, have_pos) to this frame's
+static void mo_draw(VkCommandBuffer cb, TexBackend *mvb, VkImageView zv, uint32_t w, uint32_t h, int n, int sel,
+                    VkBuffer pos_buf, bool have_pos) {
+    if (n && submit_seq - mo.seq < SUBS - 4 && pos_buf) {
+        static float eps = -1;
+        if (eps < 0) eps = ENV("LARECOMP_OBJMV_EPS") ? (float)atof(ENV("LARECOMP_OBJMV_EPS")) : 1e-4f;
+        mo_layout_init();
+        VkDescriptorSet set2 = vk_alloc_set(mo_set_layout);
+        if (set2) {
+            VkDescriptorBufferInfo bi = {pos_buf, 0, VK_WHOLE_SIZE};
+            VkDescriptorImageInfo ii = {vk_default_sampler(false), zv, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet wr[2] = {
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set2, .dstBinding = 0, .descriptorCount = 1,
+                 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set2, .dstBinding = 1, .descriptorCount = 1,
+                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii}};
+            rec_UpdateDescriptorSets(2, wr);
+            vk_full_barrier(cb);
+            VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = post_view(mvb),
+                                            .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                            .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+            VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1,
+                                  .colorAttachmentCount = 1, .pColorAttachments = &ca};
+            rec_CmdBeginRendering(cb, &ri);
+            for (int k = 0; k < n; k++) {
+                MvDraw *d = &mo.d[k];
+                if (d->pv != sel) continue;
+                if (sel) d->pv = 2;
+                const MoIv *pv = d->wind || !have_pos ? NULL : mo_iv_find(mo.piv, mo.npiv, d->off, d->size);
+                if (!pv && !d->wind) { mo.outside++; continue; }
+                MoProg *mp = objmv_prog(d->pr);
+                VkPipeline pipe = mp && atomic_load(&mp->state) == 1 ? objmv_pipe(mp, d->pp) : VK_NULL_HANDLE;
+                if (!pipe) { mo.failed++; continue; }
+                const SsState *q = &d->s;
+                rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+                if (g_vk.vids) set_vertex_input(cb, &q->vi);
+                rec_CmdSetDepthTestEnable(cb, VK_FALSE);
+                rec_CmdSetDepthWriteEnable(cb, VK_FALSE);
+                rec_CmdSetDepthCompareOp(cb, q->dop);
+                rec_CmdSetStencilTestEnable(cb, VK_FALSE);
+                for (int fc = 0; fc < 2; fc++) {
+                    VkStencilFaceFlags face = fc ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
+                    const uint32_t *v = q->sface[fc];
+                    rec_CmdSetStencilOp(cb, face, (VkStencilOp)v[0], (VkStencilOp)v[1], (VkStencilOp)v[2], (VkCompareOp)v[3]);
+                    rec_CmdSetStencilCompareMask(cb, face, v[4]);
+                    rec_CmdSetStencilWriteMask(cb, face, v[5]);
+                    rec_CmdSetStencilReference(cb, face, v[6]);
+                }
+                rec_CmdSetBlendConstants(cb, q->bc);
+                rec_CmdSetCullMode(cb, q->cull);
+                rec_CmdSetFrontFace(cb, q->ff);
+                rec_CmdSetPrimitiveTopology(cb, q->topo);
+                rec_CmdSetPrimitiveRestartEnable(cb, q->pre);
+                rec_CmdSetDepthBiasEnable(cb, q->dbe);
+                rec_CmdSetDepthBias(cb, q->db[1], q->db[2], q->db[0]);
+                rec_CmdSetViewport(cb, 0, 1, &q->vp);
+                rec_CmdSetScissor(cb, 0, 1, &q->sc);
+                VkDescriptorSet sets[3] = {d->sets[0], d->sets[1], set2};
+                rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, mp->layout, 0, 3, sets, d->ndyn, d->ndyn ? d->dyn : NULL);
+                struct { uint32_t off; float w, h, eps; } pc = {pv ? (uint32_t)(pv->base + (d->off - pv->lo)) : 0, (float)w, (float)h, eps};
+                rec_CmdPushConstants(cb, mp->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+                if (d->dc.kind == 1 || (d->dc.kind == 2 && d->dc.indexed)) rec_CmdBindIndexBuffer(cb, q->ib, q->io, q->it);
+                for (int i = 0; i < 17; i++)
+                    if (d->streams & (1u << i)) rec_CmdBindVertexBuffers(cb, (uint32_t)i, 1, &q->vb[i], &q->vo[i]);
+                if (d->dc.kind == 2) rec_CmdDrawIndirect(cb, d->dc.buf, d->dc.off, 1, d->dc.a, d->dc.indexed);
+                else if (d->dc.kind == 1) rec_CmdDrawIndexed(cb, d->dc.a, d->dc.b, 0, d->dc.d, d->dc.e);
+                else rec_CmdDraw(cb, d->dc.a, d->dc.b, d->dc.c, d->dc.e);
+                mo.replayed++;
+            }
+            rec_CmdEndRendering(cb);
+            vk_full_barrier(cb);
+            ss_forget();
+        }
+    }
+}
+
 // After the camera's motion pass (fsr2_copy, outside any pass): the kept draws into mvb (this frame's motion, render
 // size w x h) where the scene depth (zv) shows them; then this frame's mirror range copied for the next frame
 static void objmv_replay(TexBackend *mvb, VkImageView zv, uint32_t w, uint32_t h) {
@@ -14374,75 +14488,7 @@ static void objmv_replay(TexBackend *mvb, VkImageView zv, uint32_t w, uint32_t h
     // (the wind's draws need no copy of last frame's positions; set 2's buffer is still bound: any storage buffer)
     bool have_pos = mo.prev && mo.prev_frame + 1 == f;
     VkBuffer pos_buf = mo.prev ? mo.prev : xm_buf;
-    if (n && submit_seq - mo.seq < SUBS - 4 && pos_buf) {
-        static float eps = -1;
-        if (eps < 0) eps = ENV("LARECOMP_OBJMV_EPS") ? (float)atof(ENV("LARECOMP_OBJMV_EPS")) : 1e-4f;
-        mo_layout_init();
-        VkDescriptorSet set2 = vk_alloc_set(mo_set_layout);
-        if (set2) {
-            VkDescriptorBufferInfo bi = {pos_buf, 0, VK_WHOLE_SIZE};
-            VkDescriptorImageInfo ii = {vk_default_sampler(false), zv, VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet wr[2] = {
-                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set2, .dstBinding = 0, .descriptorCount = 1,
-                 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi},
-                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set2, .dstBinding = 1, .descriptorCount = 1,
-                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii}};
-            rec_UpdateDescriptorSets(2, wr);
-            vk_full_barrier(cb);
-            VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = post_view(mvb),
-                                            .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-                                            .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-            VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1,
-                                  .colorAttachmentCount = 1, .pColorAttachments = &ca};
-            rec_CmdBeginRendering(cb, &ri);
-            for (int k = 0; k < n; k++) {
-                MvDraw *d = &mo.d[k];
-                const MoIv *pv = d->wind || !have_pos ? NULL : mo_iv_find(mo.piv, mo.npiv, d->off, d->size);
-                if (!pv && !d->wind) { mo.outside++; continue; }
-                MoProg *mp = objmv_prog(d->pr);
-                VkPipeline pipe = mp && atomic_load(&mp->state) == 1 ? objmv_pipe(mp, d->pp) : VK_NULL_HANDLE;
-                if (!pipe) { mo.failed++; continue; }
-                const SsState *q = &d->s;
-                rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-                if (g_vk.vids) set_vertex_input(cb, &q->vi);
-                rec_CmdSetDepthTestEnable(cb, VK_FALSE);
-                rec_CmdSetDepthWriteEnable(cb, VK_FALSE);
-                rec_CmdSetDepthCompareOp(cb, q->dop);
-                rec_CmdSetStencilTestEnable(cb, VK_FALSE);
-                for (int fc = 0; fc < 2; fc++) {
-                    VkStencilFaceFlags face = fc ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
-                    const uint32_t *v = q->sface[fc];
-                    rec_CmdSetStencilOp(cb, face, (VkStencilOp)v[0], (VkStencilOp)v[1], (VkStencilOp)v[2], (VkCompareOp)v[3]);
-                    rec_CmdSetStencilCompareMask(cb, face, v[4]);
-                    rec_CmdSetStencilWriteMask(cb, face, v[5]);
-                    rec_CmdSetStencilReference(cb, face, v[6]);
-                }
-                rec_CmdSetBlendConstants(cb, q->bc);
-                rec_CmdSetCullMode(cb, q->cull);
-                rec_CmdSetFrontFace(cb, q->ff);
-                rec_CmdSetPrimitiveTopology(cb, q->topo);
-                rec_CmdSetPrimitiveRestartEnable(cb, q->pre);
-                rec_CmdSetDepthBiasEnable(cb, q->dbe);
-                rec_CmdSetDepthBias(cb, q->db[1], q->db[2], q->db[0]);
-                rec_CmdSetViewport(cb, 0, 1, &q->vp);
-                rec_CmdSetScissor(cb, 0, 1, &q->sc);
-                VkDescriptorSet sets[3] = {d->sets[0], d->sets[1], set2};
-                rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, mp->layout, 0, 3, sets, d->ndyn, d->ndyn ? d->dyn : NULL);
-                struct { uint32_t off; float w, h, eps; } pc = {pv ? (uint32_t)(pv->base + (d->off - pv->lo)) : 0, (float)w, (float)h, eps};
-                rec_CmdPushConstants(cb, mp->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
-                if (d->dc.kind == 1 || (d->dc.kind == 2 && d->dc.indexed)) rec_CmdBindIndexBuffer(cb, q->ib, q->io, q->it);
-                for (int i = 0; i < 17; i++)
-                    if (d->streams & (1u << i)) rec_CmdBindVertexBuffers(cb, (uint32_t)i, 1, &q->vb[i], &q->vo[i]);
-                if (d->dc.kind == 2) rec_CmdDrawIndirect(cb, d->dc.buf, d->dc.off, 1, d->dc.a, d->dc.indexed);
-                else if (d->dc.kind == 1) rec_CmdDrawIndexed(cb, d->dc.a, d->dc.b, 0, d->dc.d, d->dc.e);
-                else rec_CmdDraw(cb, d->dc.a, d->dc.b, d->dc.c, d->dc.e);
-                mo.replayed++;
-            }
-            rec_CmdEndRendering(cb);
-            vk_full_barrier(cb);
-            ss_forget();
-        }
-    }
+    mo_draw(cb, mvb, zv, w, h, n, 0, pos_buf, have_pos);
     // this frame's range, for the next frame's motion (after the draws above read last frame's)
     if (mo.prev && need && need <= mo.prev_cap) {
         static VkBufferCopy *rg;
@@ -14475,6 +14521,34 @@ static void objmv_replay(TexBackend *mvb, VkImageView zv, uint32_t w, uint32_t h
             mo.no_prev, mo.replayed, mo.failed, mo.outside, (unsigned long long)mo.lo, (unsigned long long)mo.hi,
             mo.copied / 1048576.0, mo.npiv, atomic_load(&mo.built));
     }
+}
+
+// (pv_resolve, after pv_prep's camera motion) a menu's character / Pokémon image: its draws kept this frame drawn again
+// into its motion image (mvb, w x h) where its depth (zv) shows them. The summary screen's and the boxes' Pokémon move
+// (breathing, arms, Skeledirge's flames) while the camera stays: with the camera x model motion alone DLSS took their
+// moving edges for still ones - unsteady, with a trail (2026-12-08). Last frame's positions are the mirror's copy the
+// scene's objmv_replay made at the end of last frame (the menu draws these before the scene is resolved).
+// LARECOMP_OBJMV_PV=0: off (camera x model motion only).
+static void objmv_replay_pv(TexBackend *mvb, VkImageView zv, uint32_t w, uint32_t h) {
+    static int on = -1;
+    if (on < 0) on = !ENV("LARECOMP_OBJMV_PV") || atoi(ENV("LARECOMP_OBJMV_PV")) != 0;
+    if (!on || !objmv_on()) return;
+    extern uint64_t vk_frame_counter(void);
+    uint64_t f = vk_frame_counter();
+    pthread_mutex_lock(&mo_mu);
+    int n = mo.frame == f ? mo.n : 0, np = 0;
+    for (int k = 0; k < n; k++) np += mo.d[k].pv == 1;
+    bool have_pos = mo.prev && mo.prev_frame + 1 == f;
+    int r0 = mo.replayed, f0 = mo.failed, o0 = mo.outside;
+    if (np) mo_draw(vk_cmd(), mvb, zv, w, h, n, 1, mo.prev ? mo.prev : xm_buf, have_pos);
+    static int nlog;
+    if (nlog < 3) {
+        nlog++;
+        LOG("[objmv] frame %llu: menu image %ux%u: %d draws kept, %d drawn again, %d without a variant, %d outside last "
+            "frame's copy%s\n", (unsigned long long)f, w, h, np, mo.replayed - r0, mo.failed - f0, mo.outside - o0,
+            have_pos ? "" : " (no copy of last frame's)");
+    }
+    pthread_mutex_unlock(&mo_mu);
 }
 
 // (check) LARECOMP_OBJMV_CHECK=<frame>: that frame's and the next one's picture (the scene drawn, before the temporal
