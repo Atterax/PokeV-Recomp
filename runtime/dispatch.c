@@ -11,6 +11,7 @@
 
 typedef struct { const uint64_t *addrs; const GuestFn *fns; uint64_t count, lo, hi; } FnTable;
 static FnTable tables[GAMELIB_MAX_MODULES];
+static volatile int g_in_fault;  // rt_fault_report: a signal / exception handler is running (no allocating, no guest reads)
 static int ntables;
 
 // HLE stubs live at fake addresses HLE_BASE + 16*i
@@ -113,6 +114,7 @@ void *hle_alloc(uint64_t size) {
     return (void *)a;
 }
 
+static void host_index_prepare(void);
 void dispatch_init(void) {  // (after gamelib_load)
     const GameLibTables *g = gamelib_tables();
     ntables = 0;
@@ -121,6 +123,7 @@ void dispatch_init(void) {  // (after gamelib_load)
         uint64_t n = *m->count;
         if (n) tables[ntables++] = (FnTable){m->addrs, m->fns, n, m->addrs[0], m->addrs[n - 1]};
     }
+    host_index_prepare();
 }
 
 GuestFn dispatch_lookup(uint64_t addr) {
@@ -211,35 +214,72 @@ static int cmp_host(const void *a, const void *b) {
     uint64_t x = ((const uint64_t *)a)[0], y = ((const uint64_t *)b)[0];
     return x < y ? -1 : x > y;
 }
-const char *rt_host_fn_name(uint64_t pc, uint64_t *offset) {
-    static uint64_t (*byhost)[2];  // {host address, guest address}, sorted by host address
-    static uint64_t n;
-    static char name[4][32];
-    static int name_idx;
-    if (!byhost) {
+// The index: {host address, guest address} sorted by host address, built once (it allocates and sorts every function
+// of the game: ~tens of ms). dispatch_init starts a thread that builds it at boot, so a crash handler finds it ready;
+// a handler never builds it itself (malloc / qsort are not safe in a signal handler, and two threads crashing would
+// race on the build), it just gets no f_<addr> name when the thread has not finished. Immutable once published.
+typedef struct { uint64_t (*v)[2]; uint64_t n, tail; } HostIndex;
+static HostIndex *g_hidx;  // (atomic: published with release, read with acquire)
+static pthread_mutex_t g_hidx_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static const HostIndex *host_index(bool build) {
+    HostIndex *h = __atomic_load_n(&g_hidx, __ATOMIC_ACQUIRE);
+    if (h || !build) return h;
+    pthread_mutex_lock(&g_hidx_lock);
+    h = g_hidx;
+    if (!h) {
         uint64_t total = 0, k = 0;
         for (int t = 0; t < ntables; t++) total += tables[t].count;
-        uint64_t (*v)[2] = malloc(total * sizeof *v);
-        if (!v) return NULL;
-        for (int t = 0; t < ntables; t++)
-            for (uint64_t i = 0; i < tables[t].count; i++) {
-                v[k][0] = (uint64_t)(uintptr_t)tables[t].fns[i];
-                v[k++][1] = tables[t].addrs[i];
-            }
-        qsort(v, k, sizeof *v, cmp_host);
-        n = k;
-        byhost = v;
+        uint64_t (*v)[2] = total ? malloc(total * sizeof *v) : NULL;
+        HostIndex *nh = v ? malloc(sizeof *nh) : NULL;
+        if (nh) {
+            for (int t = 0; t < ntables; t++)
+                for (uint64_t i = 0; i < tables[t].count; i++) {
+                    v[k][0] = (uint64_t)(uintptr_t)tables[t].fns[i];
+                    v[k++][1] = tables[t].addrs[i];
+                }
+            qsort(v, k, sizeof *v, cmp_host);
+            // How far past the last function a pc may be and still be "in" it: the largest gap between neighbours
+            // (so it is about a function's length, not the old fixed 1 MiB that named whatever was mapped after the image).
+            uint64_t tail = 0x1000;
+            for (uint64_t i = 1; i < k; i++)
+                if (v[i][0] - v[i - 1][0] > tail && v[i][0] - v[i - 1][0] <= 0x100000) tail = v[i][0] - v[i - 1][0];
+            nh->v = v, nh->n = k, nh->tail = tail;
+            __atomic_store_n(&g_hidx, nh, __ATOMIC_RELEASE);
+            h = nh;
+        } else {
+            free(v);
+        }
     }
-    uint64_t lo = 0, hi = n;  // last entry with host address <= pc
+    pthread_mutex_unlock(&g_hidx_lock);
+    return h;
+}
+
+static void *host_index_thread(void *a) { (void)a; host_index(true); return NULL; }
+static void host_index_prepare(void) {  // (dispatch_init, once: the tables do not change after it)
+    static int started;
+    pthread_t t;
+    if (started++ || __atomic_load_n(&g_hidx, __ATOMIC_ACQUIRE)) return;
+    if (!pthread_create(&t, NULL, host_index_thread, NULL)) pthread_detach(t);
+}
+
+const char *rt_host_fn_name(uint64_t pc, uint64_t *offset) {
+    static char name[4][32];
+    static int name_idx;
+    const HostIndex *h = host_index(!g_in_fault);  // (a fault handler uses what is ready)
+    if (!h || !h->n) return NULL;
+    uint64_t lo = 0, hi = h->n;  // last entry with host address <= pc
     while (lo < hi) {
         uint64_t mid = (lo + hi) / 2;
-        if (byhost[mid][0] <= pc) lo = mid + 1;
+        if (h->v[mid][0] <= pc) lo = mid + 1;
         else hi = mid;
     }
-    if (!lo || pc - byhost[lo - 1][0] > 0x100000) return NULL;
+    if (!lo) return NULL;
+    uint64_t d = pc - h->v[lo - 1][0];
+    if (d > (lo == h->n ? h->tail : 0x100000)) return NULL;  // (beyond the last function: not in the image)
     char *buf = name[(name_idx++) & 3];
-    snprintf(buf, sizeof(name[0]), "f_%llx", (unsigned long long)byhost[lo - 1][1]);
-    if (offset) *offset = pc - byhost[lo - 1][0];
+    snprintf(buf, sizeof(name[0]), "f_%llx", (unsigned long long)h->v[lo - 1][1]);
+    if (offset) *offset = d;
     return buf;
 }
 
@@ -250,17 +290,16 @@ static const char *host_sym(uint64_t pc, uint64_t *offset) {
 }
 
 // ---- crash diagnostics' view of the guest (runtime/diag.h)
+// (The reads: runtime/diag.c's range check, which cannot wrap; refused outright while a fault report runs - the guest
+// stack may be what faulted - and for any address outside the guest window.)
+static const DiagWindow g_diag_window = {GUEST_LO, GUEST_HI};
 static bool diag_read64(void *ctx, uint64_t a, uint64_t *out) {
     (void)ctx;
-    if (a < GUEST_LO || a + 8 > GUEST_HI || (a & 7)) return false;  // (the guest window only, as svcBreak always did)
-    *out = *(const uint64_t *)(uintptr_t)a;
-    return true;
+    return !g_in_fault && diag_window_read64(&g_diag_window, a, out);
 }
 static bool diag_read32(void *ctx, uint64_t a, uint32_t *out) {
     (void)ctx;
-    if (a < GUEST_LO || a + 4 > GUEST_HI || (a & 3)) return false;
-    *out = *(const uint32_t *)(uintptr_t)a;
-    return true;
+    return !g_in_fault && diag_window_read32(&g_diag_window, a, out);
 }
 static bool diag_module(void *ctx, uint64_t a, const char **name, uint64_t *off) {
     (void)ctx;
@@ -277,8 +316,6 @@ const struct DiagEnv *rt_diag_env(void) {
     static const DiagEnv env = {diag_read64, diag_read32, diag_module, diag_symbol, NULL};
     return &env;
 }
-static volatile int g_in_fault;  // rt_fault_report: a signal / exception handler is running (guest stack unreadable at will)
-
 void rt_fatal_trace(void) {
     fprintf(stderr, "host backtrace (guest functions are f_<addr>):\n");
     plat_print_backtrace();
@@ -288,8 +325,8 @@ void rt_fatal_trace(void) {
         const DiagEnv *env = (const DiagEnv *)rt_diag_env();
         uint64_t tid = 0, entry = 0;
         uint32_t handle = 0, last_cmd = 0;
-        const char *last_svc = NULL;
-        kernel_current_thread_info(&tid, &handle, &entry, &last_svc, &last_cmd);
+        char last_svc[32] = "";
+        kernel_current_thread_info(&tid, &handle, &entry, last_svc, sizeof last_svc, &last_cmd);
         diag_thread_str(th, sizeof th, env, tid, handle, entry, last_svc, last_cmd);
         diag_regs_str(regs, sizeof regs, c->x, c->sp, 0);
         fprintf(stderr, "[crash] %s\n%s", th, regs);

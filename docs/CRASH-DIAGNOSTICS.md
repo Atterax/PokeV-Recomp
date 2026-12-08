@@ -29,21 +29,50 @@ a bad frame pointer would fault again inside the handler.
 
 ## Reading it
 
-- **Guest addresses** are shown as `module+offset` (`main`, `sdk`, ...; the offset is into the NSO as loaded at
-  its base, so it matches the generator's addresses once the module base is added) plus `(symbol+off)` when a function
-  symbol *whose size covers the address* exists. Z-A's `main` is stripped, so usually there is no symbol: the line then
-  has only `module+offset`. That is deliberate: the nearest earlier symbol would name the wrong function.
-  Look the address up in `generated/` (`f_<addr>`) or in a disassembly.
-- **Result codes** print as `0xHEX (2XXX-YYYY, module M desc D)`; a name (`= InvalidHandle`, `Kernel`, `FS`) appears
-  only for the few values `runtime/diag.c` lists. No name means unknown, not "nothing".
+- **Guest addresses** are shown as `module+offset` (`main`, `sdk`, `subsdkN`: the module the pc is inside; offset
+  from its load base, so `base + offset` is the generator's `f_<addr>`) plus `(symbol+off)` when a function symbol
+  *whose size covers the address* exists. Symbols come from each module's **dynamic symbol table only**
+  (`DT_HASH`, `runtime/loader.c`): a function the NSO does not export has none, whatever the binary's other
+  symbol data. Whether a given Z-A module's table covers a given address has not been checked against the real
+  binaries: with no symbol the line is just `module+offset`, which is always available inside a loaded module (outside
+  every module, e.g. an HLE stub address, it says so). The nearest earlier symbol is deliberately never used.
+- **Result codes** print as `0xHEX (2XXX-YYYY, module M desc D)`. A name is added only for a result with a source in
+  `k_results` (`runtime/diag.c`): 0 (the runtime's own `R_OK`), `0xE401` InvalidHandle and `0xEA01` TimedOut
+  (switchbrew.org/wiki/Error_codes, oldid=14808), and the module names Svc (1) and Fs (2). Every other result stays
+  numeric. Add a name only with a source next to it.
 - **Break reasons** (`x0 & 0xFF`): Panic, Assert, User, PreLoadDll, PostLoadDll, PreUnloadDll, PostUnloadDll,
   CppException. Bit 31 is a notification (logged, not fatal, as before).
 - **What the runtime cannot tell you**: which assertion fired. nn::diag's message text is not passed to `svcBreak`.
-  Only an abort's `Result` (size-4 info block) is decoded; any other info block is reported as not decoded. The guest pc
-  and call chain are the way to the check. A result of `0x0` means the check was not a failed Result.
+  Any break with a 4-byte info block is read as a Result (as the runtime always did): `0` reads "0 is Success; the
+  info block may not contain a Result for this break" - it is not known what that block holds. Other sizes are not
+  decoded. The guest pc and call chain are the way to the check.
+- **Guest call chain**: the frame-pointer chain from x29. Only as good as the guest's frame records: code built
+  without frame pointers (or using x29 as a general register) gives a short or wrong chain; the walk stops at an
+  unreadable, misaligned or non-climbing frame and says why. x29 and x30 are not promoted into C locals
+  (`tools/regpromote.py` promotes x19..x28 only), so at an svc or any runtime call from guest code they are the
+  values the guest had. In a *host fault* in the middle of recompiled code they are "as last stored", and the walk
+  is not run at all (see below).
+- **Registers**: the Cpu struct's. Inside a recompiled function **x19..x28 can be stale** (the function keeps them
+  in C locals and writes them back at its exits), so the dump says so. Do not read them as the crash-time values.
 - **Thread**: id, handle and entry function. The guest thread's *name* is kept in guest memory by nn::os and is not
-  tracked by the runtime, so the line says so. "last IPC" is the last service request that thread sent, a clue to
-  what it was doing, **not** a cause.
+  tracked by the runtime, so the line says so. "last IPC" is the last request that thread sent (CMIF, TIPC, or a
+  control message shown as `(control)`): a clue to what it was doing, **not** a cause. It is written only by the
+  thread itself; a fault in the middle of its 31-byte name copy could show a mix of the old and new name (always
+  terminated), and the close-session message does not update it.
+
+## Safety rules the diagnostics follow
+
+- Guest memory is read only through `diag_window_read64/32` (`runtime/diag.c`): a range check that cannot wrap
+  (`len <= hi - addr`, never `addr + len`), alignment, and the guest window only. An address inside the window is
+  not known to be readable: the reads happen outside signal handlers (svcBreak, FATAL), where Windows commits the
+  page on demand, and **every read is refused while a fault report runs** (`g_in_fault`), so a fault report never
+  walks the stack it may have crashed on.
+- No allocation or locking in the report: fixed stack buffers, `diag.c` takes only its own table mutex (never
+  `g_klock`) and only in the service-command note, which no fatal path calls.
+- The host symbol index (`rt_host_fn_name`, `f_<addr>` names) is built by a thread started in `dispatch_init`. A fault
+  handler never builds it (malloc/qsort are not async-signal-safe): if the thread has not finished, host frames in
+  the game code just have no `f_<addr>` name. A pc past the last function is named only within the largest gap
+  between functions, not the old fixed 1 MiB.
 
 ## Service commands that nothing implements
 
@@ -56,20 +85,31 @@ a bad frame pointer would fault again inside the handler.
 | `failed: answered with an error` | the runtime answered with an error result |
 
 Behaviour is unchanged: every command is answered exactly as before. A repeating command is logged at its 1st,
-10th, 100th and 1000th call only. Command names (`SetTerminateResult`, ...) are shown only for commands in `k_am`;
+10th, 100th and 1000th call only. The table (63 commands, mutex-protected) never silences new commands: past it
+they share one counter, and the line says so. Command names (`SetTerminateResult`, ...) are shown only for commands in `k_am`;
 add a name there only once checked against switchbrew / libnx. `IApplicationFunctions::SetTerminateResult`'s argument
-is also stored so a later svcBreak report can quote it (the call is still answered ok).
+is also stored (atomically; reset when the game reboots in place) so a later svcBreak report can quote it - the last
+value any thread set; the call is still answered ok. "Ignored on purpose" in the log means *on the runtime's list of
+commands known to be harmless to skip*, not a recorded design decision.
 
 ## Platforms
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | guest report (`[break]`, frames, registers, thread) | same | same | same (portable code) |
-| host backtrace | `backtrace` + `dladdr` (exported symbols; offsets for `addr2line`) | `RtlCaptureStackBackTrace` | `backtrace` + `dladdr` |
-| recompiled guest functions named `f_<addr>` in the host backtrace | yes | yes | yes (before: raw `backtrace_symbols` lines, none named) |
-| non-exported host functions | `PokeV-Recomp+offset` | `PokeV-Recomp+offset` | `(no symbol)` |
+| host backtrace | `backtrace` + `dladdr` | `RtlCaptureStackBackTrace` | `backtrace` + `dladdr`, **written to match Linux's logic, never compiled or run** |
+| recompiled guest functions named `f_<addr>` | frames in our image with no exported symbol | frames with no symbol | same rule as Linux |
+| non-exported host functions | `module+offset` | `PokeV-Recomp+offset` | `module+offset` |
 
-The macOS backtrace change was written without a macOS build available: check it on a Mac before relying on it.
+macOS: the first version tried guest names before the system's symbols and could mislabel host frames; it now follows
+Linux's order. It still has not been built: CI's macOS job (`.github/workflows/ci.yml`) compiles it on the first
+push, which has not happened for this branch. `dladdr` on macOS may also return local symbols, which only changes
+which name a frame in our own image gets.
+
+Tests: `python3 tools/test_diag.py` (in CI on all three platforms, but CI has not run it yet). It checks the
+formatter, the real guest-window read helpers against a real mapping with unreadable pages around it (a rejected
+read that dereferenced would kill the test), and the note table under 8 threads. It does not run the kernel, a
+real `svcBreak` or a host fault.
 
 ## Using it on a user report
 

@@ -45,9 +45,11 @@ uint32_t g_am_terminate_result = 0xFFFFFFFFu;  // (runtime/diag.h: svcBreak's re
 // logged at its 1st, 10th, 100th and 1000th call instead of every time (runtime/diag.c).
 static void am_unhandled(const char *iface, const IpcReq *req) {
     uint32_t count;
-    if (!diag_hle_note(iface, req->cmd, &count)) return;
+    bool shared;
+    if (!diag_hle_note(iface, req->cmd, &count, &shared)) return;
     char line[256];
-    diag_hle_line(line, sizeof line, iface, req->cmd, diag_am_cmd_kind(iface, req->cmd), kernel_current_thread_id(), count);
+    diag_hle_line(line, sizeof line, iface, req->cmd, diag_am_cmd_kind(iface, req->cmd), kernel_current_thread_id(), count,
+                  shared);
     LOG("[am] %s\n", line);
 }
 #define UNHANDLED(iface) am_unhandled(iface, req)
@@ -188,7 +190,11 @@ static void application_functions(Service *s, IpcReq *req, IpcResp *resp) {
     case 40: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;  // NotifyRunning
     case 130: case 140: resp->copy_handles[resp->ncopy++] = new_event(); break;
     case 22:  // SetTerminateResult(Result): only recorded (still answered ok, as before), for a later svcBreak's report
-        if (req->data_size >= 4) g_am_terminate_result = IN(uint32_t, 0);
+        // (data_size is raw_words * 4 - 32 for a CMIF request (runtime/ipc.c): it counts the message's padding, so it
+        // is only a bound - on a domain session it is 16 more - and a call without the argument could read padding.
+        // The read stays inside the message buffer. Atomic: any thread calls this and svcBreak's report reads it on
+        // another.)
+        if (req->data_size >= 4) __atomic_store_n(&g_am_terminate_result, IN(uint32_t, 0), __ATOMIC_RELAXED);
         UNHANDLED("IApplicationFunctions");
         break;
     default: UNHANDLED("IApplicationFunctions");

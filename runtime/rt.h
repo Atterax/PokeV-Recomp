@@ -95,7 +95,8 @@ struct DiagEnv;
 const struct DiagEnv *rt_diag_env(void);
 extern uint32_t g_am_terminate_result;  // IApplicationFunctions::SetTerminateResult's last argument (0xffffffff: never)
 // The calling guest thread: id, handle, entry, and the service and command of its last IPC request
-bool kernel_current_thread_info(uint64_t *id, uint32_t *handle, uint64_t *entry, const char **last_svc, uint32_t *last_cmd);
+bool kernel_current_thread_info(uint64_t *id, uint32_t *handle, uint64_t *entry, char *last_svc, size_t last_svc_n,
+                                uint32_t *last_cmd);
 void kernel_note_ipc(const char *svc, uint32_t cmd);
 uint64_t kernel_current_thread_id(void);
 extern int rt_romfs_files;

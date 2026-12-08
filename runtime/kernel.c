@@ -450,15 +450,27 @@ uint32_t kernel_current_thread_handle(void) { return t_cur ? t_cur->handle : 0; 
 Cpu *kernel_current_cpu(void) { return t_cur ? &t_cur->cpu : NULL; }
 KThread *kernel_current_thread(void) { return t_cur; }
 uint64_t kernel_current_thread_id(void) { return t_cur ? t_cur->id : 0; }
-bool kernel_current_thread_info(uint64_t *id, uint32_t *handle, uint64_t *entry, const char **last_svc, uint32_t *last_cmd) {
+// The thread's own record: only it writes last_ipc_*, and it is the one reporting (a crash on this thread), so no lock.
+// The name is copied out bounded and terminated: a signal that interrupted kernel_note_ipc's copy leaves a mix of the
+// old and new name (documented limit), never an unterminated string.
+bool kernel_current_thread_info(uint64_t *id, uint32_t *handle, uint64_t *entry, char *last_svc, size_t last_svc_n,
+                                uint32_t *last_cmd) {
     if (!t_cur) return false;
     *id = t_cur->id, *handle = t_cur->handle, *entry = t_cur->entry;
-    *last_svc = t_cur->last_ipc_svc, *last_cmd = t_cur->last_ipc_cmd;
+    size_t i = 0;
+    for (; last_svc_n && i + 1 < last_svc_n && i < sizeof t_cur->last_ipc_svc && t_cur->last_ipc_svc[i]; i++)
+        last_svc[i] = t_cur->last_ipc_svc[i];
+    if (last_svc_n) last_svc[i] = 0;
+    *last_cmd = t_cur->last_ipc_cmd;
     return true;
 }
-void kernel_note_ipc(const char *svc, uint32_t cmd) {  // (a name copy and a store per request: no lock, the thread's own)
+void kernel_note_ipc(const char *svc, uint32_t cmd) {  // (per request: a bounded copy of <= 31 bytes and a store, no lock)
     if (!t_cur) return;
-    snprintf(t_cur->last_ipc_svc, sizeof t_cur->last_ipc_svc, "%s", svc ? svc : "?");
+    char *d = t_cur->last_ipc_svc;
+    if (!svc) svc = "?";
+    size_t i = 0;
+    for (; i < sizeof t_cur->last_ipc_svc - 1 && svc[i]; i++) d[i] = svc[i];
+    d[i] = 0;  // (always terminated, also for a reader interrupting this thread inside the copy)
     t_cur->last_ipc_cmd = cmd;
 }
 
@@ -1067,9 +1079,10 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
             const DiagEnv *env = (const DiagEnv *)rt_diag_env();
             uint64_t tid = 0, entry = 0;
             uint32_t th_handle = 0, last_cmd = 0;
-            const char *last_svc = NULL;
-            kernel_current_thread_info(&tid, &th_handle, &entry, &last_svc, &last_cmd);
-            diag_break_report(rep, sizeof rep, env, x[0], x[1], x[2], pc, g_am_terminate_result);
+            char last_svc[32] = "";
+            kernel_current_thread_info(&tid, &th_handle, &entry, last_svc, sizeof last_svc, &last_cmd);
+            diag_break_report(rep, sizeof rep, env, x[0], x[1], x[2], pc,
+                              __atomic_load_n(&g_am_terminate_result, __ATOMIC_RELAXED));
             diag_thread_str(th, sizeof th, env, tid, th_handle, entry, last_svc, last_cmd);
             diag_guest_frames(fr, sizeof fr, env, pc, c->x[30], c->x[29], 24);
             LOG("%s[break] %s\n%s", rep, th, fr);

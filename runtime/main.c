@@ -187,6 +187,7 @@ static void teardown(void) {
     for (const ResetFn *p = start; p < stop; p++)
         if (*p) { (*p)(); n++; }
     kernel_reset();
+    __atomic_store_n(&g_am_terminate_result, 0xFFFFFFFFu, __ATOMIC_RELAXED);  // (the next boot is a new process image for a report)
     if (!plat_reset_guest(GUEST_LO, GUEST_HI)) FATAL("cannot reset guest memory\n");
     backend_guest_memory_reset();
     g_nmodules = 0;

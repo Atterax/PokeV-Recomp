@@ -229,21 +229,28 @@ void plat_notice(const char *text) {
 
 const char *rt_host_fn_name(uint64_t pc, uint64_t *offset);  // runtime/dispatch.c
 
-// Same lines as Linux's: the recompiled guest functions by name (f_<addr>: the system's symbol lookup only knows the
-// executable as a whole - before, macOS logs had raw backtrace_symbols lines and no guest function at all).
+// The same logic as Linux's (runtime/platform/linux.c plat_print_backtrace): the system's symbol first, and a recompiled
+// guest function's name (f_<addr>) only for a frame inside this executable's own image with no symbol - a frame of
+// another library is never named as a guest function (the first version of this tried the guest names first and could
+// mislabel host frames). NOT compiled or run on macOS: dladdr there may also name local symbols, which only changes
+// which name a frame in our image gets. (Before: raw backtrace_symbols lines, no guest function named at all.)
 void plat_print_backtrace(void) {
     void *bt[64];
     int n = backtrace(bt, 64);
+    Dl_info self = {0};
+    dladdr((void *)plat_print_backtrace, &self);
     for (int i = 0; i < n; i++) {
         uint64_t pc = (uint64_t)(uintptr_t)bt[i], off = 0;
-        const char *g = rt_host_fn_name(pc, &off);
         Dl_info di = {0};
-        if (g) fprintf(stderr, "  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, g, (unsigned long long)off);
-        else if (dladdr(bt[i], &di) && di.dli_sname)
-            fprintf(stderr, "  #%-2d %016llx %s+%llx (%s)\n", i, (unsigned long long)pc, di.dli_sname,
-                    (unsigned long long)(pc - (uint64_t)(uintptr_t)di.dli_saddr),
-                    di.dli_fname ? (strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname) : "?");
-        else fprintf(stderr, "  #%-2d %016llx (no symbol)\n", i, (unsigned long long)pc);
+        if (!dladdr(bt[i], &di)) memset(&di, 0, sizeof di);
+        bool ours = di.dli_fbase && di.dli_fbase == self.dli_fbase;
+        const char *s = di.dli_sname;
+        if (s) off = pc - (uint64_t)(uintptr_t)di.dli_saddr;
+        else if (ours) s = rt_host_fn_name(pc, &off);
+        const char *mod = di.dli_fname ? (strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname) : "?";
+        uint64_t moff = pc - (uint64_t)(uintptr_t)di.dli_fbase;
+        if (s) fprintf(stderr, "  #%-2d %016llx %s+%llx (%s)\n", i, (unsigned long long)pc, s, (unsigned long long)off, mod);
+        else fprintf(stderr, "  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, mod, (unsigned long long)moff);
     }
 }
 

@@ -15,5 +15,5 @@ cc = shlex.split(os.environ.get('CC', '')) or [shutil.which('clang') and 'clang'
 with tempfile.TemporaryDirectory() as d:
     exe = Path(d) / ('diag-test.exe' if sys.platform == 'win32' else 'diag-test')
     subprocess.run(cc + ['-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-Iruntime', 'runtime/diag.c',
-                         'tools/test_diag.c', '-o', str(exe)], cwd=ROOT, check=True)
+                         'tools/test_diag.c', '-o', str(exe), '-pthread'], cwd=ROOT, check=True)
     sys.exit(subprocess.run([str(exe)], cwd=ROOT).returncode)

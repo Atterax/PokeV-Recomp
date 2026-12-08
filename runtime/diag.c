@@ -2,6 +2,7 @@
 #include "diag.h"
 
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -19,24 +20,47 @@ static void put(Out *o, const char *fmt, ...) {
 }
 #define OUT_INIT(buf, size) Out o = {(buf), (size), 0}; if ((size)) (buf)[0] = 0
 
+// ---- guest window
+
+bool diag_range_ok(const DiagWindow *w, uint64_t addr, uint64_t len, uint64_t align) {
+    if (!w || w->hi <= w->lo) return false;
+    if (align > 1 && (addr & (align - 1))) return false;
+    if (addr < w->lo || addr >= w->hi) return false;
+    // (subtraction only: hi - addr is positive here, so nothing wraps; addr + len could)
+    return len <= w->hi - addr;
+}
+
+bool diag_window_read64(const DiagWindow *w, uint64_t addr, uint64_t *out) {
+    if (!diag_range_ok(w, addr, sizeof *out, sizeof *out)) return false;
+    memcpy(out, (const void *)(uintptr_t)addr, sizeof *out);
+    return true;
+}
+
+bool diag_window_read32(const DiagWindow *w, uint64_t addr, uint32_t *out) {
+    if (!diag_range_ok(w, addr, sizeof *out, sizeof *out)) return false;
+    memcpy(out, (const void *)(uintptr_t)addr, sizeof *out);
+    return true;
+}
+
 // ---- results
 
-// The results this runtime returns itself (runtime/ipc.c, kernel.c) and a few the games are known to check.
+// Names are added only for results with a source; every other result stays numeric. Sources:
+//  - 0: the runtime's own R_OK (runtime/kernel.c: #define R_OK 0), the value every SVC returns on success.
+//  - 0xE401 InvalidHandle (module 1, desc 114) and 0xEA01 TimedOut (module 1, desc 117): switchbrew.org/wiki/Error_codes
+//    (Result Errors table, revision oldid=14808, read 2026-12-07).
+// (Not listed: 0xCC01 is desc 102, "InvalidAddress" on that page - not "InvalidState", which an earlier version of this
+// table had; the other names it had did not match the page and were removed.)
 static const struct { uint32_t rc; const char *name; } k_results[] = {
     {0x0, "success"},
     {0xE401, "InvalidHandle"},
     {0xEA01, "TimedOut"},
-    {0xF001, "Cancelled"},
-    {0xE001, "InvalidSize"},
-    {0xCE01, "NotFound"},
-    {0x6C01, "OutOfResource"},
-    {0xCC01, "InvalidState"},
 };
 
+// The modules' names as that page's Modules table gives them (module 1 is "Svc": the kernel's SVC results).
 static const char *module_name(uint32_t module) {
     switch (module) {
-    case 1: return "Kernel";
-    case 2: return "FS";
+    case 1: return "Svc";
+    case 2: return "Fs";
     default: return NULL;
     }
 }
@@ -92,7 +116,7 @@ void diag_break_report(char *out, size_t n, const DiagEnv *env, uint64_t reason,
         if (env && env->read32 && env->read32(env->ctx, info, &rc)) {
             diag_result_str(r, sizeof r, rc);
             put(&o, "[break] the info block holds the failed result %s\n", r);
-            if (!rc) put(&o, "[break] (a zero result is not an error: the game aborted on a check that is not a Result)\n");
+            if (!rc) put(&o, "[break] 0 is Success; the info block may not contain a Result for this break.\n");
         } else {
             put(&o, "[break] the info block at 0x%" PRIx64 " could not be read\n", info);
         }
@@ -142,9 +166,11 @@ void diag_regs_str(char *out, size_t n, const uint64_t x[32], uint64_t sp, uint6
     if (pc) put(&o, " pc=%" PRIx64, pc);
     put(&o, "\n");
     for (int i = 0; i < 31; i += 4) {
-        for (int j = i; j < i + 4 && j < 31; j++) put(&o, "%s x%-2d %016" PRIx64, j == i ? " " : " ", j, x[j]);
+        for (int j = i; j < i + 4 && j < 31; j++) put(&o, " x%-2d %016" PRIx64, j, x[j]);
         put(&o, "\n");
     }
+    put(&o, "  (as in the Cpu struct: x19-x28 can be stale inside a recompiled function, which keeps them in locals;\n"
+            "   x29/x30 are not promoted, but are as last stored)\n");
 }
 
 void diag_thread_str(char *out, size_t n, const DiagEnv *env, uint64_t id, uint32_t handle, uint64_t entry,
@@ -182,28 +208,44 @@ DiagHleKind diag_am_cmd_kind(const char *iface, uint32_t cmd) {
     return DIAG_HLE_UNHANDLED;
 }
 
-enum { SEEN_MAX = 64 };
-static struct { char iface[32]; uint32_t cmd, count; } g_seen[SEEN_MAX];
-static int g_nseen;
+// (Slot DIAG_HLE_SEEN - 1 is the shared overflow slot: every command past the table counts there.)
+static struct { char iface[32]; uint32_t cmd, count; } g_seen[DIAG_HLE_SEEN];
+static int g_nseen;  // real entries, at most DIAG_HLE_SEEN - 1
+static pthread_mutex_t g_seen_lock = PTHREAD_MUTEX_INITIALIZER;  // (its own: never the kernel's lock)
 
-bool diag_hle_note(const char *iface, uint32_t cmd, uint32_t *count) {
+bool diag_hle_note(const char *iface, uint32_t cmd, uint32_t *count, bool *shared) {
+    bool is_shared = false;
+    pthread_mutex_lock(&g_seen_lock);
     int i = 0;
     for (; i < g_nseen; i++)
         if (g_seen[i].cmd == cmd && !strncmp(g_seen[i].iface, iface, sizeof g_seen[i].iface - 1)) break;
     if (i == g_nseen) {
-        if (g_nseen == SEEN_MAX) { if (count) *count = 1; return false; }  // (table full: stay quiet)
-        snprintf(g_seen[i].iface, sizeof g_seen[i].iface, "%s", iface);
-        g_seen[i].cmd = cmd;
-        g_nseen++;
+        if (g_nseen < DIAG_HLE_SEEN - 1) {
+            snprintf(g_seen[i].iface, sizeof g_seen[i].iface, "%s", iface);
+            g_seen[i].cmd = cmd;
+            g_nseen++;
+        } else {
+            i = DIAG_HLE_SEEN - 1;
+            is_shared = true;
+        }
     }
-    uint32_t c = ++g_seen[i].count;
+    uint32_t c = g_seen[i].count;
+    if (c != UINT32_MAX) g_seen[i].count = ++c;  // (stops: a wrapped count would log "the first one" again)
+    pthread_mutex_unlock(&g_seen_lock);
     if (count) *count = c;
+    if (shared) *shared = is_shared;
     return c == 1 || c == 10 || c == 100 || c == 1000;
 }
 
-void diag_hle_reset(void) { memset(g_seen, 0, sizeof g_seen); g_nseen = 0; }
+void diag_hle_reset(void) {
+    pthread_mutex_lock(&g_seen_lock);
+    memset(g_seen, 0, sizeof g_seen);
+    g_nseen = 0;
+    pthread_mutex_unlock(&g_seen_lock);
+}
 
-void diag_hle_line(char *out, size_t n, const char *iface, uint32_t cmd, DiagHleKind kind, uint64_t tid, uint32_t count) {
+void diag_hle_line(char *out, size_t n, const char *iface, uint32_t cmd, DiagHleKind kind, uint64_t tid, uint32_t count,
+                   bool shared) {
     OUT_INIT(out, n);
     const char *name = diag_am_cmd_name(iface, cmd);
     put(&o, "%s cmd %u", iface, cmd);
@@ -215,4 +257,5 @@ void diag_hle_line(char *out, size_t n, const char *iface, uint32_t cmd, DiagHle
     }
     put(&o, ", tid %" PRIu64, tid);
     if (count > 1) put(&o, ", %u times so far", count);
+    if (shared) put(&o, " (the count is shared with every other command past the table's %d)", DIAG_HLE_SEEN - 1);
 }
