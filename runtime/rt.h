@@ -75,6 +75,7 @@ extern int g_nmodules;
 void loader_load(const char *exefs_dir);  // (again after a reboot: modules are reloaded into wiped memory)
 uint64_t loader_find_symbol(const char *name);
 const char *loader_symbol_at(uint64_t addr, uint64_t *offset);
+const char *loader_symbol_covering(uint64_t addr, uint64_t *offset);  // only a symbol whose size holds addr
 
 // ---- dispatch.c
 typedef void (*HostFn)(Cpu *c);
@@ -88,6 +89,21 @@ void rt_fatal_trace(void) __attribute__((noreturn));
 void rt_fatal_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void rt_crash_fault(const char *what, uint64_t fa, uint64_t pc);
 void rt_crash_explain(char *out, size_t n, const char *log_path);
+// runtime/diag.h: the facts for crash reports. The env reads guest memory only inside the guest window (never a
+// signal-context caller's job: rt_fatal_trace skips the stack walk after a fault) and names addresses by module.
+struct DiagEnv;
+const struct DiagEnv *rt_diag_env(void);
+extern uint32_t g_am_terminate_result;  // IApplicationFunctions::SetTerminateResult's last argument (0xffffffff: never)
+// The calling guest thread: id, handle, entry, and the service and command of its last IPC request
+bool kernel_current_thread_info(uint64_t *id, uint32_t *handle, uint64_t *entry, char *last_svc, size_t last_svc_n,
+                                uint32_t *last_cmd);
+void kernel_note_ipc(const char *svc, uint32_t cmd);
+// The Cpu the calling thread is running guest code on: its fiber's own when it is on a fiber (hle/fiber.c records it at
+// every resume), else the thread's. Crash reports only (kernel_current_cpu stays the thread's: other code relies on it).
+// *trusted is false when that Cpu does not belong to this thread (then nothing from it may be shown as the crash's).
+Cpu *kernel_diag_cpu(bool *trusted);
+void kernel_note_run_cpu(Cpu *c);  // hle/fiber.c: this thread now runs on c
+uint64_t kernel_current_thread_id(void);
 extern int rt_romfs_files;
 void crash_handler_install(void);  // per thread (alternate signal stack)
 

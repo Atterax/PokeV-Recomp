@@ -36,6 +36,8 @@ Machine-specific paths (game files, install folder) are in `CLAUDE.local.md` whe
   prepares them at its GPU device setup (`shader_prep_boot`, ~0.2 s warm; `LARECOMP_SHADER_PREP=0` off). Not from the
   start screen: before boot the guest memory window is Zelda's and the translations would bake the wrong one in.
 - `runtime/crash_explain.c`: the crash dialog's plain-language explanation.
+- `runtime/diag.c`: crash-report formatting (svcBreak `[break]` lines, guest frames as module+offset, result codes,
+  unhandled-service-command lines with a rate limit); pure, tested by `tools/test_diag.py`; `docs/CRASH-DIAGNOSTICS.md`.
 - `runtime/nvn/vulkan/device.c`: present, `[mem]` and `[scale]` log lines, screenshots.
 - `runtime/nvn/maxwell/translate.c`: Maxwell shader -> GLSL/MSL.
 - `runtime/ui/launcher.mm`: the start screen (game-file setup, save import, update check).

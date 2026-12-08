@@ -20,6 +20,7 @@
 
 void rt_fatal_msg(const char *fmt, ...) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); }
 void rt_fatal_trace(void) { abort(); }
+void kernel_note_run_cpu(Cpu *c) { (void)c; }  // (kernel.c's crash-report note of the Cpu a thread runs on: not under test here)
 
 // guest memory: one FiberType (0x40 stack base, 0x48 stack size, 0x50 context, 0x20 state) with its stack, and the
 // two threads' own contexts (the SDK keeps a thread's on its stack, in SwitchToFiber)
