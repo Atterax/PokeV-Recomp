@@ -283,6 +283,11 @@ typedef struct { NxeHostClass c; int family; uint8_t a[16]; } NxeAddr;
 static NxeAddr g_addrs[16];
 static int g_naddr, g_next;
 static NxeAddr g_npln;  // the last NPLN tenant address (for the lost-address fallback)
+// (NNCS table: diagnostics only - the NAT-check summary in bsd.c. Two limits, both on purpose. A datagram is attributed by
+// its (family, IP, port) alone, so two servers resolved to the same IP and port (nncs1-* and nncs2-* pointed at one host)
+// can't be told apart: the later registration wins and the summary shows the traffic under it. Distinct ports on one IP
+// stay distinct. And the table is not cleared by the in-place reboot, like g_addrs above: the next GetAddrInfo of the
+// nncs hosts overwrites its entries, and a stale one only labels datagrams to an address the game resolved before.)
 typedef struct { NxeNncsServer srv; int family; uint16_t port; uint8_t a[16]; } NxeNncsAddr;
 static NxeNncsAddr g_nncs_addrs[16];
 static int g_nnncs, g_nncs_next;

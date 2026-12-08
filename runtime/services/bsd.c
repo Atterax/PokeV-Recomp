@@ -129,6 +129,9 @@ RT_ON_RESET(bsd_reset) { bsd_close_all(); }
 static const char *nxe_kind(const BsdSocket *bs) { return bs->type == BSD_SOCK_DGRAM ? "udp" : "tcp"; }
 static void nxe_tx(BsdSocket *bs, int r, const void *dst, size_t dlen) {
     if (r <= 0) return;
+    // (NAT-check datagrams: counted per NNCS server for the close summary. A socket that has no class yet gets NCS here,
+    // before the address-class lookup below: when nncs1-* shares its IP with the NPLN tenant that lookup would call the
+    // socket "tenant", so its "[npln-stage] udp" lines now say ncs-nat - intended. A class already set is never replaced)
     if (bs->type == BSD_SOCK_DGRAM && dst && nxe_profile() == NXE_NPLN_REFERENCE) {
         NxeNncsServer srv = nxe_nncs_of(dst, dlen);
         if (srv == NXE_NNCS_1) {
