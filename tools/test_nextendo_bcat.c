@@ -364,6 +364,24 @@ int main(int argc, char **argv) {
     close_svc(sto);
     printf("[test] 1 & 13. HTTP 200 valid ZIP, async IPC sync, manifest & read passed\n");
 
+    // 19. A cache that fails validation (manifest damaged after a good install) is downloaded again by the sync:
+    // a failed download keeps the damaged folder and still reports 0x1907a (what this call found, not "no cache"),
+    // a good one replaces it atomically and the sync reports success. A VALID cache is left alone (test 15).
+    {
+        FILE *bm = fopen(mpath, "wb");
+        assert(bm && fwrite("corrupt line without fields\n", 1, 28, bm) == 28 && fclose(bm) == 0);
+        assert(!bcat_cache_dir_valid(dest_v));
+        nextendo_bcat_set_test_endpoint("127.0.0.1", port_404, ca_pem, 5);
+        poll_sync(bsvc, &st, &rc);
+        assert(st == BCAT_PROGRESS_DONE && rc == BCAT_RESULT_IO_ERROR);
+        assert(!bcat_cache_dir_valid(dest_v));  // (not removed by the failed attempt)
+        nextendo_bcat_set_test_endpoint("127.0.0.1", port_valid, ca_pem, 5);
+        poll_sync(bsvc, &st, &rc);
+        assert(st == BCAT_PROGRESS_DONE && rc == 0);
+        assert(bcat_cache_dir_valid(dest_v));
+        printf("[test] 19. invalid local cache is downloaded again (failed try keeps it, 0x1907a; good one heals it) passed\n");
+    }
+
     // 15. Valid local cache reused without network download (point at 404 server to prove zero network call)
     nextendo_bcat_set_test_endpoint("127.0.0.1", port_404, ca_pem, 5);
     assert(nextendo_bcat_fetch(NEXTENDO_BCAT_TITLE_VIOLET, dest_v, false) == NEXTENDO_BCAT_CACHED);

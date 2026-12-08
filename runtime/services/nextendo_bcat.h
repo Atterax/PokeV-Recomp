@@ -4,6 +4,13 @@
 // consistency, CRC-32, ZIP Slip, symlinks, ZIP Bomb, bcat.c naming/size limits), generates bcat_manifest.txt with
 // real sizes and MD5 digests in an isolated staging directory, and atomically swaps it into place while preserving
 // any previous valid cache on failure.
+//
+// Trust model: the bundle comes from one fixed host (nextendo.network, /api/bcat/<title id>) over TLS >= 1.2 with the
+// certificate and host name verified against the system's trust store (not net_ca_file, which ssl.c uses for the game's TLS,
+// nor net_redirect_host, which redirects the game's hostnames: this is the runtime's own request). Only HTTP 200 is accepted - a redirect is an error, so
+// the host can't be changed from the server - and 204 / 404 mean "no bundle". The content has no signature of its own:
+// TLS protects the transport, and the ZIP is trusted no further than its limits (size, entries, names, CRC, the same
+// manifest rules bcat.c applies when it reads the cache).
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>

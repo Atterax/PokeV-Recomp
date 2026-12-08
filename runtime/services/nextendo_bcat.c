@@ -1323,6 +1323,9 @@ static NextendoBcatStatus install_zip_locked(const uint8_t *zip_data, size_t zip
 
     // Synchronized commit gate (A2-MEDIUM-3): when require_online is true, hold g_net_state_lock across the
     // backup + swap rename() so net_set_enabled(false) cannot race between the final online check and rename().
+    // Only the (at most two) rename() calls and the removal of a stale backup run under it - the staging, the fsync of
+    // the parent and the removal of the replaced cache are after net_commit_end() - so the launcher's toggle waits
+    // for a rename, not for disk-heavy work. Releasing it earlier would reopen the toggle-OFF race it exists for.
     bool commit_locked = false;
     if (require_online) {
         if (!net_commit_begin()) {
@@ -1718,6 +1721,10 @@ static NextendoBcatStatus nb_https_get(const char *host, uint16_t port, const ch
     memset(&hints, 0, sizeof hints);
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_family = AF_UNSPEC;
+    // (getaddrinfo has no deadline or cancel of its own, and the async variants are per platform - getaddrinfo_a,
+    // GetAddrInfoEx - so a cancel, a net_enabled toggle or bcat_reset (which joins the worker) is seen only after the
+    // resolver returns: its own timeout, not measured here, and a delay rather than a hang. A detached resolver thread
+    // would hide that at the cost of a thread that can outlive the reset; kept simple until it is shown to matter.)
     if (getaddrinfo(host, port_s, &hints, &res) != 0 || !res) return NEXTENDO_BCAT_ERR_NET;
 
     // Non-blocking connect with shared total deadline across all addresses (A2-HIGH-1)
@@ -2120,6 +2127,10 @@ static void bcat_recover_hook(const char *dest_dir) {
     nb_dest_release(tok);
 }
 
+// Registration (hooks for bcat.c): a constructor, so it runs before main on Linux, Windows (MinGW / MSYS2) and macOS
+// (clang) alike - tools/test_nextendo_bcat.py relies on it on all three in CI. It only runs if this object is linked:
+// the Makefile's RT_SRC takes every runtime/services/*.c (wildcard), so keep the file there, and if it ever moves into a
+// static library reference a symbol from it (or call this from an init function) or the hooks silently go missing.
 __attribute__((constructor))
 static void nextendo_bcat_register(void) {
     bcat_set_fetch_hook_ex(bcat_fetch_hook_ex);

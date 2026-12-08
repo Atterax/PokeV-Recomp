@@ -259,6 +259,8 @@ void bcat_set_cache_dir(const char *dir) {
 
 RT_ON_RESET(bcat_reset) {
     __atomic_add_fetch(&g_bcat_generation, 1ull, __ATOMIC_SEQ_CST);
+    // (joins the workers: a connect or handshake in progress sees the cancel within a poll interval; a getaddrinfo in
+    // progress finishes first - the resolver's own timeout, see nextendo_bcat.c, not measured - so a reboot can wait that long)
     bcat_cancel_and_join_all_workers();
     pthread_mutex_lock(&g_bcat_lock);
     g_bcat_title_id = 0;
@@ -1087,6 +1089,7 @@ struct BcatProgress {
     uint64_t app_id;
     uint64_t title_id;
     bool has_opt_dir;
+    uint32_t fail_rc;      // what a failed download reports: NO_CACHE (nothing there) or IO_ERROR (a cache that failed validation)
     char opt_dir[BCAT_NAME_SIZE];
     char root[BCAT_PATH_CAP];
     BcatFetchHook hook;
@@ -1261,7 +1264,7 @@ static Service *bcat_new_progress(uint32_t result) {
 
 static void *bcat_async_sync_worker(void *arg) {
     BcatProgress *p = (BcatProgress *)arg;
-    uint32_t rc = BCAT_RESULT_NO_CACHE;
+    uint32_t rc = p->fail_rc ? p->fail_rc : BCAT_RESULT_NO_CACHE;
 
     if (__atomic_load_n(&p->cancel_req, __ATOMIC_ACQUIRE)) {
         rc = BCAT_RESULT_CANCELLED;
@@ -1345,7 +1348,13 @@ static Service *bcat_start_sync_progress(uint64_t app_id, const char *opt_dir, u
         if (out_rc) *out_rc = rc;
         return bcat_new_progress(rc);
     }
-    if (ls == BCAT_LOAD_NO_CACHE) {
+    // No cache, or one that fails validation (a manifest or MD5 that doesn't match: an interrupted copy, a hand-edited
+    // folder): the downloader gets a try, so a broken cache heals itself instead of staying 0x1907a until the folder is
+    // deleted by hand. nextendo_bcat_fetch_ex checks the cache again and replaces it atomically (the broken one is
+    // only dropped once the new one is in place); a failed download reports what this call found, as before.
+    // A VALID cache is never refreshed here (seed-only: the server gives no version to compare against).
+    if (ls == BCAT_LOAD_NO_CACHE || ls == BCAT_LOAD_IO_ERROR) {
+        const uint32_t fail_rc = ls == BCAT_LOAD_NO_CACHE ? BCAT_RESULT_NO_CACHE : BCAT_RESULT_IO_ERROR;
         pthread_mutex_lock(&g_bcat_lock);
         uint64_t tid = app_id ? app_id : g_bcat_title_id;
         BcatFetchHook hook = g_bcat_fetch_hook;
@@ -1370,6 +1379,7 @@ static Service *bcat_start_sync_progress(uint64_t app_id, const char *opt_dir, u
             p->ev = ev;
             p->app_id = app_id;
             p->title_id = tid;
+            p->fail_rc = fail_rc;
             p->hook = hook;
             p->hook_ex = hook_ex;
             snprintf(p->root, sizeof p->root, "%s", root);
@@ -1408,8 +1418,8 @@ static Service *bcat_start_sync_progress(uint64_t app_id, const char *opt_dir, u
             if (out_async) *out_async = true;
             return svc;
         }
-        if (out_rc) *out_rc = BCAT_RESULT_NO_CACHE;
-        return bcat_new_progress(BCAT_RESULT_NO_CACHE);
+        if (out_rc) *out_rc = fail_rc;
+        return bcat_new_progress(fail_rc);
     }
     if (out_rc) *out_rc = BCAT_RESULT_IO_ERROR;
     return bcat_new_progress(BCAT_RESULT_IO_ERROR);
@@ -1904,7 +1914,8 @@ static void bcat_service_impl(Service *s, IpcReq *req, IpcResp *resp) {
         else LOG("[bcat] RequestSyncDeliveryCacheWithDirectoryName('%s') -> Done (result 0x%x)\n", dir_name, rc);
         break;
     }
-    case 10200:  // CancelSyncDeliveryCacheRequest
+    case 10200:  // CancelSyncDeliveryCacheRequest (no argument: it names no request, so it cancels every sync in flight -
+                 // not checked against how the game uses it; tools/test_nextendo_bcat.py covers Cancel on a sync in flight)
         bcat_cancel_active_workers();
         resp->result = 0;
         break;
