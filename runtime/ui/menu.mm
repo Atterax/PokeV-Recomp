@@ -835,6 +835,44 @@ static void tab_display(bool in_game) {
                           "GPU onde há muitos. Muda na hora.")))
             g_settings.pokemon_detail = pv[pi];
     }
+    {   // how far moving scenery animates at full rate (hle/npc_detail.c anim_pick: the game's level step, 50 m, times n)
+        static const int av[] = {1, 2, 4, 8, 16};
+        const char *as[] = {TR("Game's (50 m)", "Do jogo (50 m)"), "100 m", "200 m", "400 m", "800 m"};
+        int ai = 0;
+        for (int i = 0; i < 5; i++) if (av[i] == g_settings.anim_distance) ai = i;
+        if (opt_choice(TR("Far animation", "Animação distante"), &ai, as, 5, 0,
+                       TR("How far away moving scenery (windmills, flags...) animates at full speed. The game updates "
+                          "it less often every 50 m farther, so a windmill across a town turns in jumps. Farther: "
+                          "smooth at a distance, at some CPU time where many are in view (about 1 ms a frame looking "
+                          "over a town at 400 m). Changes at once.",
+                          "A que distância os objetos com movimento do cenário (moinhos, bandeiras...) se animam em "
+                          "velocidade total. O jogo os atualiza com menos frequência a cada 50 m de distância, então um "
+                          "moinho do outro lado da cidade gira aos saltos. Mais longe: suaves à distância, por um pouco "
+                          "de tempo da CPU onde há muitos à vista (cerca de 1 ms por quadro olhando uma cidade a "
+                          "400 m). Muda na hora.")))
+            g_settings.anim_distance = av[ai];
+    }
+    {   // how far people animate at full rate (hle/npc_detail.c people_anim: the game's CharaAnimationInterval distances and
+        // its quota of people at full rate a frame, times n)
+        static const int pv[] = {1, 2, 4, 8, 16};
+        const char *ps[] = {TR("Game's (24 m, 4 people)", "Do jogo (24 m, 4 pessoas)"), TR("48 m, 8 people", "48 m, 8 pessoas"),
+                            TR("96 m, 16 people", "96 m, 16 pessoas"), TR("192 m, 32 people", "192 m, 32 pessoas"),
+                            TR("384 m, 64 people", "384 m, 64 pessoas")};
+        int pi = 0;
+        for (int i = 0; i < 5; i++) if (pv[i] == g_settings.people_anim_distance) pi = i;
+        if (opt_choice(TR("Far people animation", "Animação distante de pessoas"), &pi, ps, 5, 0,
+                       TR("How far away people (and the Pokémon walking with them) animate at full speed, and how many at "
+                          "once. The game updates them every 2nd to 6th frame from 24 m on, the farther the slower, and "
+                          "only 4 at a time at full speed, so someone waving across a square moves in jerks. Higher: "
+                          "smooth at a distance, at some CPU time in crowded places (about 1 ms a frame in a busy square "
+                          "at 192 m). Changes at once.",
+                          "A que distância as pessoas (e os Pokémon que andam com elas) se animam em velocidade total, e "
+                          "quantas ao mesmo tempo. O jogo as atualiza a cada 2 a 6 quadros a partir de 24 m, mais devagar "
+                          "quanto mais longe, e só 4 por vez em velocidade total, então alguém acenando do outro lado de "
+                          "uma praça se move aos trancos. Mais alto: suaves à distância, por um pouco de tempo da CPU em "
+                          "lugares cheios (cerca de 1 ms por quadro numa praça cheia a 192 m). Muda na hora.")))
+            g_settings.people_anim_distance = pv[pi];
+    }
     {   // World detail, as four settings (hle/npc_detail.c rt_sv_world_part; settings.c settings_world_sync): each part's
         // level. The game's memory is sized at start for the highest of them: one raised past that applies from the
         // next start (said under the rows), one lowered at once.
