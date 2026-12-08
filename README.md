@@ -2,20 +2,20 @@
 
 <img src="docs/icon/icon_1024.png" alt="PokeV-Recomp icon" width="140">
 
-<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+<a href="https://recomplauncher.com/game/pokev-recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 # PokeV-Recomp (SV Recomp)
 
 **A native PC port and static recompiler for *Pokémon Violet* and *Pokémon Scarlet* (v4.0.0), running directly on Vulkan.**
 
-[![Release v0.8.0](https://img.shields.io/badge/release-v0.8.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.8.0)
+[![Release v0.13.1](https://img.shields.io/badge/release-v0.13.1-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.13.1)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20x64%20%7C%20Linux%20x86__64-2563eb?style=flat-square)](#downloads)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
 
 **English** · [Português (Brasil)](README.pt-BR.md)
 
 [Downloads](#downloads) ·
-[What's New](#whats-new--v080) ·
+[What's New](#whats-new--v0130) ·
 [Features](#features) ·
 [Getting Started](#quick-start) ·
 [Report an issue](../../issues) ·
@@ -34,24 +34,25 @@
 >
 > I inherited this project from [fabioschmidt01](https://github.com/fabioschmidt01), since he was going to focus on Legends Arceus. Big thanks @fabioschmidt01, it has been a great project.
 
-## What's New — v0.8.0
+## What's New — v0.13.1
 
-**[PokeV-Recomp v0.8.0](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.8.0)** ([full release notes](docs/releases/v0.8.0.md)) adds an in-game **Trade Evolution → Level Evolution** toggle to the **F1** menu (**Cheats** tab) during gameplay for Pokémon Scarlet and Violet:
+**PokeV-Recomp v0.13.1** ([release notes](docs/releases/v0.13.1.md)) is a Windows hotfix on top of [`v0.13.0`](docs/releases/v0.13.0.md) ([#107](../../pull/107), Refs [#105](../../issues/105)):
 
-- **16 trade-evolution routes on level-up:** 5 without a held item (Haunter, Graveler, Alolan Graveler, Gurdurr, Phantump) and 11 requiring a specific held item (Scyther, Kantonian Slowpoke, Poliwhirl, Feebas, Dusclops, Seadra, Electabuzz, Magmar, Rhydon, Porygon, Porygon2).
-- **Session-only & volatile:** starts disabled on every launch, must be enabled manually in **F1 → Cheats**, never writes to `larecomp.ini` or your save file, and does not alter the launcher's offline save-editing **Cheats** tab or Link's Awakening cheats.
-- **Held-item & form rules:** required items must be equipped (missing/wrong items and Everstone block evolution); **King's Rock** is consumed exclusively on **Slowpoke (Kantonian) → Slowking**, while all other required items (including King's Rock on Poliwhirl, Metal Coat, Up-Grade, and Dubious Disc) are preserved. Galarian Slowpoke is unaffected, and Alolan Graveler keeps its regional form.
+- **Windows Nextendo OAuth TLS Fix (`runtime/services/nextendo_auth.c`, `Makefile`):**
+  - Fixes `Token request: TLS handshake or certificate verification failed` on standalone Windows ZIP installations by loading trusted root CAs natively from Windows CryptoAPI (`CurrentUser` and `LocalMachine` `ROOT` stores, read-only), honoring `Disallowed` stores and EKU constraints while preserving strict TLS 1.2+, SNI, and hostname verification.
+  - Adds sanitized TLS failure diagnostics to `lasrecomp.log` (never logging OAuth codes or tokens) and standalone Windows CI TLS smoke tests.
+  - Verified end-to-end on real **Windows 11** (standalone ZIP without MSYS2); **Windows 10** confirmation tracked in [#105](../../issues/105).
 
-*(Earlier features, from the `PKHeX.Core` **Cheats** tab and Exp. Candies / Shiny Charm toggle of `v0.7.0` to the party sprites of `v0.6.1`, are all included.)*
+*(Includes all [`v0.13.0`](docs/releases/v0.13.0.md) Tera Raid online multiplayer improvements, [`v0.12.0`](docs/releases/v0.12.0.md) Plug-and-Play Nextendo Online & RecompLauncher Verified Copies, and prior releases; `GAMELIB_ID` (`65ac11c64c56a0bb`) is unchanged and offline mode / `net_enabled = 0` remains the default.)*
 
 ## Downloads
 
 | Platform | Package | Notes |
 |---|---|---|
-| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.8.0/PokeV-Recomp-linux-x86_64.AppImage) | Portable AppImage (`GLIBC_2.35` baseline), includes `zaimport` & `zaprompts` |
-| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.8.0/PokeV-Recomp-windows-x64.zip) | Portable ZIP built with MSYS2 UCRT64 & .NET 8 |
-| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.8.0/SHA256SUMS) | Verify download integrity |
-| **Release Notes** | [v0.8.0 on GitHub](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.8.0) · [`docs/releases/v0.8.0.md`](docs/releases/v0.8.0.md) | Complete changelog & artifact list |
+| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.1/PokeV-Recomp-linux-x86_64.AppImage) | Portable AppImage (`GLIBC_2.35` baseline), includes `zaimport` & `zaprompts` |
+| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.1/PokeV-Recomp-windows-x64.zip) | Portable ZIP built with MSYS2 UCRT64 & .NET 8 |
+| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.1/SHA256SUMS) | Verify download integrity |
+| **Release Notes** | [`docs/releases/v0.13.1.md`](docs/releases/v0.13.1.md) | Full changelog, BETA notice & known limitations |
 
 > [!NOTE]
 > Release downloads are published for **Linux x86_64** and **Windows x64**. macOS (Apple Silicon) builds are validated in CI, but no downloadable macOS release package is published yet.
@@ -61,7 +62,7 @@
 </p>
 
 <details>
-<summary><strong>Previous release history (v0.0.23 – v0.6.0)</strong></summary>
+<summary><strong>Previous release history (v0.0.23 – v0.8.0)</strong></summary>
 
 > - **[v0.6.0](../../releases/tag/v0.6.0):**
 >   - **Cheats Section (`PKHeX.Core`, [#76](../../pull/76)):** Dedicated **Cheats** tab in the launcher with

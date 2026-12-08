@@ -1468,6 +1468,8 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
     frames++;
     static long shot_every = -1;
     if (shot_every < 0) { const char *e = getenv("LARECOMP_SCREENSHOT_EVERY"); shot_every = e ? atol(e) : 0; }
+    extern void rt_sv_world_detail_at(uint64_t frame);  // (hle/npc_detail.c: LARECOMP_WORLD_DETAIL_AT, a test)
+    rt_sv_world_detail_at(frame);
     if (b && b->tex) {  // LARECOMP_SHOT_AT=<frame>,<frame>,... (ascending): the game image at those frames -> build/frames/frame_N.png
         static const char *next;
         static int init;

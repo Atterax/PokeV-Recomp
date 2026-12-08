@@ -13,14 +13,14 @@ ARG PBS_PYTHON=3.12.15
 ARG PBS_SHA256_X86_64=7d6ef1164fb94c4b60d913340610fc7e0ef8e3d1b705aa5628b299b08cbdd4b5
 ARG PBS_SHA256_AARCH64=6d129ebdfa88ef11a78c42bd11426c17fad28a42ae20257c1b242cb7e971a235
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl git file xz-utils patchelf make cmake ninja-build pkg-config nasm python3 \
+        ca-certificates curl git file xz-utils patchelf make cmake ninja-build pkg-config nasm python3 python-is-python3 \
         g++ \
         # SDL3's video / audio / input backends (it loads them at run time; the headers decide what it can use)
         libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxfixes-dev libxtst-dev \
         libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl-dev libgl-dev libdrm-dev libgbm-dev \
         libpulse-dev libasound2-dev libpipewire-0.3-dev libdbus-1-dev libudev-dev libibus-1.0-dev \
         libvulkan-dev \
-        libopus-dev \
+        libopus-dev libssl-dev \
     # clang 21 from apt.llvm.org: 22.04's clang 15 lacks the __builtin_elementwise_* the lifted FP code uses (simd_fp.h)
     && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/apt.llvm.org.asc \
     && echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-21 main" > /etc/apt/sources.list.d/llvm.list \

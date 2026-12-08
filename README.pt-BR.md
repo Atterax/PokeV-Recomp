@@ -2,20 +2,20 @@
 
 <img src="docs/icon/icon_1024.png" alt="Ícone do PokeV-Recomp" width="140">
 
-<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+<a href="https://recomplauncher.com/game/pokev-recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 # PokeV-Recomp (SV Recomp)
 
 **Port nativo para PC e recompilador estático de *Pokémon Violet* e *Pokémon Scarlet* (v4.0.0), rodando diretamente sobre Vulkan.**
 
-[![Release v0.8.0](https://img.shields.io/badge/release-v0.8.0-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.8.0)
+[![Release v0.13.1](https://img.shields.io/badge/release-v0.13.1-f5c84c?style=flat-square)](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.13.1)
 [![Plataformas](https://img.shields.io/badge/plataformas-Windows%20x64%20%7C%20Linux%20x86__64-2563eb?style=flat-square)](#downloads)
 [![Licença: MIT](https://img.shields.io/badge/licen%C3%A7a-MIT-10b981?style=flat-square)](LICENSE)
 
 [English](README.md) · **Português (Brasil)**
 
 [Downloads](#downloads) ·
-[Novidades](#novidades--v080) ·
+[Novidades](#novidades--v0130) ·
 [Recursos](#recursos) ·
 [Como jogar](#como-jogar) ·
 [Relatar um problema](../../issues) ·
@@ -35,24 +35,25 @@
 > **O desenvolvimento vai andar mais devagar por um tempo**, porque meu foco principal agora é o
 > [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp).
 
-## Novidades — v0.8.0
+## Novidades — v0.13.1
 
-O **[PokeV-Recomp v0.8.0](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.8.0)** ([notas de lançamento completas](docs/releases/v0.8.0.md)) adiciona o toggle **Trade Evolution → Level Evolution** no menu **F1** (aba **Cheats**) durante o gameplay de Pokémon Scarlet e Violet:
+O **PokeV-Recomp v0.13.1** ([notas da release](docs/releases/v0.13.1.md)) é um hotfix para Windows sobre a [`v0.13.0`](docs/releases/v0.13.0.md) ([#107](../../pull/107), Refs [#105](../../issues/105)):
 
-- **16 rotas de evolução por troca via level-up:** 5 sem item obrigatório (Haunter, Graveler, Graveler de Alola, Gurdurr, Phantump) e 11 com item equipado obrigatório (Scyther, Slowpoke Kantonian, Poliwhirl, Feebas, Dusclops, Seadra, Electabuzz, Magmar, Rhydon, Porygon, Porygon2).
-- **Volátil e por sessão:** começa desativado em toda nova sessão, precisa ser ativado manualmente em **F1 → Cheats**, nunca é salvo em `larecomp.ini` ou no save, e não altera a aba offline **Cheats** do launcher nem os cheats de Link's Awakening.
-- **Regras de itens e formas:** o item exigido precisa estar equipado (item ausente/incorreto e Everstone bloqueiam a evolução); **King's Rock** é consumida exclusivamente em **Slowpoke Kantonian → Slowking**, enquanto todos os demais itens exigidos (incluindo King's Rock em Poliwhirl, Metal Coat, Up-Grade e Dubious Disc) são preservados. Slowpoke de Galar não é afetado, e Graveler de Alola mantém sua forma regional.
+- **Correção de TLS no login OAuth Nextendo no Windows (`runtime/services/nextendo_auth.c`, `Makefile`):**
+  - Corrige o erro `Token request: TLS handshake or certificate verification failed` no ZIP portátil do Windows carregando as CAs confiáveis nativamente via Windows CryptoAPI (`CurrentUser` e `LocalMachine` `ROOT`, somente leitura), respeitando stores `Disallowed` e restrições de EKU e mantendo validação estrita TLS 1.2+, SNI e hostname.
+  - Adiciona diagnósticos TLS sanitizados em `lasrecomp.log` (sem registrar códigos ou tokens OAuth) e smoke tests TLS standalone no CI Windows.
+  - Validado de ponta a ponta em **Windows 11** real (ZIP standalone sem MSYS2); validação em **Windows 10** acompanhada em [#105](../../issues/105).
 
-*(Os recursos anteriores, da aba **Cheats** com `PKHeX.Core` e Exp. Candies / Shiny Charm da `v0.7.0` aos sprites do time da `v0.6.1`, continuam incluídos.)*
+*(Inclui todas as melhorias da [`v0.13.0`](docs/releases/v0.13.0.md) para Tera Raids online, da [`v0.12.0`](docs/releases/v0.12.0.md) para Nextendo Online plug-and-play e Verified Copies no RecompLauncher, e versões anteriores; `GAMELIB_ID` (`65ac11c64c56a0bb`) permanece inalterado e o modo offline / `net_enabled = 0` continua sendo o padrão.)*
 
 ## Downloads
 
 | Plataforma | Pacote | Observações |
 |---|---|---|
-| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.8.0/PokeV-Recomp-linux-x86_64.AppImage) | AppImage portátil (base `GLIBC_2.35`), inclui `zaimport` e `zaprompts` |
-| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.8.0/PokeV-Recomp-windows-x64.zip) | ZIP portátil compilado com MSYS2 UCRT64 e .NET 8 |
-| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.8.0/SHA256SUMS) | Verificação de integridade dos downloads |
-| **Notas da Release** | [v0.8.0 no GitHub](https://github.com/didslima/PokeV-Recomp/releases/tag/v0.8.0) · [`docs/releases/v0.8.0.md`](docs/releases/v0.8.0.md) | Changelog completo e lista de artefatos |
+| **Linux x86_64** | [`PokeV-Recomp-linux-x86_64.AppImage`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.1/PokeV-Recomp-linux-x86_64.AppImage) | AppImage portátil (base `GLIBC_2.35`), inclui `zaimport` e `zaprompts` |
+| **Windows x64** | [`PokeV-Recomp-windows-x64.zip`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.1/PokeV-Recomp-windows-x64.zip) | ZIP portátil compilado com MSYS2 UCRT64 e .NET 8 |
+| **Checksums** | [`SHA256SUMS`](https://github.com/didslima/PokeV-Recomp/releases/download/v0.13.1/SHA256SUMS) | Verificação de integridade dos downloads |
+| **Notas da Release** | [`docs/releases/v0.13.1.md`](docs/releases/v0.13.1.md) | Changelog completo, aviso BETA e limitações conhecidas |
 
 > [!NOTE]
 > Os downloads oficiais são publicados para **Linux x86_64** e **Windows x64**. Compilações de macOS (Apple Silicon) são validadas no CI, mas ainda não há pacote de release para macOS.
@@ -62,7 +63,7 @@ O **[PokeV-Recomp v0.8.0](https://github.com/didslima/PokeV-Recomp/releases/tag/
 </p>
 
 <details>
-<summary><strong>Histórico de releases anteriores (v0.0.23 – v0.6.0)</strong></summary>
+<summary><strong>Histórico de releases anteriores (v0.0.23 – v0.8.0)</strong></summary>
 
 > - **[v0.6.0](../../releases/tag/v0.6.0):**
 >   - **Seção Cheats (`PKHeX.Core`, [#76](../../pull/76)):** Nova aba **Cheats** no launcher com seletor independente

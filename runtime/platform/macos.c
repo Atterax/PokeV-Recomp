@@ -336,3 +336,20 @@ int plat_rename(const char *from, const char *to) {
 bool plat_onedrive_synced(const char *dir) { (void)dir; return false; }
 
 bool plat_window_screen_hash(void *hwnd, uint32_t *out) { (void)hwnd, (void)out; return false; }  // (Windows only)
+
+// (the "[pc]" log line's busiest threads: Windows only)
+int plat_threads_cpu(PlatThreadCpu *out, int max) { (void)out, (void)max; return 0; }
+void plat_thread_name(const char *name) { (void)name; }
+uint32_t plat_thread_id(void) { return 0; }
+void *plat_thread_open(uint32_t tid) { (void)tid; return NULL; }
+uint64_t plat_thread_open_cpu_ns(void *h) { (void)h; return 0; }
+void plat_thread_close(void *h) { (void)h; }
+bool plat_self_read(uint64_t a, void *to, size_t n, size_t *got) {
+    mach_vm_size_t r = 0;
+    kern_return_t kr = mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)a, (mach_vm_size_t)n,
+                                              (mach_vm_address_t)(uintptr_t)to, &r);
+    if (got) *got = (size_t)r;
+    return kr == KERN_SUCCESS && r == n;
+}
+bool plat_profile_focus(double dur, const char *path) { (void)dur, (void)path; return false; }
+bool plat_profile_threads(double dur, const uint32_t *tids, const char *const *labels, int n, const char *path) { (void)dur, (void)tids, (void)labels, (void)n, (void)path; return false; }
