@@ -77,6 +77,9 @@ static struct {
     NgxHandle *feat[3];
     uint32_t fw[3], fh[3];
     bool fhdr[3];
+    // [1] / [2]: that feature couldn't be made - not tried again this run (the menu asked for it every frame: two
+    // creation calls and a log line each time). The scene's own failure is N.failed (DLAA off).
+    bool sfail[3];
 } N;
 
 typedef void (*SetI)(NgxParam *, const char *, int);
@@ -218,6 +221,7 @@ void vk_dlaa_init(VkInstance inst, VkPhysicalDevice phys, VkDevice dev) {
 }
 
 bool vk_dlaa_available(void) { return vk_dlaa_wanted() && N.available && !N.failed; }
+bool vk_dlaa_slot_usable(int slot) { return vk_dlaa_available() && !(slot > 0 && slot < 3 && N.sfail[slot]); }
 
 static NgxResourceVK res_image(VkImageView v, VkImage img, VkFormat f, uint32_t w, uint32_t h, VkImageAspectFlags a, bool rw) {
     NgxResourceVK r;
@@ -240,6 +244,7 @@ bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f) {
     NgxParam *p = N.params;
     bool reset = f->reset;
     int sl = f->slot > 0 && f->slot < 3 ? f->slot : 0;
+    if (N.sfail[sl]) return false;
     if (N.feat[sl] && (N.fw[sl] != f->w || N.fh[sl] != f->h || N.fhdr[sl] != f->hdr)) {  // (another size or kind of input: a new feature)
         vkDeviceWaitIdle(dev);
         N.release(N.feat[sl]);
@@ -265,15 +270,21 @@ bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f) {
         }
         // DLAA's quality value; an older DLSS (before it had one) gets Max Quality at the same size
         p_seti(p, "PerfQualityValue", NGX_PERFQ_DLAA);
-        NgxResult r = N.create(cmd, NGX_FEATURE_SUPERSAMPLING, p, &N.feat[sl]);
+        // LARECOMP_DLAA_FAIL_SLOT=<n> (test, 1 or 2): feature n's creation taken as failed, as NGX's own failure
+        static int fail_slot = -1;
+        if (fail_slot < 0) fail_slot = getenv("LARECOMP_DLAA_FAIL_SLOT") ? atoi(getenv("LARECOMP_DLAA_FAIL_SLOT")) : 0;
+        bool fake = sl && sl == fail_slot;
+        NgxResult r = fake ? (NgxResult)0xBAD00005u : N.create(cmd, NGX_FEATURE_SUPERSAMPLING, p, &N.feat[sl]);
         if (!NGX_OK(r) || !N.feat[sl]) {
             N.feat[sl] = NULL;
             p_seti(p, "PerfQualityValue", NGX_PERFQ_MAXQUALITY);
-            r = N.create(cmd, NGX_FEATURE_SUPERSAMPLING, p, &N.feat[sl]);
+            r = fake ? (NgxResult)0xBAD00005u : N.create(cmd, NGX_FEATURE_SUPERSAMPLING, p, &N.feat[sl]);
             if (!NGX_OK(r) || !N.feat[sl]) {
                 N.feat[sl] = NULL;
                 if (sl) {  // (the clothing screen's character: only that one goes without - the scene's DLAA stays)
-                    LOG("[dlaa] DLSS feature %d creation failed (%08x)\n", sl, (unsigned)r);
+                    N.sfail[sl] = true;  // (sticky: logged once, never asked for again - vk_dlaa_slot_usable)
+                    LOG("[dlaa] DLSS feature %d creation failed (%08x): the clothing screen's character without DLAA for "
+                        "this run\n", sl, (unsigned)r);
                     return false;
                 }
                 return fail("DLSS feature creation", r);
@@ -330,5 +341,6 @@ void vk_dlaa_device_exts(const VkExtensionProperties *have, uint32_t nhave, cons
 }
 void vk_dlaa_init(VkInstance inst, VkPhysicalDevice phys, VkDevice dev) { (void)inst, (void)phys, (void)dev; }
 bool vk_dlaa_available(void) { return false; }
+bool vk_dlaa_slot_usable(int slot) { (void)slot; return false; }
 bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f) { (void)dev, (void)cmd, (void)f; return false; }
 #endif

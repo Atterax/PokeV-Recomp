@@ -16,6 +16,8 @@ void vk_dlaa_device_exts(const VkExtensionProperties *have, uint32_t nhave, cons
 void vk_dlaa_init(VkInstance inst, VkPhysicalDevice phys, VkDevice dev);
 // NGX is up and DLSS can run on this GPU
 bool vk_dlaa_available(void);
+// ... and DLSS feature `slot` (1, 2: exec.c pv_resolve's) didn't fail to be made this run (false: it's not tried again)
+bool vk_dlaa_slot_usable(int slot);
 // Records DLAA into cmd (a command buffer the caller records itself): f->color resolved with its history into f->out
 // (f->reactive unused); false: not done (logged)
 bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f);

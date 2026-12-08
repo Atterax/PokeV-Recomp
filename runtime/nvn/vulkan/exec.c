@@ -3771,7 +3771,7 @@ static int pv_on(void) {
 }
 // this draw goes into such an image, and DLAA can resolve it
 static bool pv_pass(void) {
-    if (!pv_on() || g_settings.taa != TAA_DLAA || !vk_dlaa_available()) return false;
+    if (!pv_on() || g_settings.taa != TAA_DLAA || !vk_dlaa_slot_usable(1) || !vk_dlaa_slot_usable(2)) return false;
     int nc = 0;
     for (int i = 0; i < 8; i++) nc += st.rt.color[i] != NULL;
     NvnTexture *c = st.rt.color[0], *d = st.rt.depth;
@@ -10339,8 +10339,10 @@ static bool fsr2_copy(Prog *pr) {
             char tx[200] = "";
             for (int i = 1, n = 0; pr->fi && i < pr->fi->ntex && i < 10; i++)
                 n += snprintf(tx + n, sizeof tx - n, " %p", (void *)frag_tex(pr, i));
-            LOG("[taa] f%llu rt %p%s fmt %#x %ux%u depth %p%s blend %d vs %llx fs %llx ntex %d tex0 %p%s; resolved %d early %d mv %d; tex%s\n",
+            // (scal: the colour target scales with the scene; jit: the draw takes the scene's jitter - fsr2_scene_pass)
+            LOG("[taa] f%llu rt %p%s fmt %#x %ux%u scal %d jit %d depth %p%s blend %d vs %llx fs %llx ntex %d tex0 %p%s; resolved %d early %d mv %d; tex%s\n",
                 (unsigned long long)f, (void *)rt, rt == fsr2_pic ? " (picture)" : "", rt->format, rt->width, rt->height,
+                rt->backend ? (int)((TexBackend *)rt->backend)->scalable : -1, (int)fsr2_scene_pass(),
                 (void *)st.rt.depth, st.rt.depth && st.rt.depth == mv_depth ? " (scene)" : "", st.color_state[0] & 1,
                 (unsigned long long)pr->code[0], (unsigned long long)(pr->code[1] ? pr->code[1] : pr->prep_fh), pr->fi ? pr->fi->ntex : -1, (void *)frag_tex(pr, 0),
                 frag_tex(pr, 0) == fsr2_pic && fsr2_pic ? " (picture)" : "", fsr2_ok_frame == f, fsr2_early_frame == f,
@@ -10750,9 +10752,11 @@ static void pv_resolve(void) {
     fr.out = oa->image, fr.out_view = post_view(oa), fr.slot = 2;
     ok = ok && vk_dlaa_record(g_vk.dev, sec, &fr);
     VK_CHECK(vkEndCommandBuffer(sec));
-    if (!ok) return;  // (not resolved: its next frame takes no jitter)
+    // (executed even when a feature failed: NGX records a new feature's set-up into the command buffer it is made with -
+    // feature 1 made and feature 2 not, dropping sec left feature 1 made but never set up on the GPU)
     rec_CmdExecuteCommands(c, 1, &sec);
     vk_full_barrier(c);
+    if (!ok) return;  // (not resolved: its next frame takes no jitter)
     // ---- back into the character's image
     VkDescriptorSet s2 = vk_alloc_set(comb_d);
     VkImageView in2[2] = {post_view(oc), post_view(oa)};
