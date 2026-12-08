@@ -25,6 +25,8 @@ void rt_fault_report(const char *what, uint64_t a, uint64_t pc, uint64_t lr) {
     abort();
 }
 const char *rt_host_fn_name(uint64_t pc, uint64_t *offset) { (void)pc, (void)offset; return NULL; }
+// (macos.c's backtrace asks which image holds the game's code: none here, so no frame is named as the game's)
+const void *rt_game_code_sample(void) { return NULL; }
 
 static int failures;
 #define CHECK(c)                                                              \

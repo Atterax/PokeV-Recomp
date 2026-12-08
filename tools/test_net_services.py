@@ -73,6 +73,7 @@ def main():
         exe = td_path / "test_net_services"
         srcs = [
             "runtime/ipc.c",
+            "runtime/diag.c",  # (pure: am.c's rate-limited unhandled-command log)
             "runtime/settings.c",
             "runtime/cosmetic_colour.c",
             "runtime/services/net_common.c",
