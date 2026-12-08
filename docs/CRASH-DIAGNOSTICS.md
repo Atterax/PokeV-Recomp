@@ -38,7 +38,7 @@ a bad frame pointer would fault again inside the handler.
   every module, e.g. an HLE stub address, it says so). The nearest earlier symbol is deliberately never used.
 - **Result codes** print as `0xHEX (2XXX-YYYY, module M desc D)`. A name is added only for a result with a source in
   `k_results` (`runtime/diag.c`): `0xE401` InvalidHandle and `0xEA01` TimedOut and the module names Svc (1) and Fs (2),
-  all from switchbrew.org/wiki/Error_codes (oldid=14808, read in full twice). **0 shown as "success" is not from
+  all from switchbrew.org/wiki/Error_codes (oldid=14808; the first read returned about 55% of the page verbatim, which held these rows, and a second read returned the whole page verbatim and confirmed them). **0 shown as "success" is not from
   that page** (it has no row saying so): it is the runtime's own convention, `R_OK` is 0 (`runtime/kernel.c`). Every other result stays
   numeric. Add a name only with a source next to it.
 - **Break reasons** (`x0 & 0xFF`): Panic, Assert, User, PreLoadDll, PostLoadDll, PreUnloadDll, PostUnloadDll,
