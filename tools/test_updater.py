@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -893,6 +894,10 @@ def test_windows_helper_e2e(cxx: str):
             '#include <cstdio>\n'
             'int main(int argc, char **argv) {\n'
             '  if (argc > 1 && argv[1][0] == \'w\') { Sleep(3000); return 0; }\n'
+            # (its process id first, then the marker: the test waits for this process to have exited - its .exe is
+            # open until then, and the next case replaces it)
+            '  FILE *p = fopen("relaunched.pid", "wb");\n'
+            '  if (p) { fprintf(p, "%lu\\n", (unsigned long)GetCurrentProcessId()); fclose(p); }\n'
             '  FILE *f = fopen("relaunched.txt", "wb");\n'
             '  if (f) { fprintf(f, "v0.2.0\\n"); fclose(f); }\n'
             '  return 0;\n'
@@ -910,7 +915,8 @@ def test_windows_helper_e2e(cxx: str):
         manifest = inst / ".update-staging" / "manifest.txt"
 
         def setup_install():
-            shutil.rmtree(inst, ignore_errors=True)
+            if inst.exists():  # (strict: a file still open from the last case is that case's failure, not hidden)
+                shutil.rmtree(inst)
             for sub in ["gamelib-src", "zaimport", "zig", "lasgen", "zaprompts", "save", "mods", "extracted"]:
                 (inst / sub).mkdir(parents=True, exist_ok=True)
                 (staged / sub).mkdir(parents=True, exist_ok=True)
@@ -950,6 +956,36 @@ def test_windows_helper_e2e(cxx: str):
             )
             lock.write_text("999999\n", encoding="utf-8")
 
+        def wait_relaunched(d: Path):
+            """the app the helper relaunched (the dummy, in d) has written its marker and exited. The marker alone isn't
+            enough: Windows keeps the relaunched PokeV-Recomp.exe open until its process is gone, and the next case's
+            copy over it failed with WinError 32 (CI, 2026-12-09) - then its TemporaryDirectory's cleanup with WinError 5.
+            Both waits end on the event itself; their 30 s are only a bound for a hang (an assertion, never a pass)."""
+            import ctypes
+            from ctypes import wintypes
+            marker, pidf = d / "relaunched.txt", d / "relaunched.pid"
+            t_end = time.monotonic() + 30
+            while not marker.is_file():
+                assert time.monotonic() < t_end, f"the relaunched app never wrote {marker}"
+                time.sleep(0.01)
+            pid = int(pidf.read_text(encoding="utf-8").strip())
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            SYNCHRONIZE, ERROR_INVALID_PARAMETER = 0x00100000, 87
+            h = k32.OpenProcess(SYNCHRONIZE, False, pid)
+            if not h:  # (no such process: already gone)
+                err = ctypes.get_last_error()
+                assert err == ERROR_INVALID_PARAMETER, f"OpenProcess({pid}) failed: error {err}"
+            else:
+                try:
+                    assert k32.WaitForSingleObject(h, 30000) == 0, f"the relaunched app (pid {pid}) didn't exit in 30 s"
+                finally:
+                    k32.CloseHandle(h)
+            pidf.unlink()
+
         # 1. Normal swap, obsolete file removal, user data preservation & relaunch
         setup_install()
         res = subprocess.run([
@@ -957,11 +993,7 @@ def test_windows_helper_e2e(cxx: str):
             str(bak), str(lock), str(note), "v0.2.0", "5000", "1",
         ], timeout=15)
         assert res.returncode == 0
-        import time
-        for _ in range(40):
-            if (inst / "relaunched.txt").is_file():
-                break
-            time.sleep(0.05)
+        wait_relaunched(inst)
         assert (inst / "relaunched.txt").read_text(encoding="utf-8").strip() == "v0.2.0"
         assert (inst / "SDL3.dll").read_bytes() == b"new-sdl3"
         assert not (inst / "obsolete.dll").exists()
@@ -1028,7 +1060,8 @@ def test_windows_helper_e2e(cxx: str):
 
         # 5. External --recover mode: full recovery, user data preserved, relaunch & no relaunch loop
         def setup_interrupted_bak(target_dir: Path):
-            shutil.rmtree(target_dir, ignore_errors=True)
+            if target_dir.exists():  # (strict: a file still open from the last case is that case's failure, not hidden)
+                shutil.rmtree(target_dir)
             for sub in ["gamelib-src", "zaimport", "zig", "lasgen", "zaprompts", "save", "mods", "extracted"]:
                 (target_dir / sub).mkdir(parents=True, exist_ok=True)
             bdir = target_dir / ".PokeV-Recomp.update.bak"
@@ -1062,10 +1095,7 @@ def test_windows_helper_e2e(cxx: str):
             str(uni_inst), str(ubak), str(ulock), "5000", "1",
         ], cwd=str(t), timeout=15)
         assert res.returncode == 0
-        for _ in range(40):
-            if (uni_inst / "relaunched.txt").is_file():
-                break
-            time.sleep(0.05)
+        wait_relaunched(uni_inst)
         assert (uni_inst / "relaunched.txt").is_file()
         assert (uni_inst / "SDL3.dll").read_bytes() == b"old-sdl3-bak"
         assert (uni_inst / "zig" / "zig.exe").read_bytes() == b"old-zig-bak"
@@ -1107,10 +1137,7 @@ def test_windows_helper_e2e(cxx: str):
             str(inst), str(ubak), str(ulock), "5000", "1",
         ], timeout=15)
         assert res.returncode == 0
-        for _ in range(40):
-            if (inst / "relaunched.txt").is_file():
-                break
-            time.sleep(0.05)
+        wait_relaunched(inst)
         assert (inst / "relaunched.txt").is_file()
         assert (inst / "SDL3.dll").read_bytes() == b"old-sdl3-bak"
         assert not ubak.exists()
@@ -1165,10 +1192,7 @@ def test_windows_helper_e2e(cxx: str):
             str(inst), str(ubak), str(ulock), "5000", "1",
         ], timeout=15)
         assert res.returncode == 0
-        for _ in range(40):
-            if (inst / "relaunched.txt").is_file():
-                break
-            time.sleep(0.05)
+        wait_relaunched(inst)
         assert (inst / "relaunched.txt").is_file()
         assert not (inst / "new_feature.dll").exists()
         assert not (inst / "new_sub").exists()
@@ -1212,10 +1236,7 @@ def test_windows_helper_e2e(cxx: str):
             str(inst), str(ubak), str(ulock), "5000", "1",
         ], timeout=15)
         assert res.returncode == 0
-        for _ in range(40):
-            if (inst / "relaunched.txt").is_file():
-                break
-            time.sleep(0.05)
+        wait_relaunched(inst)
         assert (inst / "relaunched.txt").is_file()
         assert not (inst / "new_feature.dll").exists()
         assert not ubak.exists()
