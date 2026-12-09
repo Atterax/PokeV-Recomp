@@ -770,6 +770,77 @@ static const char *builtin_src(const char *name, int *stage) {
         }
         return srcs[k];
     }
+    // pv_aoblur.frag: the clothing screen's character's AO (exec.c pvao_apply) averaged along a row (prm.w -r) or a
+    // column (+r), r pixels each side, with neighbours at about the same distance and facing about the same way (t1:
+    // pv_nblur's smoothed normals, .w the distance). The GTAO's noise is one pattern fixed to the screen; on hair's
+    // fine grooves the 5x5 average left it as dotted dark streaks, which crawled over the hair as the character turned
+    // (2026-12-09)
+    // pv_dclose.frag: the clothing screen's character's depth with its narrow grooves filled (exec.c pvao_apply). Hair
+    // is strands with V-shaped gaps 1-3 pixels wide between them; rasterized at a slant those gaps are stair steps, and
+    // the depth's normals and the GTAO along them came out as dashes of dark - moving with the steps as the character
+    // turned, a crawling trail over the hair (2026-12-09). A closing in distance from the camera: prm.w +r, each pixel
+    // takes the nearest depth within r pixels; then -r, the farthest of those (nothing drawn: farthest of all) - a gap
+    // narrower than 2r + 1 stays filled, the silhouette and wider hollows (the neck under the hair) come back as they were
+    if (!strcmp(name, "pv_dclose.frag")) {  // t0 = a depth (.r); out .r = the depth chosen
+        *stage = STAGE_FRAGMENT;
+        static char *src;
+        if (!src) {
+            static const char body[] =
+                "float dist_of(float d, ivec2 q) {\n"
+                "  vec4 p = wpos4((vec2(q) + 0.5) / pc.sz.zw, d);\n"
+                "  if (abs(p.w) < 1e-7) return 1e9;\n"
+                "  float l = length(p.xyz / p.w - pc.cam.xyz);\n"
+                "  return l > 0.05 && l < 400.0 ? l : 1e9;\n"
+                "}\n"
+                "void main() {\n"
+                "  ivec2 p = ivec2(gl_FragCoord.xy), s = ivec2(pc.sz.zw) - 1;\n"
+                "  int R = int(abs(pc.prm.w));\n"
+                "  bool nearest = pc.prm.w > 0.0;\n"
+                "  float bd = texelFetch(t0, p, 0).r, bl = dist_of(bd, p);\n"
+                "  for (int y = -R; y <= R; y++) for (int x = -R; x <= R; x++) {\n"
+                "    ivec2 q = clamp(p + ivec2(x, y), ivec2(0), s);\n"
+                "    float d = texelFetch(t0, q, 0).r, l = dist_of(d, q);\n"
+                "    if (nearest ? l < bl : l > bl) bd = d, bl = l;\n"
+                "  }\n"
+                "  o = vec4(bd, 0.0, 0.0, 1.0);\n"
+                "}\n";
+            size_t n = strlen(gtao_common) + strlen(body) + 1;
+            src = malloc(n);
+            snprintf(src, n, "%s%s", gtao_common, body);
+        }
+        return src;
+    }
+    if (!strcmp(name, "pv_aoblur.frag")) {  // t0 = AO (.r), t1 = normals + distance; out .r = AO
+        *stage = STAGE_FRAGMENT;
+        static char *src;
+        if (!src) {
+            static const char body[] =
+                "void main() {\n"
+                "  ivec2 p = ivec2(gl_FragCoord.xy), s = ivec2(pc.sz.xy) - 1;\n"
+                "  float a = texelFetch(t0, p, 0).r;\n"
+                "  vec4 c = texelFetch(t1, p, 0);\n"
+                "  if (c.w <= 0.0) { o = vec4(a, 0.0, 0.0, 1.0); return; }\n"
+                "  ivec2 dir = pc.prm.w > 0.0 ? ivec2(0, 1) : ivec2(1, 0);\n"
+                "  int R = int(abs(pc.prm.w));\n"
+                "  float k = 1.0 / (0.72 * float(R * R) + 1.0);\n"  // (a Gaussian of sigma 0.6 r)
+                "  float sum = 0.0, ws = 0.0;\n"
+                "  for (int i = -R; i <= R; i++) {\n"
+                "    ivec2 q = clamp(p + dir * i, ivec2(0), s);\n"
+                "    vec4 n = texelFetch(t1, q, 0);\n"
+                "    if (n.w <= 0.0) continue;\n"
+                "    float nd = max(dot(n.xyz, c.xyz), 0.0);\n"
+                "    float w = exp(-abs(n.w - c.w) / (0.02 * c.w + 0.005)) * exp(-float(i * i) * k) * nd * nd;\n"
+                "    sum += texelFetch(t0, q, 0).r * w;\n"
+                "    ws += w;\n"
+                "  }\n"
+                "  o = vec4(ws > 1e-6 ? sum / ws : a, 0.0, 0.0, 1.0);\n"
+                "}\n";
+            size_t n = strlen(gtao_common) + strlen(body) + 1;
+            src = malloc(n);
+            snprintf(src, n, "%s%s", gtao_common, body);
+        }
+        return src;
+    }
     if (!strcmp(name, "gtao_blur.frag")) {  // t0 = raw AO, t1 = the scene depth: a 5x5 depth-aware average
         *stage = STAGE_FRAGMENT;
         static char *src;
