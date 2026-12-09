@@ -1,0 +1,128 @@
+# TEMPORARY - additional validation for the test_present_wait rework (P2). Remove this file once the macOS and
+# Windows results are in: it is not part of the project's CI. It runs tools/test_present_wait.py (the same build
+# and run the main CI does) 50 times in a row on macOS and Windows, and stops at the first failure.
+name: "TEMPORARY P2 - test_present_wait x50 (macOS, Windows)"
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/test_present_wait.c
+      - tools/test_present_wait.py
+      - runtime/nvn/present_wait.c
+      - runtime/nvn/present_wait.h
+      - .github/workflows/p2-present-wait-loop.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p2-present-wait-loop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  present-wait-x50:
+    name: ${{ matrix.name }} - test_present_wait x50
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (MSYS2 UCRT64)
+            os: windows-2022
+            platform: windows
+          - name: macOS (Apple Silicon)
+            os: macos-latest
+            platform: macos
+    steps:
+      - name: Configure Git Line Endings (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # (the same toolchain setup as ci.yml, only what this test needs: clang)
+      - name: Setup MSYS2 UCRT64 Toolchain
+        if: matrix.platform == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          path-type: inherit
+          cache: true
+          install: >-
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-binutils
+
+      - name: Configure Windows UCRT64 PATH
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          UCRT_DIR=""
+          for candidate in \
+            "/d/a/_temp/msys64/ucrt64/bin" \
+            "/d/a/_temp/setup-msys2/msys64/ucrt64/bin" \
+            "/c/msys64/msys64/ucrt64/bin" \
+            "/c/msys64/ucrt64/bin" \
+            "/c/hostedtoolcache/windows/msys64/ucrt64/bin"; do
+            if [ -x "$candidate/clang.exe" ]; then
+              UCRT_DIR="$candidate"
+              break
+            fi
+          done
+          if [ -z "$UCRT_DIR" ]; then
+            UCRT_CLANG=$(find /d/a/_temp /c -maxdepth 5 -name "clang.exe" 2>/dev/null | grep -i "ucrt64/bin/clang.exe" | head -n 1 || true)
+            [ -n "$UCRT_CLANG" ] && UCRT_DIR=$(dirname "$UCRT_CLANG")
+          fi
+          [ -n "$UCRT_DIR" ] || { echo "UCRT64 clang.exe not found"; exit 1; }
+          echo "Using UCRT64 toolchain at: $UCRT_DIR"
+          echo "$UCRT_DIR" >> "$GITHUB_PATH"
+          echo "$(dirname "$UCRT_DIR")/usr/bin" >> "$GITHUB_PATH"
+
+      - name: Setup Python (Windows)
+        if: matrix.platform == 'windows'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run test_present_wait 50 times
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -u
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            unset INCLUDE LIB LIBPATH
+            CLEAN_PATH=$(echo "$PATH" | tr ':' '\n' | grep -v -i "Program Files/LLVM" | grep -v -i "Windows Kits" | tr '\n' ':')
+            export PATH="$CLEAN_PATH"
+          fi
+          which clang && clang --version | head -1
+          mkdir -p loop-logs
+          N=50
+          for i in $(seq 1 $N); do
+            t0=$(date +%s)
+            if python3 tools/test_present_wait.py > "loop-logs/iteration_$i.log" 2>&1; then
+              echo "iteration $i/$N: passed ($(( $(date +%s) - t0 )) s): $(tail -n 1 "loop-logs/iteration_$i.log")"
+            else
+              rc=$?
+              echo "::error::test_present_wait FAILED at iteration $i/$N (exit $rc)"
+              cat "loop-logs/iteration_$i.log"
+              echo "$i" > loop-logs/FAILED_AT_ITERATION
+              exit 1
+            fi
+          done
+          echo "$N/$N iterations of test_present_wait passed"
+
+      - name: Upload iteration logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: present-wait-loop-logs-${{ matrix.platform }}
+          path: loop-logs
+          retention-days: 7
