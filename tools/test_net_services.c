@@ -1017,6 +1017,7 @@ static void test_acc_with_session(void) {
 // The real launcher module (nextendo_auth.c) -> runtime store -> acc:u0, with a session put in through its test hook
 // (as the sign-in worker would, no network). stderr is captured: the reasons are logged, account data never is.
 void nextendo_auth_test_set_session(const NextendoAuthSession *s);
+int nextendo_auth_test_wait_worker_exit(unsigned timeout_ms);  // (nextendo_auth.c: the sign-in worker has really exited)
 static NextendoAuthSession g_fix_session;
 static void fix_session(const char *token, uint64_t nex_left) {
     memset(&g_fix_session, 0, sizeof g_fix_session);
@@ -3923,12 +3924,11 @@ static void test_online_beta_toggle(void) {
     assert(snap.status == NEXTENDO_AUTH_WAITING_CALLBACK);
     g_settings.net_enabled = false;
     nextendo_auth_signout();
-    // Give the detached callback_wait worker a brief moment to observe cancel/close and exit cleanly
-    for (int i = 0; i < 30; i++) {
-        usleep(20000);
-        nextendo_auth_get_status(&snap);
-        if (snap.status == NEXTENDO_AUTH_IDLE || snap.status == NEXTENDO_AUTH_CANCELLED) break;
-    }
+    // signout only asks the detached callback_wait worker to stop: it may be inside its 250 ms select, and IDLE /
+    // CANCELLED is the status, not the thread. Wait for the worker itself (10 s: a worker that never exits fails here).
+    assert(nextendo_auth_test_wait_worker_exit(10000));
+    nextendo_auth_get_status(&snap);
+    assert(snap.status == NEXTENDO_AUTH_IDLE || snap.status == NEXTENDO_AUTH_CANCELLED);
     assert(nextendo_auth_copy_session(&copy) == 0);
     assert(nextendo_id_token_state(now) == NEXTENDO_SESSION_NONE);
     assert(nextendo_auth_publish_to_runtime() == 0);
@@ -4108,7 +4108,7 @@ static void test_plug_and_play_and_play_gate(void) {
     assert(nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_SIGNIN_REQUIRED);
     g_settings.net_enabled = false;
     nextendo_auth_signout();
-    usleep(50000);
+    assert(nextendo_auth_test_wait_worker_exit(10000));  // (the listener closed and the worker gone, not a 50 ms guess)
     assert(nextendo_auth_check_launch_gate() == NEXTENDO_LAUNCH_ALLOWED);
     printf("[test] Nextendo plug-and-play profile and Play auth gate passed\n");
 }
