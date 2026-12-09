@@ -637,9 +637,11 @@ static const char *builtin_src(const char *name, int *stage) {
                 "    vec2 e = vec2(float(b.x * 16u + (b.y >> 4)), float((b.y & 15u) * 256u + b.z)) * (2.0 / 4095.0) - 1.0;\n"
                 "    vec3 g = vec3(e, 1.0 - abs(e.x) - abs(e.y));\n"
                 "    if (g.z < 0.0) g.xy = (1.0 - abs(e.yx)) * vec2(e.x >= 0.0 ? 1.0 : -1.0, e.y >= 0.0 ? 1.0 : -1.0);\n"
-                // (at an outline the smooth normal points a little away from the camera: turned back toward it, not
-                // flipped - flipped below it pointed into the arm, a black rim along it)
-                "    if (dot(g, g) > 1e-6) { N = normalize(g); N = normalize(N + V * max(0.0, 0.2 - dot(N, V))); }\n"
+                // (at an outline the smooth normal points a little away from the camera: its part along the view ray
+                // mirrored, the rest kept - flipped whole it pointed into the arm, a black rim along it. Only there: a
+                // surface the camera sees faces it - a far floor at a grazing angle too - and keeps its normal; bent
+                // toward the camera whenever N.V < 0.2, the floor tilted ~5-10 degrees from 15 m on, #111)
+                "    if (dot(g, g) > 1e-6) { N = normalize(g); float nv = dot(N, V); if (nv < 0.0) N = normalize(N - 2.0 * nv * V); }\n"
                 "  }\n"
                 "#endif\n"
                 "#ifdef NT\n"
