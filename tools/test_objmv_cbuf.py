@@ -8,6 +8,10 @@ hooks realloc() to inject allocation failures, and verifies:
 - Subsequent frame never treating partially updated entries as valid previous-frame data.
 - Recovery on a later successful capture.
 - Separate entries per (mesh, program, draw_index) up to 8 draws.
+- Wind-animated draws (Violet's grass, mo_wind_keep): the kept constant buffers are never stored as last frame's,
+  and last frame's are valid without the characters' mirror conditions.
+- The shared 2048-entry table: a full table gives no entry to a new draw (no room, logged), and entries not drawn
+  in the last 2 frames are taken over, so a character drawn after a frame of many grass draws still gets one.
 """
 import os
 from pathlib import Path
@@ -55,17 +59,18 @@ static struct {
 } st;
 
 static uint64_t xm_moves = 1;
+static uint32_t g_wkeep;  // (run_capture's draw: a wind draw's kept constant buffers, 0 for a character's)
 static struct {
     uint64_t prev_frame, prev_moves;
-    uint64_t captured, no_prev;
+    uint64_t captured, no_prev, wind, noroom;
 } mo;
 
 ''' + cbuf_defs + r'''
 
 static bool run_capture(uint64_t addr, Prog *pr, uint64_t f, uint64_t v0_size, bool *out_have_prev, MvCbuf **out_entry) {
     Range v0 = { addr, v0_size };
-    uint32_t wkeep = 0;  // (not a wind-animated draw: mo_wind_keep's constant buffers, none kept)
-    bool wind = false;
+    uint32_t wkeep = g_wkeep;  // (0: not a wind-animated draw; else mo_wind_keep's constant buffers kept this frame's)
+    bool wind = wkeep != 0;
     if (out_have_prev) *out_have_prev = false;
     bool ok = false;
 ''' + cap_block + r'''
@@ -154,7 +159,49 @@ int main(void) {
     assert(!run_capture(0x200000, &pr1, 10, 512, &have_prev, &e9));
     assert(e9 == NULL);
 
-    printf("PASS: objmv_cbuf realloc failure, recovery, and per-draw key tests\n");
+    // 6. A wind draw (grass): slot 4 kept this frame's (mask bit 4 | bit 31, as mo_wind_init makes it) - never
+    //    stored; last frame's are valid whatever the characters' mirror (mo.prev_frame, xm_moves) says
+    g_wkeep = 1u << 4 | 1u << 31;
+    memset(buf0, 0x61, sizeof buf0);
+    memset(buf1, 0x62, sizeof buf1);
+    memset(buf2, 0x63, sizeof buf2);
+    st.ubuf[0][0] = (Range){ (uint64_t)(uintptr_t)buf0, sizeof buf0 };
+    st.ubuf[0][1] = (Range){ (uint64_t)(uintptr_t)buf1, sizeof buf1 };
+    st.ubuf[0][2] = (Range){ (uint64_t)(uintptr_t)buf2, sizeof buf2 };
+    MvCbuf *ew = NULL;
+    mo.prev_frame = 0, xm_moves = 99;  // (the mirror not last frame's: a character would have no previous)
+    assert(run_capture(0x300000, &pr1, 20, 256, &have_prev, &ew));
+    assert(!have_prev && ew->len[0][3] == sizeof buf0 && ew->len[0][5] == sizeof buf2);
+    assert(!ew->data[0][4] || !ew->len[0][4] || ew->data[0][4][0] != 0x62);  // (slot 4 not copied: a reused entry may keep an old one, never read - objmv_capture skips wkeep's slots)
+    assert(run_capture(0x300000, &pr1, 21, 256, &have_prev, &ew));
+    assert(have_prev);  // (wind: no mirror condition)
+    assert(ew->data[0][3][0] == 0x61 && ew->data[0][5][0] == 0x63);
+    assert(!ew->data[1][4] || !ew->len[1][4] || ew->data[1][4][0] != 0x62);
+    g_wkeep = 0;
+    MvCbuf *ec = NULL;
+    assert(run_capture(0x310000, &pr1, 21, 256, &have_prev, &ec) && !have_prev);
+    assert(run_capture(0x310000, &pr1, 22, 256, &have_prev, &ec));
+    assert(!have_prev);  // (a character: the mirror still not last frame's)
+    xm_moves = 1;
+
+    // 7. The shared table under pressure: frames 30 and 31 take every entry (grass draws, each its own key), so a
+    //    character's new draw at 31 finds no room; at 34 those are 3 frames old and taken over
+    g_wkeep = 1u << 4 | 1u << 31;
+    int got = 0;
+    for (uint64_t i = 0; i < 2048; i++) {
+        MvCbuf *eg = NULL;
+        if (run_capture(0x10000000 + i * 0x1000, &pr2, 30 + (i & 1), 256, NULL, &eg)) got++;
+    }
+    int used = 0;
+    for (int i = 0; i < 2048; i++) used += mo_cb[i].key != 0;
+    assert(used == 2048);
+    g_wkeep = 0;
+    MvCbuf *eh = NULL;
+    assert(!run_capture(0x20000000, &pr1, 31, 256, &have_prev, &eh) && eh == NULL);  // (no room: logged)
+    assert(run_capture(0x20000000, &pr1, 34, 256, &have_prev, &eh) && eh != NULL && !have_prev);
+    assert(got > 2000);  // (the earlier cases' entries, still fresh at 30-31, take the rest)
+
+    printf("PASS: objmv_cbuf realloc failure, recovery, per-draw key, wind and full-table tests\n");
     return 0;
 }
 '''

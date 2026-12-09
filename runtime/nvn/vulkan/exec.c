@@ -13959,7 +13959,7 @@ static struct {
     uint64_t prev_cap, prev_lo, prev_hi;
     uint64_t prev_frame;      // the frame whose range is in prev
     uint32_t prev_moves;      // xm_moves when it was copied (the mirror's window moved since: its offsets are stale)
-    int captured, no_prev, replayed, failed, outside;  // (the frame's counts, logged)
+    int captured, no_prev, replayed, failed, outside, wind, noroom;  // (the frame's counts, logged)
     _Atomic int built;
     // (the mirror ranges this frame's draws read - iv -, and last frame's, packed into prev - piv: each at base, sorted
     // by lo. Only those are copied: the span from the lowest to the highest grew as the player went from area to area,
@@ -14066,7 +14066,7 @@ static void objmv_capture(Prog *pr, Pipe *pp, uint32_t streams, const VkDescript
         mo.frame = f, mo.seq = submit_seq;
         atomic_store_explicit(&mv_lost, false, memory_order_relaxed);
         mo.lo = ~0ull, mo.hi = 0, mo.niv = 0;
-        mo.captured = mo.no_prev = 0;
+        mo.captured = mo.no_prev = mo.wind = mo.noroom = 0;
     }
     if (atomic_load_explicit(&mv_lost, memory_order_relaxed)) goto out;
     uint64_t off = ss.vo[0];
@@ -14098,6 +14098,7 @@ static void objmv_capture(Prog *pr, Pipe *pp, uint32_t streams, const VkDescript
         if (c->frame[cur] != f) { e = c; break; }  // (the first of the pair's entries not taken yet this frame)
     }
     if (!e) {
+        mo.noroom++;
         static int nl;
         if (nl++ < 5) LOG("[objmv] frame %llu: no room for another draw (2048 made in the last 2 frames, or 8 of one mesh and program)\n", (unsigned long long)f);
         goto out;
@@ -14116,6 +14117,7 @@ static void objmv_capture(Prog *pr, Pipe *pp, uint32_t streams, const VkDescript
     }
     e->frame[cur] = f;  // (only mark valid once every slot copied; a mid-loop OOM must not expose stale f-2 slots)
     mo.captured++;
+    if (wind) mo.wind++;
     bool have_prev = e->frame[prv] + 1 == f && e->size == v0.size && (wind || (mo.prev_frame + 1 == f && mo.prev_moves == xm_moves));
     e->size = v0.size, e->mask = mask;
     if (!have_prev) { mo.no_prev++; goto out; }
@@ -14521,15 +14523,27 @@ static void objmv_replay(TexBackend *mvb, VkImageView zv, uint32_t w, uint32_t h
     }
     pthread_mutex_unlock(&mo_mu);
     mv_unpin();  // (the copies kept for the draws: until this submission is done)
+    // (every 30 s; LARECOMP_OBJMV_LOG=<s> another interval. "of them wind": the grass's draws - mo_wind_keep -, which
+    // share mo_cb with the characters'; "table": its entries drawn in the last 2 frames, of 2048 - a full one gives a
+    // new draw no entry, "no room")
     static int nlog;
-    static uint64_t last_log;
+    static uint64_t last_log, every_ns;
+    if (!every_ns) every_ns = (uint64_t)(ENV("LARECOMP_OBJMV_LOG") ? fmax(atof(ENV("LARECOMP_OBJMV_LOG")), 0.1) : 30.0) * 1000000000ull;
     uint64_t now = SDL_GetTicksNS();
-    if (nlog < 3 || now - last_log > 30000000000ull) {
+    if (nlog < 3 || now - last_log > every_ns) {
         nlog++, last_log = now;
-        LOG("[objmv] frame %llu: %d character draws kept (%d without last frame's), %d drawn again, %d without a variant, "
-            "%d outside last frame's copy; mirror %llx-%llx, %.1f MB of it copied in %d pieces; %d variants built\n", (unsigned long long)f, mo.captured,
-            mo.no_prev, mo.replayed, mo.failed, mo.outside, (unsigned long long)mo.lo, (unsigned long long)mo.hi,
-            mo.copied / 1048576.0, mo.npiv, atomic_load(&mo.built));
+        int live = 0;
+        pthread_mutex_lock(&mo_mu);
+        for (int i = 0; i < 2048; i++) {
+            uint64_t last = mo_cb[i].frame[0] > mo_cb[i].frame[1] ? mo_cb[i].frame[0] : mo_cb[i].frame[1];
+            live += mo_cb[i].key && last + 2 >= f;
+        }
+        pthread_mutex_unlock(&mo_mu);
+        LOG("[objmv] frame %llu: %d character draws kept (%d without last frame's; of them %d wind), %d drawn again, %d without "
+            "a variant, %d outside last frame's copy, %d no room (table %d of 2048); mirror %llx-%llx, %.1f MB of it copied in "
+            "%d pieces; %d variants built\n", (unsigned long long)f, mo.captured, mo.no_prev, mo.wind, mo.replayed, mo.failed,
+            mo.outside, mo.noroom, live, (unsigned long long)mo.lo, (unsigned long long)mo.hi, mo.copied / 1048576.0, mo.npiv,
+            atomic_load(&mo.built));
     }
 }
 
