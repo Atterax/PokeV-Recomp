@@ -10221,14 +10221,17 @@ static bool fsr2_copy(Prog *pr) {
     {   // (debug) LARECOMP_TAA_TRACE=<frame>: that frame's draws into the picture / shown image, against the resolve
         static long tr = -2;
         if (tr == -2) tr = ENV("LARECOMP_TAA_TRACE") ? atol(ENV("LARECOMP_TAA_TRACE")) : -1;
+        if (tr >= 0 && (long)f >= tr && (long)f < tr + 2 && !rt && pr && st.rt.depth)
+            LOG("[taa] f%llu depth-only %p%s vs %llx fs %llx\n", (unsigned long long)f, (void *)st.rt.depth,
+                st.rt.depth == mv_depth ? " (scene)" : "", (unsigned long long)pr->code[0], (unsigned long long)pr->code[1]);
         if (tr >= 0 && (long)f >= tr && (long)f < tr + 2 && rt && pr) {
             char tx[200] = "";
             for (int i = 1, n = 0; pr->fi && i < pr->fi->ntex && i < 10; i++)
                 n += snprintf(tx + n, sizeof tx - n, " %p", (void *)frag_tex(pr, i));
-            LOG("[taa] f%llu rt %p%s fmt %#x %ux%u depth %p%s blend %d fs %llx ntex %d tex0 %p%s; resolved %d early %d mv %d; tex%s\n",
+            LOG("[taa] f%llu rt %p%s fmt %#x %ux%u depth %p%s blend %d vs %llx fs %llx ntex %d tex0 %p%s; resolved %d early %d mv %d; tex%s\n",
                 (unsigned long long)f, (void *)rt, rt == fsr2_pic ? " (picture)" : "", rt->format, rt->width, rt->height,
                 (void *)st.rt.depth, st.rt.depth && st.rt.depth == mv_depth ? " (scene)" : "", st.color_state[0] & 1,
-                (unsigned long long)(pr->code[1] ? pr->code[1] : pr->prep_fh), pr->fi ? pr->fi->ntex : -1, (void *)frag_tex(pr, 0),
+                (unsigned long long)pr->code[0], (unsigned long long)(pr->code[1] ? pr->code[1] : pr->prep_fh), pr->fi ? pr->fi->ntex : -1, (void *)frag_tex(pr, 0),
                 frag_tex(pr, 0) == fsr2_pic && fsr2_pic ? " (picture)" : "", fsr2_ok_frame == f, fsr2_early_frame == f,
                 mv_frame[0] == f, tx);
         }
@@ -10623,13 +10626,14 @@ static void post_pass_ex(VkCommandBuffer cb, const char *fs, const VkImageView *
 // (fragment shader GTAO_LIGHTING) that reads the scene depth (its texture 1) and rebuilds each pixel's world position as
 // ndc.x * c12 + ndc.y * c13 + depth * c14 + c15 (rows of its constant buffer 2 - "cb5" in its GLSL -, divided by w; row
 // 19 is the camera's position, rows 20 / 21 hold the tangents of half the field of view). Just before the first
-// lighting draw of a frame: GTAO (shaders.c gtao.frag, after XeGTAO) from that depth into a half-size image, then a
-// depth-aware filter; when the lighting pass ends (the next begin_pass), the result - upsampled with depth weights -
-// multiplies its target: the lit image, before the sky, transparents, fog, effects and the HUD. Off by default (F1 >
-// Ambient occlusion). Test switches: LARECOMP_GTAO=<0-3> (the level), _RADIUS (metres, 1.5), _INTENSITY (the factor,
+// lighting draw of a frame: GTAO (shaders.c gtao.frag, after XeGTAO) from that depth into a full-size image
+// (LARECOMP_GTAO_HALF=1: half), then a depth-aware filter; when the lighting pass ends (the next begin_pass), the
+// result - upsampled with depth weights when half - multiplies its target: the lit image, before the sky,
+// transparents, fog, effects and the HUD. Off by default (F1 > Ambient occlusion). Test switches: LARECOMP_GTAO=<0-3> (the level), _RADIUS (metres, 1.5), _INTENSITY (the factor,
 // 0.85 at 100%), _FLIPY (ndc y sign, -1), _FROM=<frame> (on from that frame: A/B in one run), _DEBUG (1 the AO alone,
 // 2 the normals, 3 distance bands).
 static struct { bool pending; NvnTexture *target; VkImageView ao, depth; uint64_t frame; float pc[32]; } gtao;
+#define GTAO_GN_FORMAT 0x25  // (RGBA8 unorm: Scarlet / Violet's G-buffer normals)
 
 static float gtao_env(const char *name, float def) {
     const char *v = getenv(name);  // (not ENV(): its cache is per call site, and this one serves several names)
@@ -10738,7 +10742,13 @@ static void gtao_before_lighting(Prog *pr) {
     float *pc = gtao.pc;
     memcpy(pc, c + 12 * 4, 16 * sizeof(float));  // m0..m3
     memcpy(pc + 16, c + 19 * 4, 4 * sizeof(float));  // cam
-    uint32_t aw = (db->width + 1) / 2, ah = (db->height + 1) / 2;
+    // (full size: at half size a grass blade a pixel or two wide got the AO of the ground around it, and under DLAA -
+    // the scene jittered each frame, the blades swaying - the history averaged that into a dark smudge over the grass,
+    // 2026-12-05. Full size costs ~nothing a 4060 shows at 30 fps there and is crisper with the game's AA too.
+    // LARECOMP_GTAO_HALF=1: half size, as before)
+    static int half = -1;
+    if (half < 0) half = gtao_env("LARECOMP_GTAO_HALF", 0) != 0;
+    uint32_t aw = half ? (db->width + 1) / 2 : db->width, ah = half ? (db->height + 1) / 2 : db->height;
     pc[20] = gtao_env("LARECOMP_GTAO_RADIUS", 1.5f);
     // F1 > Ambient occlusion strength (ambient_occlusion_strength, percent: 25-100; 100 = 0.85, the look tuned on
     // Lumiose's streets); LARECOMP_GTAO_INTENSITY=<0-2> sets the factor itself
@@ -10776,8 +10786,22 @@ static void gtao_before_lighting(Prog *pr) {
     VkCommandBuffer cb = vk_cmd();
     TexBackend *raw = post_image(7, aw, ah), *filt = post_image(8, aw, ah);
     post_pc_big = pc;
-    VkImageView in[2] = {dv, dv};
-    post_pass(cb, "gtao.frag", in, 1, raw, NULL, false);
+    // (Scarlet / Violet: the G-buffer's normals - the lighting's texture 1, RGBA8 at the depth's size, read where the
+    // depth is its texture 2 - for gtao_gn.frag: the depth's normals are flat per triangle, and a close character's arm
+    // got dark lines along its facets. LARECOMP_GTAO_GNORMAL=0: the depth's, as before)
+    VkImageView nv = VK_NULL_HANDLE;
+    static int gnorm = -1;
+    if (gnorm < 0) gnorm = gtao_env("LARECOMP_GTAO_GNORMAL", 1) != 0;
+    if (gnorm && gtao_depth_i == 2 && pr->fi->ntex > 2 && pr->fi->tex[1].type == TEXTYPE_2D && !pr->fi->tex[1].stencil) {
+        NvnTexEntry *ne = gtao_tex_entry(pr->fi, 1);
+        if (ne && ne->tex->format == GTAO_GN_FORMAT && ne->tex->width == de->tex->width && ne->tex->height == de->tex->height)
+            nv = vk_view(ne->tex, &ne->view, ne->has_view, false, TEXTYPE_2D);
+        static int nl;
+        if (nl++ < 2) LOG("[gtao] G-buffer normals: texture 1 format %#x %ux%u -> %s\n", ne ? ne->tex->format : 0, ne ? ne->tex->width : 0,
+                          ne ? ne->tex->height : 0, nv ? "used" : "not used (the depth's)");
+    }
+    VkImageView in[2] = {dv, nv ? nv : dv};
+    post_pass(cb, nv ? "gtao_gn.frag" : "gtao.frag", in, nv ? 2 : 1, raw, NULL, false);
     VkImageView bin[2] = {post_view(raw), dv};
     post_pass(cb, "gtao_blur.frag", bin, 2, filt, NULL, false);
     post_pc_big = NULL;
@@ -13510,6 +13534,11 @@ void backend_texture_read(NvnTexture *t, const void *view, const int32_t region[
 // mirror's range taken at the end of last frame) and constant buffers, then with this frame's - and writes the
 // difference into the motion image where the scene's depth shows the same surface. Only what is skinned this way:
 // particles, effects and objects moved without bones keep the camera's motion.
+// The wind-animated draws (mo_wind_keep: the grass) too, though nothing skins them: their vertex shader bends each
+// blade from the time, a scrolling 3D wind noise and the instance's place, so the camera's motion alone had the blades
+// smeared with the history under DLAA (the grass a dark blur where the AO darkens it, 2026-12-05). They are drawn again
+// with this frame's vertices and last frame's constant buffers (time and camera), except the ones rebuilt each frame
+// in another order (the visible instances' list) or that place this frame's textures (the interaction maps)
 // With DLAA only (FSR 2 reads the same motion image but wasn't tried with it); LARECOMP_OBJMV=0: off.
 // LARECOMP_OBJMV_EPS: the depth match (relative, default 1e-4).
 typedef struct {
@@ -13521,6 +13550,7 @@ typedef struct {
     uint32_t ndyn, dyn[4 * MAX_BIND];
     uint64_t off, size;       // stream 0's range in the mirror, bytes
     MvDrawCall dc;
+    bool wind;                // (mo_wind_keep: stream 0 isn't the mirror's, no last frame's positions)
 } MvDraw;
 static struct {
     MvDraw *d;
@@ -13532,7 +13562,7 @@ static struct {
     uint64_t prev_cap, prev_lo, prev_hi;
     uint64_t prev_frame;      // the frame whose range is in prev
     uint32_t prev_moves;      // xm_moves when it was copied (the mirror's window moved since: its offsets are stale)
-    int captured, no_prev, replayed, failed, outside;  // (the frame's counts, logged)
+    int captured, no_prev, replayed, failed, outside, wind, noroom;  // (the frame's counts, logged)
     _Atomic int built;
     // (the mirror ranges this frame's draws read - iv -, and last frame's, packed into prev - piv: each at base, sorted
     // by lo. Only those are copied: the span from the lowest to the highest grew as the player went from area to area,
@@ -13556,6 +13586,35 @@ static const MoIv *mo_iv_find(const MoIv *v, int n, uint64_t off, uint64_t size)
     return k >= 0 && off + size <= v[k].hi ? &v[k] : NULL;
 }
 static pthread_mutex_t mo_mu = PTHREAD_MUTEX_INITIALIZER;
+
+// The wind-animated vertex shaders, and which of their constant buffers stay this frame's (bit k: cb k) - 0: not one.
+// Pokémon Violet's grass, 7442514600: cb9 is the visible instances' list (x, z, size: rebuilt each frame, in another
+// order once the camera turns), cb6 places the interaction maps (t2 / t3, around the player) - both this frame's; cb4
+// (the wind noise's scroll, its [55]: what moves from frame to frame), cb5 (the camera), cb7 / cb8 (the wind's and the
+// field's settings) last frame's.
+// LARECOMP_OBJMV_WIND=<code>:<mask hex>,...: the list instead ("0": none)
+static uint64_t mo_wind_code[16];
+static uint32_t mo_wind_mask[16];
+static int mo_wind_n;
+static pthread_once_t mo_wind_once = PTHREAD_ONCE_INIT;
+static void mo_wind_init(void) {
+    const char *e = ENV("LARECOMP_OBJMV_WIND");
+    if (!e) e = "7442514600:240";
+    for (const char *p = e; *p && mo_wind_n < 16;) {
+        char *q;
+        uint64_t c = strtoull(p, &q, 16);
+        if (q == p || *q != ':') break;
+        uint32_t m = (uint32_t)strtoul(q + 1, &q, 16);
+        if (c) mo_wind_code[mo_wind_n] = c, mo_wind_mask[mo_wind_n++] = m | 1u << 31;  // (bit 31: a wind draw even with no mask)
+        while (*q == ',' || *q == ' ') q++;
+        p = q;
+    }
+}
+static uint32_t mo_wind_keep(const Prog *pr) {
+    pthread_once(&mo_wind_once, mo_wind_init);
+    for (int i = 0; i < mo_wind_n; i++) if (pr->code[0] == mo_wind_code[i]) return mo_wind_mask[i];
+    return 0;
+}
 
 // last frame's constant buffers, per draw (arena address, program, the how-manyth draw of the pair: objmv_capture)
 typedef struct { uint64_t key, size, frame[2]; uint32_t mask, len[2][18], cap[2][18]; uint8_t *data[2][18]; } MvCbuf;
@@ -13591,9 +13650,13 @@ static MvCbuf *mo_cbuf(uint64_t key, uint64_t f) {
 
 static void objmv_capture(Prog *pr, Pipe *pp, uint32_t streams, const VkDescriptorSet sets[2], const uint32_t *dyn,
                           uint32_t nv_dyn, bool gmem, const MvDrawCall *dc) {
-    if (gmem || !xm_buf || !objmv_on() || !fsr2_scene_pass()) return;
-    if (!st.nstream || ss.vb[0] != xm_buf || !(ss.vb_known & 1) || st.stream[0][0] != 12 || st.stream[0][1]) return;
-    if ((st.attrib[0] & 0xFF) != 0x22 || (st.attrib[0] >> 8 & 0x1F) != 0 || (st.attrib[0] >> 13) != 0) return;
+    if (gmem || !objmv_on() || !fsr2_scene_pass()) return;
+    uint32_t wkeep = mo_wind_keep(pr);
+    bool wind = wkeep != 0;
+    if (!wind) {
+        if (!xm_buf || !st.nstream || ss.vb[0] != xm_buf || !(ss.vb_known & 1) || st.stream[0][0] != 12 || st.stream[0][1]) return;
+        if ((st.attrib[0] & 0xFF) != 0x22 || (st.attrib[0] >> 8 & 0x1F) != 0 || (st.attrib[0] >> 13) != 0) return;
+    }
     if (!pr->vi || !pr->vi->msl || !(pr->vi->attr_mask & 1) || pp->k.samples != 1) return;
     Range v0 = st.vbuf[0];
     if (!v0.addr || !v0.size) return;
@@ -13605,19 +13668,21 @@ static void objmv_capture(Prog *pr, Pipe *pp, uint32_t streams, const VkDescript
         mo.frame = f, mo.seq = submit_seq;
         atomic_store_explicit(&mv_lost, false, memory_order_relaxed);
         mo.lo = ~0ull, mo.hi = 0, mo.niv = 0;
-        mo.captured = mo.no_prev = 0;
+        mo.captured = mo.no_prev = mo.wind = mo.noroom = 0;
     }
     if (atomic_load_explicit(&mv_lost, memory_order_relaxed)) goto out;
     uint64_t off = ss.vo[0];
-    if (off < mo.lo) mo.lo = off;
-    if (off + v0.size > mo.hi) mo.hi = off + v0.size;
-    if (mo.niv == mo.iv_cap) {
-        int cap = mo.iv_cap ? mo.iv_cap * 2 : 256;
-        MoIv *v = realloc(mo.iv, (size_t)cap * sizeof *v);
-        if (!v) goto out;
-        mo.iv = v, mo.iv_cap = cap;
+    if (!wind) {
+        if (off < mo.lo) mo.lo = off;
+        if (off + v0.size > mo.hi) mo.hi = off + v0.size;
+        if (mo.niv == mo.iv_cap) {
+            int cap = mo.iv_cap ? mo.iv_cap * 2 : 256;
+            MoIv *v = realloc(mo.iv, (size_t)cap * sizeof *v);
+            if (!v) goto out;
+            mo.iv = v, mo.iv_cap = cap;
+        }
+        mo.iv[mo.niv++] = (MoIv){off, off + v0.size, 0};
     }
-    mo.iv[mo.niv++] = (MoIv){off, off + v0.size, 0};
     // this frame's constant buffers kept for the next; last frame's, if this draw was made then. One entry per draw: the
     // mesh (its arena address), the program and the how-manyth draw of that pair this frame. The same skinned mesh is
     // drawn more than once a frame - a depth pass and the G-buffer, or another program over it with constant buffers
@@ -13635,12 +13700,13 @@ static void objmv_capture(Prog *pr, Pipe *pp, uint32_t streams, const VkDescript
         if (c->frame[cur] != f) { e = c; break; }  // (the first of the pair's entries not taken yet this frame)
     }
     if (!e) {
+        mo.noroom++;
         static int nl;
         if (nl++ < 5) LOG("[objmv] frame %llu: no room for another draw (2048 made in the last 2 frames, or 8 of one mesh and program)\n", (unsigned long long)f);
         goto out;
     }
     for (int i = 0; i < 18; i++) {
-        if (!(mask >> i & 1)) continue;
+        if (!(mask >> i & 1) || (wkeep >> i & 1)) continue;  // (a wind draw's kept ones: never last frame's)
         Range r = st.ubuf[0][i - 3];
         uint32_t len = r.addr && r.size ? (uint32_t)(r.size < 65536 ? r.size : 65536) : 0;
         if (len > e->cap[cur][i]) {
@@ -13653,7 +13719,8 @@ static void objmv_capture(Prog *pr, Pipe *pp, uint32_t streams, const VkDescript
     }
     e->frame[cur] = f;  // (only mark valid once every slot copied; a mid-loop OOM must not expose stale f-2 slots)
     mo.captured++;
-    bool have_prev = e->frame[prv] + 1 == f && e->size == v0.size && mo.prev_frame + 1 == f && mo.prev_moves == xm_moves;
+    if (wind) mo.wind++;
+    bool have_prev = e->frame[prv] + 1 == f && e->size == v0.size && (wind || (mo.prev_frame + 1 == f && mo.prev_moves == xm_moves));
     e->size = v0.size, e->mask = mask;
     if (!have_prev) { mo.no_prev++; goto out; }
     pthread_mutex_lock(&ring_mu);
@@ -13663,7 +13730,7 @@ static void objmv_capture(Prog *pr, Pipe *pp, uint32_t streams, const VkDescript
     Range keep[18];
     memcpy(keep, st.ubuf[0], sizeof keep);
     for (int i = 0; i < 18; i++) {
-        if (!(mask >> i & 1) || !e->len[prv][i]) continue;
+        if (!(mask >> i & 1) || (wkeep >> i & 1) || !e->len[prv][i]) continue;
         st.ubuf[0][i - 3].addr = (uint64_t)(uintptr_t)e->data[prv][i], st.ubuf[0][i - 3].size = e->len[prv][i];
     }
     uint32_t pdyn[2 * MAX_BIND], pn = 0;
@@ -13684,6 +13751,7 @@ static void objmv_capture(Prog *pr, Pipe *pp, uint32_t streams, const VkDescript
     memcpy(d->dyn + nv_dyn, pdyn, pn * sizeof *pdyn);
     d->off = off, d->size = v0.size;
     d->dc = *dc;
+    d->wind = wind;
 out:
     pthread_mutex_unlock(&mo_mu);
 }
@@ -13699,7 +13767,8 @@ static void mo_put(MoStr *o, const char *p, size_t n) {
 }
 static void mo_puts(MoStr *o, const char *p) { mo_put(o, p, strlen(p)); }
 
-static char *objmv_glsl(const char *src, uint32_t mask) {
+// (wind: a0 stays this frame's - no last frame's positions -, and mask leaves out the constant buffers kept)
+static char *objmv_glsl(const char *src, uint32_t mask, bool wind) {
     if (strstr(src, "push_constant") || strstr(src, "location = 30)") || strstr(src, "location = 31)")) return NULL;
     const char *m = strstr(src, "\nvoid main()");
     if (!m) return NULL;
@@ -13734,7 +13803,7 @@ static char *objmv_glsl(const char *src, uint32_t mask) {
     const char *p = body;
     bool first_brace = true;
     while (*p) {
-        if (*p == '{' && first_brace) {
+        if (*p == '{' && first_brace && !wind) {
             first_brace = false;
             mo_puts(&o, "{\n  uint mvi_ = mvpc.off / 4u + uint(gl_VertexIndex) * 3u;\n"
                         "  pa0 = vec4(mvpp_[mvi_], mvpp_[mvi_ + 1u], mvpp_[mvi_ + 2u], 1.0);\n");
@@ -13747,7 +13816,7 @@ static char *objmv_glsl(const char *src, uint32_t mask) {
             size_t n = (size_t)(q - p);
             int idx;
             char tail;
-            if (n == 2 && p[0] == 'a' && p[1] == '0') mo_puts(&o, "pa0");
+            if (n == 2 && p[0] == 'a' && p[1] == '0' && !wind) mo_puts(&o, "pa0");
             else if (n >= 3 && n <= 4 && p[0] == 'c' && p[1] == 'b' && sscanf(p + 2, "%d%c", &idx, &tail) == 2 && idx >= 0 && idx < 18 &&
                      (mask >> idx & 1) && *q == '[') {
                 mo_puts(&o, "p");
@@ -13782,7 +13851,7 @@ static VkDescriptorSetLayout mo_set_layout;
 static pthread_once_t mo_layout_once = PTHREAD_ONCE_INIT;
 // The variants are built on threads of their own (a vertex shader: a few ms to compile; a pipeline: tens of ms):
 // until a draw's is ready it keeps the camera's motion, as without these. state: 0 building, 1 ready, 2 failed.
-typedef struct { Prog *pr; VkShaderModule vs; VkPipelineLayout layout; _Atomic int state; } MoProg;
+typedef struct { Prog *pr; VkShaderModule vs; VkPipelineLayout layout; _Atomic int state; uint32_t wkeep; } MoProg;
 static MoProg mo_progs[256];
 typedef struct { Pipe *pp; MoProg *mp; VkPipeline pipe; _Atomic int state; } MoPipe;
 static MoPipe mo_pipes[1024];
@@ -13801,7 +13870,7 @@ static void mo_layout_init(void) { pthread_once(&mo_layout_once, mo_layout_make)
 static void *mo_build_prog(void *arg) {
     MoProg *mp = arg;
     Prog *pr = mp->pr;
-    char *src = objmv_glsl(pr->vi->msl, pr->vi->cbuf_mask & 0x3FFF8u);
+    char *src = objmv_glsl(pr->vi->msl, pr->vi->cbuf_mask & 0x3FFF8u & ~mp->wkeep, mp->wkeep != 0);
     if (!src) {
         LOG("[objmv] vertex shader %llx: not one the variant can be made of\n", (unsigned long long)pr->code[0]);
         atomic_store(&mp->state, 2);
@@ -13888,7 +13957,7 @@ static MoProg *objmv_prog(Prog *pr) {
     if (mo_nprogs == 256) return NULL;
     mo_layout_init();
     MoProg *mp = &mo_progs[mo_nprogs++];
-    mp->pr = pr, mp->vs = VK_NULL_HANDLE, mp->layout = VK_NULL_HANDLE;
+    mp->pr = pr, mp->vs = VK_NULL_HANDLE, mp->layout = VK_NULL_HANDLE, mp->wkeep = mo_wind_keep(pr);
     atomic_store(&mp->state, 0);
     mo_spawn(mo_build_prog, mp);
     return mp;
@@ -13912,7 +13981,7 @@ static VkPipeline objmv_pipe(MoProg *mp, Pipe *pp) {
 static void objmv_replay(TexBackend *mvb, VkImageView zv, uint32_t w, uint32_t h) {
     extern uint64_t vk_frame_counter(void);
     uint64_t f = vk_frame_counter();
-    if (!objmv_on() || !xm_buf) return;
+    if (!objmv_on()) return;
     pthread_mutex_lock(&mo_mu);
     VkCommandBuffer cb = vk_cmd();
     int n = mo.frame == f ? mo.n : 0;
@@ -13952,13 +14021,16 @@ static void objmv_replay(TexBackend *mvb, VkImageView zv, uint32_t w, uint32_t h
         else mo.prev = VK_NULL_HANDLE;
         LOG("[objmv] last frame's copy of the mirror: %llu MB\n", (unsigned long long)(mo.prev_cap >> 20));
     }
-    if (n && submit_seq - mo.seq < SUBS - 4 && mo.prev && mo.prev_frame + 1 == f) {
+    // (the wind's draws need no copy of last frame's positions; set 2's buffer is still bound: any storage buffer)
+    bool have_pos = mo.prev && mo.prev_frame + 1 == f;
+    VkBuffer pos_buf = mo.prev ? mo.prev : xm_buf;
+    if (n && submit_seq - mo.seq < SUBS - 4 && pos_buf) {
         static float eps = -1;
         if (eps < 0) eps = ENV("LARECOMP_OBJMV_EPS") ? (float)atof(ENV("LARECOMP_OBJMV_EPS")) : 1e-4f;
         mo_layout_init();
         VkDescriptorSet set2 = vk_alloc_set(mo_set_layout);
         if (set2) {
-            VkDescriptorBufferInfo bi = {mo.prev, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bi = {pos_buf, 0, VK_WHOLE_SIZE};
             VkDescriptorImageInfo ii = {vk_default_sampler(false), zv, VK_IMAGE_LAYOUT_GENERAL};
             VkWriteDescriptorSet wr[2] = {
                 {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set2, .dstBinding = 0, .descriptorCount = 1,
@@ -13975,8 +14047,8 @@ static void objmv_replay(TexBackend *mvb, VkImageView zv, uint32_t w, uint32_t h
             rec_CmdBeginRendering(cb, &ri);
             for (int k = 0; k < n; k++) {
                 MvDraw *d = &mo.d[k];
-                const MoIv *pv = mo_iv_find(mo.piv, mo.npiv, d->off, d->size);
-                if (!pv) { mo.outside++; continue; }
+                const MoIv *pv = d->wind || !have_pos ? NULL : mo_iv_find(mo.piv, mo.npiv, d->off, d->size);
+                if (!pv && !d->wind) { mo.outside++; continue; }
                 MoProg *mp = objmv_prog(d->pr);
                 VkPipeline pipe = mp && atomic_load(&mp->state) == 1 ? objmv_pipe(mp, d->pp) : VK_NULL_HANDLE;
                 if (!pipe) { mo.failed++; continue; }
@@ -14006,7 +14078,7 @@ static void objmv_replay(TexBackend *mvb, VkImageView zv, uint32_t w, uint32_t h
                 rec_CmdSetScissor(cb, 0, 1, &q->sc);
                 VkDescriptorSet sets[3] = {d->sets[0], d->sets[1], set2};
                 rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, mp->layout, 0, 3, sets, d->ndyn, d->ndyn ? d->dyn : NULL);
-                struct { uint32_t off; float w, h, eps; } pc = {(uint32_t)(pv->base + (d->off - pv->lo)), (float)w, (float)h, eps};
+                struct { uint32_t off; float w, h, eps; } pc = {pv ? (uint32_t)(pv->base + (d->off - pv->lo)) : 0, (float)w, (float)h, eps};
                 rec_CmdPushConstants(cb, mp->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
                 if (d->dc.kind == 1 || (d->dc.kind == 2 && d->dc.indexed)) rec_CmdBindIndexBuffer(cb, q->ib, q->io, q->it);
                 for (int i = 0; i < 17; i++)
@@ -14043,15 +14115,27 @@ static void objmv_replay(TexBackend *mvb, VkImageView zv, uint32_t w, uint32_t h
     }
     pthread_mutex_unlock(&mo_mu);
     mv_unpin();  // (the copies kept for the draws: until this submission is done)
+    // (every 30 s; LARECOMP_OBJMV_LOG=<s> another interval. "of them wind": the grass's draws - mo_wind_keep -, which
+    // share mo_cb with the characters'; "table": its entries drawn in the last 2 frames, of 2048 - a full one gives a
+    // new draw no entry, "no room")
     static int nlog;
-    static uint64_t last_log;
+    static uint64_t last_log, every_ns;
+    if (!every_ns) every_ns = (uint64_t)(ENV("LARECOMP_OBJMV_LOG") ? fmax(atof(ENV("LARECOMP_OBJMV_LOG")), 0.1) : 30.0) * 1000000000ull;
     uint64_t now = SDL_GetTicksNS();
-    if (nlog < 3 || now - last_log > 30000000000ull) {
+    if (nlog < 3 || now - last_log > every_ns) {
         nlog++, last_log = now;
-        LOG("[objmv] frame %llu: %d character draws kept (%d without last frame's), %d drawn again, %d without a variant, "
-            "%d outside last frame's copy; mirror %llx-%llx, %.1f MB of it copied in %d pieces; %d variants built\n", (unsigned long long)f, mo.captured,
-            mo.no_prev, mo.replayed, mo.failed, mo.outside, (unsigned long long)mo.lo, (unsigned long long)mo.hi,
-            mo.copied / 1048576.0, mo.npiv, atomic_load(&mo.built));
+        int live = 0;
+        pthread_mutex_lock(&mo_mu);
+        for (int i = 0; i < 2048; i++) {
+            uint64_t last = mo_cb[i].frame[0] > mo_cb[i].frame[1] ? mo_cb[i].frame[0] : mo_cb[i].frame[1];
+            live += mo_cb[i].key && last + 2 >= f;
+        }
+        pthread_mutex_unlock(&mo_mu);
+        LOG("[objmv] frame %llu: %d character draws kept (%d without last frame's; of them %d wind), %d drawn again, %d without "
+            "a variant, %d outside last frame's copy, %d no room (table %d of 2048); mirror %llx-%llx, %.1f MB of it copied in "
+            "%d pieces; %d variants built\n", (unsigned long long)f, mo.captured, mo.no_prev, mo.wind, mo.replayed, mo.failed,
+            mo.outside, mo.noroom, live, (unsigned long long)mo.lo, (unsigned long long)mo.hi, mo.copied / 1048576.0, mo.npiv,
+            atomic_load(&mo.built));
     }
 }
 

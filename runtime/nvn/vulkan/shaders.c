@@ -559,9 +559,14 @@ static const char *builtin_src(const char *name, int *stage) {
         "  return n.x * pc.m0 + n.y * pc.m1 + d * pc.m2 + pc.m3;\n"
         "}\n"
         "vec3 wpos(vec2 uv, float d) { vec4 p = wpos4(uv, d); return p.xyz / p.w; }\n";
-    if (!strcmp(name, "gtao.frag")) {  // t0 = the scene depth; out .r = visibility (1 = open)
+    // gtao_gn.frag: the same with the G-buffer's normals (t1: Scarlet / Violet's, exec.c gtao_before_lighting) for
+    // the ones the depth gives - the depth's are flat per triangle, and on a close character's arm or sleeve their facets
+    // came out as dark lines along it (2026-12-05); the game lights with smooth normals
+    bool gn = !strcmp(name, "gtao_gn.frag");
+    if (gn || !strcmp(name, "gtao.frag")) {  // t0 = the scene depth; out .r = visibility (1 = open)
         *stage = STAGE_FRAGMENT;
-        static char *src;
+        static char *srcs[2];
+        char *src = srcs[gn];
         if (!src) {
             static const char body[] =
                 "vec3 pos_at(vec2 uv) { return wpos(uv, depth_at(t0, uv)); }\n"
@@ -583,15 +588,30 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  vec3 dx = length(Pr - P) < length(P - Pl) ? Pr - P : P - Pl;\n"
                 "  vec3 dy = length(Pd - P) < length(P - Pu) ? Pd - P : P - Pu;\n"
                 "  vec3 N = normalize(cross(dy, dx));\n"
+                // (Scarlet / Violet's G-buffer normal - its lighting pass's texture 1, RGBA8: 12 bits per octahedral
+                // coordinate, x = R and G's high nibble, y = G's low nibble and B -, in the world's axes)
+                "#ifdef GN\n"
+                "  {\n"
+                "    uvec3 b = uvec3(round(texelFetch(t1, clamp(ivec2(uv * pc.sz.zw), ivec2(0), ivec2(pc.sz.zw) - 1), 0).xyz * 255.0));\n"
+                "    vec2 e = vec2(float(b.x * 16u + (b.y >> 4)), float((b.y & 15u) * 256u + b.z)) * (2.0 / 4095.0) - 1.0;\n"
+                "    vec3 g = vec3(e, 1.0 - abs(e.x) - abs(e.y));\n"
+                "    if (g.z < 0.0) g.xy = (1.0 - abs(e.yx)) * vec2(e.x >= 0.0 ? 1.0 : -1.0, e.y >= 0.0 ? 1.0 : -1.0);\n"
+                // (at an outline the smooth normal points a little away from the camera: its part along the view ray
+                // mirrored, the rest kept - flipped whole it pointed into the arm, a black rim along it. Only there: a
+                // surface the camera sees faces it - a far floor at a grazing angle too - and keeps its normal; bent
+                // toward the camera whenever N.V < 0.2, the floor tilted ~5-10 degrees from 15 m on, #111)
+                "    if (dot(g, g) > 1e-6) { N = normalize(g); float nv = dot(N, V); if (nv < 0.0) N = normalize(N - 2.0 * nv * V); }\n"
+                "  }\n"
+                "#endif\n"
                 "  if (dot(N, V) < 0.0) N = -N;\n"
                 "  if (pc.prj.z == 2.0) { o = vec4(N * 0.5 + 0.5, 1.0); return; }\n"  // (debug: the normals)
                 "  if (pc.prj.z == 3.0) { o = vec4(vec3(fract(dist / 5.0)), 1.0); return; }\n"  // (debug: 5 m bands)
                 "  float radius = pc.prm.x;\n"
                 "  vec2 rUV = 0.5 * radius / (dist * pc.prj.xy);\n"  // (the radius in uv at that distance)
-                // (at most 80 of the AO's texels: a close-up - a cutscene's Pokémon a metre or two away - put the 1.5 m
+                // (at most 160 of the picture's pixels - 80 of the AO's texels when it was half size: a close-up - a cutscene's Pokémon a metre or two away - put the 1.5 m
                 // radius across half the picture, its few steps far apart, and the noise left a grid over smooth bodies and
                 // stripes on the ground the blur couldn't hide)
-                "  rUV *= min(1.0, 80.0 / (rUV.x * pc.sz.x));\n"
+                "  rUV *= min(1.0, 160.0 / (rUV.x * pc.sz.z));\n"
                 "  if (rUV.x * pc.sz.x < 1.0) { o = vec4(1.0); return; }\n"
                 "  float falloffRange = 0.615 * radius, falloffFrom = radius * (1.0 - 0.615);\n"
                 "  float falloffMul = -1.0 / falloffRange, falloffAdd = falloffFrom / falloffRange + 1.0;\n"
@@ -640,9 +660,11 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  vis = pow(vis, 1.6);\n"  // (XeGTAO's final power, softened: the game's lighting is soft already)
                 "  o = vec4(vis, 0.0, 0.0, 1.0);\n"
                 "}\n";
-            size_t n = strlen(gtao_common) + strlen(body) + 1;
+            const char *def = gn ? "#define GN\n" : "";
+            size_t n = strlen(gtao_common) + strlen(def) + strlen(body) + 1;
             src = malloc(n);
-            snprintf(src, n, "%s%s", gtao_common, body);
+            snprintf(src, n, "%s%s%s", gtao_common, def, body);
+            srcs[gn] = src;
         }
         return src;
     }
@@ -673,7 +695,7 @@ static const char *builtin_src(const char *name, int *stage) {
         }
         return src;
     }
-    if (!strcmp(name, "gtao_apply.frag")) {  // t0 = the filtered AO (half size, bilinear): drawn with a multiply blend
+    if (!strcmp(name, "gtao_apply.frag")) {  // t0 = the filtered AO (full size, or half: bilinear): drawn with a multiply blend
         *stage = STAGE_FRAGMENT;
         static char *src;
         if (!src) {
