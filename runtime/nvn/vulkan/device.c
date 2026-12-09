@@ -816,10 +816,13 @@ static void create_device(void) {
     VkPhysicalDeviceDynamicRenderingFeaturesKHR fdr = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR,
                                                        .dynamicRendering = VK_TRUE, .pNext = tail};
     if (x_dr) tail = &fdr;
+    // (bufferDeviceAddress: also for DLAA - NGX allocates its feature's memory with VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
+    // and asks for its buffers' addresses, which the validation layer reports without the feature; g_vk.bda, our own
+    // use of it, unchanged)
     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
                                             .timelineSemaphore = VK_TRUE, .shaderInt8 = VK_TRUE, .samplerMirrorClampToEdge = VK_TRUE,
                                             .uniformAndStorageBuffer8BitAccess = VK_TRUE, .storageBuffer8BitAccess = VK_TRUE,
-                                            .scalarBlockLayout = VK_TRUE, .bufferDeviceAddress = g_vk.bda, .shaderOutputLayer = have12.shaderOutputLayer,
+                                            .scalarBlockLayout = VK_TRUE, .bufferDeviceAddress = g_vk.bda || (vk_dlaa_wanted() && have12.bufferDeviceAddress), .shaderOutputLayer = have12.shaderOutputLayer,
                                             .samplerFilterMinmax = have12.samplerFilterMinmax,
                                             .shaderOutputViewportIndex = have12.shaderOutputViewportIndex, .pNext = v13 ? (void *)&f13 : tail};
     if (!v13) {  // (an older driver may lack some: say which, and ask only for what it has)
@@ -2002,9 +2005,10 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
     b->presented = true;
     vk_end_pass();
     // the HD texture switch (F1 > Textures, applied while playing): between frames, on the thread that uploads the
-    // textures (the render thread when it is on)
-    extern void vk_hd_switch_frame(void);
-    vk_hd_switch_frame();
+    // textures (the render thread when it is on), and the texture dump's queue saved (tex_dump / LARECOMP_TEX_DUMP=1:
+    // textures/dump, a few a frame; it had stopped being called, so a dump left the folder empty)
+    extern void vk_texdump_process(void);
+    vk_texdump_process();
     black_probe(b, t, frame);
     // the frame's work goes to the GPU now, in a submission of its own: it starts while we wait for the window's image.
     // Its GPU time is counted, and the window image's submission's from after its wait (exec.c gpu_timer_add)

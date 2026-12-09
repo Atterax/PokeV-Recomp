@@ -91,8 +91,9 @@ def plan(insns, entry, end, labels, tables):
             succ[a] = [] if k == 'trap' else nxt
         elif k == 'asm':
             use[a], kill[a], succ[a] = True, False, nxt
-        elif k == 'bcond':
-            use[a], kill[a] = True, False
+        elif k == 'bcond':  # (cbz / cbnz / tbz / tbnz test a register, not the flags: no use - with them a use,
+            # every loop holding one kept its compares' flags alive and unfused)
+            use[a], kill[a] = bool(_USE.search(ins.cond or '')), False
             t = ins.target
             succ[a] = nxt + ([t] if isinstance(t, int) and entry <= t < end else [])
         elif k == 'b':
@@ -126,7 +127,7 @@ def plan(insns, entry, end, labels, tables):
         b = a + 4
         while b < end and b not in labels and insns[b].kind == 'op' and not use[b] and not kill[b]:
             b += 4
-        if b >= end or b in labels or insns[b].kind != 'bcond':
+        if b >= end or b in labels or insns[b].kind != 'bcond' or not use[b]:
             continue
         if any(live.get(s, True) for s in succ[b]):
             continue

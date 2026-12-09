@@ -206,6 +206,33 @@ static pthread_mutex_t g_bcat_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_bcat_title_id;
 static char g_bcat_override_dir[BCAT_PATH_CAP];
 static bool g_bcat_override_too_long;
+static BcatFetchHook g_bcat_fetch_hook;
+static BcatFetchHookEx g_bcat_fetch_hook_ex;
+static BcatRecoverHook g_bcat_recover_hook;
+static uint64_t g_bcat_generation = 1;
+#ifdef NEXTENDO_BCAT_TESTING
+static int g_bcat_test_spawn_fail;
+#endif
+
+static void bcat_cancel_and_join_all_workers(void);
+
+void bcat_set_fetch_hook(BcatFetchHook fn) {
+    pthread_mutex_lock(&g_bcat_lock);
+    g_bcat_fetch_hook = fn;
+    pthread_mutex_unlock(&g_bcat_lock);
+}
+
+void bcat_set_fetch_hook_ex(BcatFetchHookEx fn) {
+    pthread_mutex_lock(&g_bcat_lock);
+    g_bcat_fetch_hook_ex = fn;
+    pthread_mutex_unlock(&g_bcat_lock);
+}
+
+void bcat_set_recover_hook(BcatRecoverHook fn) {
+    pthread_mutex_lock(&g_bcat_lock);
+    g_bcat_recover_hook = fn;
+    pthread_mutex_unlock(&g_bcat_lock);
+}
 
 void bcat_set_title_id(uint64_t program_id) {
     pthread_mutex_lock(&g_bcat_lock);
@@ -231,6 +258,10 @@ void bcat_set_cache_dir(const char *dir) {
 }
 
 RT_ON_RESET(bcat_reset) {
+    __atomic_add_fetch(&g_bcat_generation, 1ull, __ATOMIC_SEQ_CST);
+    // (joins the workers: a connect or handshake in progress sees the cancel within a poll interval; a getaddrinfo in
+    // progress finishes first - the resolver's own timeout, see nextendo_bcat.c, not measured - so a reboot can wait that long)
+    bcat_cancel_and_join_all_workers();
     pthread_mutex_lock(&g_bcat_lock);
     g_bcat_title_id = 0;
     pthread_mutex_unlock(&g_bcat_lock);
@@ -465,9 +496,12 @@ static bool bcat_pkg_add_file(BcatPackage *pkg, BcatPkgDir *d, const char fname[
 }
 
 // Verify an already-open regular file fd matches expected size & MD5 by streaming every byte.
-static bool bcat_verify_fd_integrity(int fd, uint64_t expected_size, const uint8_t expected_md5[16]) {
+// fault (optional): set when the check could not be made (fstat or read failed) - as against a file that was read and
+// does not match (not regular, wrong size, wrong MD5), which is what a damaged cache looks like.
+static bool bcat_verify_fd_integrity_ex(int fd, uint64_t expected_size, const uint8_t expected_md5[16], bool *fault) {
     struct stat sb;
-    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) return false;
+    if (fstat(fd, &sb) != 0) { if (fault) *fault = true; return false; }
+    if (!S_ISREG(sb.st_mode)) return false;
     if (sb.st_size < 0 || (uint64_t)sb.st_size != expected_size) return false;
 
     BcatMd5 md5;
@@ -483,7 +517,7 @@ static bool bcat_verify_fd_integrity(int fd, uint64_t expected_size, const uint8
             n = read(fd, buf, sizeof buf);
         } while (n < 0 && errno == EINTR);
 #endif
-        if (n < 0) return false;
+        if (n < 0) { if (fault) *fault = true; return false; }
         if (n == 0) break;
         total += (uint64_t)n;
         if (total > expected_size) return false;
@@ -493,6 +527,9 @@ static bool bcat_verify_fd_integrity(int fd, uint64_t expected_size, const uint8
     uint8_t got[16];
     md5_final(&md5, got);
     return memcmp(got, expected_md5, 16) == 0;
+}
+static bool bcat_verify_fd_integrity(int fd, uint64_t expected_size, const uint8_t expected_md5[16]) {
+    return bcat_verify_fd_integrity_ex(fd, expected_size, expected_md5, NULL);
 }
 
 #ifndef _WIN32
@@ -778,7 +815,14 @@ static bool bcat_parse_manifest(const char *text, size_t len, BcatPackage *pkg) 
 
 // Load and strictly validate the entire local BCAT cache package at `root`:
 // manifest syntax + limits + real directories/files (no symlinks/traversal) + exact size & MD5 for every file.
-static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
+// BCAT_LOAD_IO_ERROR is every way that fails, so `invalid` (optional) says which: set only when the cache was read and
+// its CONTENT is wrong - a manifest that doesn't parse, is oversized or is no regular file; a declared directory or file
+// that is missing; a file of the wrong size or MD5. Left false for the rest: a path that is a symlink / reparse point /
+// outside the root, a failed open for another reason (permissions, too many files, a sharing violation), a failed
+// fstat or read, no memory, a manifest that changed while read. Those are the machine's or an attack's, not a damaged
+// copy: the sync reports them and never downloads over the folder.
+static BcatLoadStatus bcat_load_package_why(const char *root, BcatPackage *pkg, bool *invalid) {
+    if (invalid) *invalid = false;
     memset(pkg, 0, sizeof *pkg);
     if (!root || !*root) return BCAT_LOAD_NO_CACHE;
 
@@ -795,8 +839,9 @@ static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
         return (e == ENOENT) ? BCAT_LOAD_NO_CACHE : BCAT_LOAD_IO_ERROR;
     }
     struct stat msb;
-    if (fstat(mfd, &msb) != 0 || !S_ISREG(msb.st_mode) || msb.st_size < 0 ||
-        (uint64_t)msb.st_size > BCAT_MAX_MANIFEST_SIZE) {
+    bool mstat = fstat(mfd, &msb) == 0;
+    if (!mstat || !S_ISREG(msb.st_mode) || msb.st_size < 0 || (uint64_t)msb.st_size > BCAT_MAX_MANIFEST_SIZE) {
+        if (mstat && invalid) *invalid = true;  // (stat worked: not a regular file, or too big)
         close(mfd);
         close(rfd);
         return BCAT_LOAD_IO_ERROR;
@@ -839,6 +884,7 @@ static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
     bool parsed = bcat_parse_manifest(mbuf, msz, pkg);
     free(mbuf);
     if (!parsed) {
+        if (invalid) *invalid = true;
         bcat_pkg_free(pkg);
         close(rfd);
         return BCAT_LOAD_IO_ERROR;
@@ -849,6 +895,7 @@ static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
         const BcatPkgDir *d = &pkg->dirs[i];
         int dfd = openat(rfd, d->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (dfd < 0) {
+            if (invalid && (errno == ENOENT || errno == ENOTDIR)) *invalid = true;  // (declared, and not there)
             bcat_pkg_free(pkg);
             close(rfd);
             return BCAT_LOAD_IO_ERROR;
@@ -865,6 +912,7 @@ static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
             const BcatDirEntry *e = &d->files[j];
             int ffd = openat(dfd, e->name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
             if (ffd < 0) {
+                if (invalid && errno == ENOENT) *invalid = true;  // (declared, and not there)
                 close(dfd);
                 bcat_pkg_free(pkg);
                 close(rfd);
@@ -872,10 +920,12 @@ static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
             }
             char fpath[PATH_MAX + 2u * BCAT_NAME_SIZE + 4];
             int fn = snprintf(fpath, sizeof fpath, "%s/%s", dpath, e->name);
-            bool ok = fn >= 0 && (size_t)fn < sizeof fpath && path_within_root(canon_root, fpath) &&
-                      bcat_verify_fd_integrity(ffd, (uint64_t)e->size, e->digest);
+            bool path_ok = fn >= 0 && (size_t)fn < sizeof fpath && path_within_root(canon_root, fpath);
+            bool fault = false;
+            bool ok = path_ok && bcat_verify_fd_integrity_ex(ffd, (uint64_t)e->size, e->digest, &fault);
             close(ffd);
             if (!ok) {
+                if (invalid && path_ok && !fault) *invalid = true;  // (read, and wrong: size or MD5)
                 close(dfd);
                 bcat_pkg_free(pkg);
                 close(rfd);
@@ -899,12 +949,16 @@ static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
         DWORD err = GetLastError();
         return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? BCAT_LOAD_NO_CACHE : BCAT_LOAD_IO_ERROR;
     }
-    if (mattr & FILE_ATTRIBUTE_DIRECTORY) return BCAT_LOAD_IO_ERROR;
+    if (mattr & FILE_ATTRIBUTE_DIRECTORY) {
+        if (invalid) *invalid = true;  // (the manifest is a directory)
+        return BCAT_LOAD_IO_ERROR;
+    }
     int mfd = _open(mpath, _O_RDONLY | _O_BINARY);
     if (mfd < 0) return BCAT_LOAD_IO_ERROR;
     struct stat msb;
-    if (fstat(mfd, &msb) != 0 || !S_ISREG(msb.st_mode) || msb.st_size < 0 ||
-        (uint64_t)msb.st_size > BCAT_MAX_MANIFEST_SIZE) {
+    bool mstat = fstat(mfd, &msb) == 0;
+    if (!mstat || !S_ISREG(msb.st_mode) || msb.st_size < 0 || (uint64_t)msb.st_size > BCAT_MAX_MANIFEST_SIZE) {
+        if (mstat && invalid) *invalid = true;  // (stat worked: not a regular file, or too big)
         _close(mfd);
         return BCAT_LOAD_IO_ERROR;
     }
@@ -936,6 +990,7 @@ static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
     bool parsed = bcat_parse_manifest(mbuf, msz, pkg);
     free(mbuf);
     if (!parsed) {
+        if (invalid) *invalid = true;
         bcat_pkg_free(pkg);
         return BCAT_LOAD_IO_ERROR;
     }
@@ -945,8 +1000,16 @@ static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
         char dpath[MAX_PATH + 64];
         snprintf(dpath, sizeof dpath, "%s\\%s", canon_root, d->name);
         DWORD dattr = 0;
-        if (win_is_reparse(dpath, &dattr) || dattr == INVALID_FILE_ATTRIBUTES ||
-            !(dattr & FILE_ATTRIBUTE_DIRECTORY) || !win_path_within_root(canon_root, dpath)) {
+        bool drep = win_is_reparse(dpath, &dattr);
+        DWORD derr = dattr == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+        if (drep || dattr == INVALID_FILE_ATTRIBUTES || !(dattr & FILE_ATTRIBUTE_DIRECTORY) ||
+            !win_path_within_root(canon_root, dpath)) {
+            // (declared and absent, or there as a file: content; a reparse point, a path outside the root or any
+            // other failure to look: not)
+            if (invalid && !drep && win_path_within_root(canon_root, dpath) &&
+                (dattr == INVALID_FILE_ATTRIBUTES ? (derr == ERROR_FILE_NOT_FOUND || derr == ERROR_PATH_NOT_FOUND)
+                                                  : !(dattr & FILE_ATTRIBUTE_DIRECTORY)))
+                *invalid = true;
             bcat_pkg_free(pkg);
             return BCAT_LOAD_IO_ERROR;
         }
@@ -955,19 +1018,28 @@ static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
             char fpath[MAX_PATH + 128];
             snprintf(fpath, sizeof fpath, "%s\\%s", dpath, e->name);
             DWORD fattr = 0;
-            if (win_is_reparse(fpath, &fattr) || fattr == INVALID_FILE_ATTRIBUTES ||
-                (fattr & FILE_ATTRIBUTE_DIRECTORY) || !win_path_within_root(canon_root, fpath)) {
+            bool frep = win_is_reparse(fpath, &fattr);
+            DWORD ferr = fattr == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+            if (frep || fattr == INVALID_FILE_ATTRIBUTES || (fattr & FILE_ATTRIBUTE_DIRECTORY) ||
+                !win_path_within_root(canon_root, fpath)) {
+                if (invalid && !frep && win_path_within_root(canon_root, fpath) &&
+                    (fattr == INVALID_FILE_ATTRIBUTES ? (ferr == ERROR_FILE_NOT_FOUND || ferr == ERROR_PATH_NOT_FOUND)
+                                                      : (bool)(fattr & FILE_ATTRIBUTE_DIRECTORY)))
+                    *invalid = true;  // (declared and absent, or a directory where a file is declared)
                 bcat_pkg_free(pkg);
                 return BCAT_LOAD_IO_ERROR;
             }
             int ffd = _open(fpath, _O_RDONLY | _O_BINARY);
             if (ffd < 0) {
+                if (invalid && errno == ENOENT) *invalid = true;
                 bcat_pkg_free(pkg);
                 return BCAT_LOAD_IO_ERROR;
             }
-            bool ok = bcat_verify_fd_integrity(ffd, (uint64_t)e->size, e->digest);
+            bool fault = false;
+            bool ok = bcat_verify_fd_integrity_ex(ffd, (uint64_t)e->size, e->digest, &fault);
             _close(ffd);
             if (!ok) {
+                if (invalid && !fault) *invalid = true;  // (read, and wrong: size or MD5)
                 bcat_pkg_free(pkg);
                 return BCAT_LOAD_IO_ERROR;
             }
@@ -975,6 +1047,33 @@ static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
     }
     return BCAT_LOAD_OK;
 #endif
+}
+
+static _Thread_local bool t_bcat_in_recover = false;
+
+static BcatLoadStatus bcat_load_package_inner(const char *root, BcatPackage *pkg) {
+    return bcat_load_package_why(root, pkg, NULL);
+}
+
+static BcatLoadStatus bcat_load_package_diag(const char *root, BcatPackage *pkg, bool *invalid) {
+    BcatLoadStatus ls = bcat_load_package_why(root, pkg, invalid);
+    if (ls == BCAT_LOAD_NO_CACHE && !t_bcat_in_recover && root && *root) {
+        pthread_mutex_lock(&g_bcat_lock);
+        BcatRecoverHook rec = g_bcat_recover_hook;
+        pthread_mutex_unlock(&g_bcat_lock);
+        if (rec) {
+            // Local-only orphan .bak recovery / .tmp cleanup (never touches network; recursion-guarded).
+            t_bcat_in_recover = true;
+            rec(root);
+            t_bcat_in_recover = false;
+            ls = bcat_load_package_why(root, pkg, invalid);
+        }
+    }
+    return ls;
+}
+
+static BcatLoadStatus bcat_load_package(const char *root, BcatPackage *pkg) {
+    return bcat_load_package_diag(root, pkg, NULL);
 }
 
 // Safely open a single manifest-verified file and return its open fd (after re-verifying size + MD5).
@@ -1023,15 +1122,135 @@ static int bcat_open_verified_file(const char *root, const char *dir_name, const
 }
 
 // ------------------------------------------------------------------ IDeliveryCacheProgressService
-typedef struct {
+#define BCAT_PROGRESS_QUEUED 1
+
+typedef struct BcatProgress BcatProgress;
+struct BcatProgress {
+    pthread_mutex_t lock;
+    int refs;
+    int cancel_req;        // atomic 0/1: set by CancelSyncDeliveryCacheRequest or bcat_reset()
+    int worker_done;       // atomic 0/1: set when worker thread is about to exit
+    uint64_t generation;   // boot generation at creation (guards against stale event signaling after reset)
     uint32_t status;
     uint32_t result;
     uint32_t ev_r;
-} BcatProgress;
+    KEvent *ev;
+    uint64_t app_id;
+    uint64_t title_id;
+    bool has_opt_dir;
+    uint32_t fail_rc;      // what a failed download reports: NO_CACHE (nothing there) or IO_ERROR (a cache that failed validation)
+    char opt_dir[BCAT_NAME_SIZE];
+    char root[BCAT_PATH_CAP];
+    BcatFetchHook hook;
+    BcatFetchHookEx hook_ex;
+    pthread_t thread;
+    bool has_thread;
+    BcatProgress *next_worker;
+};
+
+static pthread_mutex_t g_bcat_workers_lock = PTHREAD_MUTEX_INITIALIZER;
+static BcatProgress *g_bcat_workers;
+
+// Allocate a single readable KEvent handle (avoids leaking an unused writable handle slot per sync/notifier).
+static KEvent *bcat_create_readable_event(uint32_t *out_r) {
+    KEvent *ev = calloc(1, sizeof *ev);
+    if (!ev) {
+        if (out_r) *out_r = 0;
+        return NULL;
+    }
+    ev->type = KOBJ_EVENT;
+    uint32_t r = kernel_new_handle(ev);
+    if (out_r) *out_r = r;
+    return ev;
+}
+
+static void bcat_progress_release(BcatProgress *p) {
+    if (!p) return;
+    pthread_mutex_lock(&p->lock);
+    int left = --p->refs;
+    pthread_mutex_unlock(&p->lock);
+    if (left == 0) {
+        pthread_mutex_destroy(&p->lock);
+        free(p);
+    }
+}
+
+// Reap any already-completed joinable workers without holding g_bcat_workers_lock across pthread_join().
+static void bcat_reap_finished_workers(void) {
+    BcatProgress *done_list = NULL;
+    pthread_mutex_lock(&g_bcat_workers_lock);
+    BcatProgress **pp = &g_bcat_workers;
+    while (*pp) {
+        BcatProgress *cur = *pp;
+        if (__atomic_load_n(&cur->worker_done, __ATOMIC_ACQUIRE)) {
+            *pp = cur->next_worker;
+            cur->next_worker = done_list;
+            done_list = cur;
+        } else {
+            pp = &cur->next_worker;
+        }
+    }
+    pthread_mutex_unlock(&g_bcat_workers_lock);
+
+    while (done_list) {
+        BcatProgress *cur = done_list;
+        done_list = cur->next_worker;
+        if (cur->has_thread) pthread_join(cur->thread, NULL);
+        bcat_progress_release(cur);
+    }
+}
+
+static void bcat_cancel_active_workers(void) {
+    pthread_mutex_lock(&g_bcat_workers_lock);
+    for (BcatProgress *cur = g_bcat_workers; cur; cur = cur->next_worker) {
+        __atomic_store_n(&cur->cancel_req, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_bcat_workers_lock);
+}
+
+static void bcat_cancel_and_join_all_workers(void) {
+    BcatProgress *to_join = NULL;
+    pthread_mutex_lock(&g_bcat_workers_lock);
+    for (BcatProgress *cur = g_bcat_workers; cur; cur = cur->next_worker) {
+        __atomic_store_n(&cur->cancel_req, 1, __ATOMIC_RELEASE);
+    }
+    to_join = g_bcat_workers;
+    g_bcat_workers = NULL;
+    pthread_mutex_unlock(&g_bcat_workers_lock);
+
+    // Join outside all locks so workers can finish and release cleanly with zero deadlock risk.
+    while (to_join) {
+        BcatProgress *cur = to_join;
+        to_join = cur->next_worker;
+        if (cur->has_thread) pthread_join(cur->thread, NULL);
+        bcat_progress_release(cur);
+    }
+}
+
+#ifdef NEXTENDO_BCAT_TESTING
+void bcat_test_reset(void) {
+    bcat_reset();
+}
+
+int bcat_test_active_worker_count(void) {
+    bcat_reap_finished_workers();
+    int n = 0;
+    pthread_mutex_lock(&g_bcat_workers_lock);
+    for (BcatProgress *cur = g_bcat_workers; cur; cur = cur->next_worker) n++;
+    pthread_mutex_unlock(&g_bcat_workers_lock);
+    return n;
+}
+
+void bcat_test_set_spawn_fail(bool fail) {
+    __atomic_store_n(&g_bcat_test_spawn_fail, fail ? 1 : 0, __ATOMIC_RELEASE);
+}
+#endif
 
 static void bcat_progress_close(Service *s) {
-    free(s->state);
+    BcatProgress *p = s->state;
     s->state = NULL;
+    bcat_progress_release(p);
+    bcat_reap_finished_workers();
 }
 
 static void bcat_progress_handler(Service *s, IpcReq *req, IpcResp *resp) {
@@ -1042,7 +1261,7 @@ static void bcat_progress_handler(Service *s, IpcReq *req, IpcResp *resp) {
     }
     resp->result = 0;
     switch (req->cmd) {
-    case 0:  // GetEvent -> copy handle (signaled KEvent)
+    case 0:  // GetEvent -> copy handle (KEvent signaled when status == Done)
         resp->copy_handles[resp->ncopy++] = p->ev_r;
         break;
     case 1: {  // GetImpl -> DeliveryCacheProgressImpl (0x200 bytes)
@@ -1051,10 +1270,14 @@ static void bcat_progress_handler(Service *s, IpcReq *req, IpcResp *resp) {
             resp->result = BCAT_RESULT_INVALID_ARGUMENT;
             break;
         }
+        pthread_mutex_lock(&p->lock);
+        uint32_t st = p->status;
+        uint32_t rc = p->result;
+        pthread_mutex_unlock(&p->lock);
         uint8_t *dst = (uint8_t *)(uintptr_t)b->addr;
         memset(dst, 0, 0x200);
-        memcpy(dst, &p->status, 4);
-        memcpy(dst + 4, &p->result, 4);
+        memcpy(dst, &st, 4);
+        memcpy(dst + 4, &rc, 4);
         break;
     }
     default:
@@ -1067,17 +1290,202 @@ static void bcat_progress_handler(Service *s, IpcReq *req, IpcResp *resp) {
 static Service *bcat_new_progress(uint32_t result) {
     BcatProgress *p = calloc(1, sizeof *p);
     if (!p) return NULL;
+    pthread_mutex_init(&p->lock, NULL);
+    p->refs = 1;
     p->status = BCAT_PROGRESS_DONE;
     p->result = result;
-    uint32_t w = 0, r = 0;
-    KEvent *ev = kernel_create_event_pair(&w, &r);
+    uint32_t r = 0;
+    KEvent *ev = bcat_create_readable_event(&r);
+    if (!ev) {
+        pthread_mutex_destroy(&p->lock);
+        free(p);
+        return NULL;
+    }
     pthread_mutex_lock(&g_klock);
     kernel_signal(ev);
     pthread_mutex_unlock(&g_klock);
     p->ev_r = r;
+    p->ev = ev;
     Service *svc = service_new("IDeliveryCacheProgressService", bcat_progress_handler, p);
     svc->on_close = bcat_progress_close;
     return svc;
+}
+
+static const char *bcat_sync_reason(uint32_t rc);  // (below, with the IBcatService)
+
+static void *bcat_async_sync_worker(void *arg) {
+    BcatProgress *p = (BcatProgress *)arg;
+    uint32_t rc = p->fail_rc ? p->fail_rc : BCAT_RESULT_NO_CACHE;
+
+    if (__atomic_load_n(&p->cancel_req, __ATOMIC_ACQUIRE)) {
+        rc = BCAT_RESULT_CANCELLED;
+    } else if (!net_is_enabled()) {
+        rc = BCAT_RESULT_INTERNET_DENIED;
+    } else if (p->title_id && (p->hook_ex || p->hook)) {
+        BcatFetchOutcome out = BCAT_FETCH_FAILED;
+        if (p->hook_ex) {
+            out = p->hook_ex(p->title_id, p->root, &p->cancel_req);
+        } else {
+            out = p->hook(p->title_id, p->root) ? BCAT_FETCH_OK : BCAT_FETCH_FAILED;
+        }
+        if (out == BCAT_FETCH_CANCELLED) {
+            rc = BCAT_RESULT_CANCELLED;
+        } else if (out == BCAT_FETCH_OFFLINE) {
+            rc = BCAT_RESULT_INTERNET_DENIED;
+        } else if (out == BCAT_FETCH_OK) {
+            // Cache was committed atomically before any OFF transition; validate and report consistent result.
+            BcatPackage pkg;
+            BcatLoadStatus ls = bcat_load_package(p->root, &pkg);
+            if (ls == BCAT_LOAD_OK) {
+                rc = (p->has_opt_dir && !bcat_pkg_find_dir(&pkg, p->opt_dir, false))
+                         ? BCAT_RESULT_FAILED_OPEN_ENTITY
+                         : 0;
+                bcat_pkg_free(&pkg);
+            } else if (ls == BCAT_LOAD_NO_CACHE) {
+                rc = BCAT_RESULT_NO_CACHE;
+            } else {
+                rc = BCAT_RESULT_IO_ERROR;
+            }
+        } else if (__atomic_load_n(&p->cancel_req, __ATOMIC_ACQUIRE)) {
+            rc = BCAT_RESULT_CANCELLED;
+        } else if (!net_is_enabled()) {
+            rc = BCAT_RESULT_INTERNET_DENIED;
+        }
+    } else if (!net_is_enabled()) {
+        rc = BCAT_RESULT_INTERNET_DENIED;
+    }
+
+    pthread_mutex_lock(&p->lock);
+    p->result = rc;
+    p->status = BCAT_PROGRESS_DONE;
+    KEvent *ev = p->ev;
+    uint64_t gen = p->generation;
+    pthread_mutex_unlock(&p->lock);
+
+    // Never signal an old boot's event into a new boot after bcat_reset().
+    if (ev && gen == __atomic_load_n(&g_bcat_generation, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&g_klock);
+        kernel_signal(ev);
+        pthread_mutex_unlock(&g_klock);
+    }
+    LOG("[bcat] RequestSyncDeliveryCache (async) -> Done (result 0x%x: %s)\n", rc, bcat_sync_reason(rc));
+    __atomic_store_n(&p->worker_done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static Service *bcat_start_sync_progress(uint64_t app_id, const char *opt_dir, uint32_t *out_rc, bool *out_async) {
+    if (out_async) *out_async = false;
+    bcat_reap_finished_workers();
+    if (!net_is_enabled()) {
+        if (out_rc) *out_rc = BCAT_RESULT_INTERNET_DENIED;
+        return bcat_new_progress(BCAT_RESULT_INTERNET_DENIED);
+    }
+    char root[BCAT_PATH_CAP];
+    BcatResolveStatus rstat = bcat_resolve_cache_dir(app_id, root, sizeof root);
+    if (rstat == BCAT_RESOLVE_TOO_LONG) {
+        if (out_rc) *out_rc = BCAT_RESULT_IO_ERROR;
+        return bcat_new_progress(BCAT_RESULT_IO_ERROR);
+    }
+    if (rstat == BCAT_RESOLVE_NONE) {
+        if (out_rc) *out_rc = BCAT_RESULT_NO_CACHE;
+        return bcat_new_progress(BCAT_RESULT_NO_CACHE);
+    }
+
+    BcatPackage pkg;
+    bool invalid = false;
+    BcatLoadStatus ls = bcat_load_package_diag(root, &pkg, &invalid);
+    if (ls == BCAT_LOAD_OK) {
+        uint32_t rc = (opt_dir && !bcat_pkg_find_dir(&pkg, opt_dir, false)) ? BCAT_RESULT_FAILED_OPEN_ENTITY : 0;
+        bcat_pkg_free(&pkg);
+        if (out_rc) *out_rc = rc;
+        return bcat_new_progress(rc);
+    }
+    // No cache, or one whose CONTENT is wrong (invalid: a manifest that doesn't parse, a declared file missing, a size or
+    // MD5 that doesn't match - an interrupted copy, a hand-edited folder): the downloader gets a try, so a damaged cache
+    // heals itself instead of staying 0x1907a until the folder is deleted by hand. nextendo_bcat_fetch_ex checks the
+    // cache again and replaces it atomically (the damaged one is only dropped once the new one is in place); a failed
+    // download reports what this call found, as before. An IO_ERROR that is not that (permissions, a failed read or
+    // open, a symlink in the path: see bcat_load_package_why) is reported and the folder left alone - downloading over
+    // a cache we merely could not read could replace a good one. A VALID cache is never refreshed here (seed-only: the
+    // server gives no version to compare against).
+    if (ls == BCAT_LOAD_NO_CACHE || (ls == BCAT_LOAD_IO_ERROR && invalid)) {
+        const uint32_t fail_rc = ls == BCAT_LOAD_NO_CACHE ? BCAT_RESULT_NO_CACHE : BCAT_RESULT_IO_ERROR;
+        pthread_mutex_lock(&g_bcat_lock);
+        uint64_t tid = app_id ? app_id : g_bcat_title_id;
+        BcatFetchHook hook = g_bcat_fetch_hook;
+        BcatFetchHookEx hook_ex = g_bcat_fetch_hook_ex;
+        pthread_mutex_unlock(&g_bcat_lock);
+        if ((hook_ex || hook) && tid && net_is_enabled()) {
+            BcatProgress *p = calloc(1, sizeof *p);
+            if (!p) return NULL;
+            pthread_mutex_init(&p->lock, NULL);
+            p->refs = 2;  // 1 for Service, 1 for joinable worker registry
+            p->generation = __atomic_load_n(&g_bcat_generation, __ATOMIC_ACQUIRE);
+            uint32_t r = 0;
+            KEvent *ev = bcat_create_readable_event(&r);
+            if (!ev) {
+                pthread_mutex_destroy(&p->lock);
+                free(p);
+                return NULL;
+            }
+            p->status = BCAT_PROGRESS_QUEUED;
+            p->result = 0;
+            p->ev_r = r;
+            p->ev = ev;
+            p->app_id = app_id;
+            p->title_id = tid;
+            p->fail_rc = fail_rc;
+            p->hook = hook;
+            p->hook_ex = hook_ex;
+            snprintf(p->root, sizeof p->root, "%s", root);
+            if (opt_dir) {
+                p->has_opt_dir = true;
+                snprintf(p->opt_dir, sizeof p->opt_dir, "%s", opt_dir);
+            }
+            Service *svc = service_new("IDeliveryCacheProgressService", bcat_progress_handler, p);
+            svc->on_close = bcat_progress_close;
+
+            int spawn_rc = 0;
+#ifdef NEXTENDO_BCAT_TESTING
+            if (__atomic_load_n(&g_bcat_test_spawn_fail, __ATOMIC_ACQUIRE)) spawn_rc = EAGAIN;
+            else
+#endif
+            {
+                pthread_mutex_lock(&g_bcat_workers_lock);
+                spawn_rc = pthread_create(&p->thread, NULL, bcat_async_sync_worker, p);
+                if (spawn_rc == 0) {
+                    p->has_thread = true;
+                    p->next_worker = g_bcat_workers;
+                    g_bcat_workers = p;
+                }
+                pthread_mutex_unlock(&g_bcat_workers_lock);
+            }
+            if (spawn_rc != 0) {
+                p->refs = 1;
+                p->status = BCAT_PROGRESS_DONE;
+                p->result = BCAT_RESULT_IO_ERROR;
+                pthread_mutex_lock(&g_klock);
+                kernel_signal(ev);
+                pthread_mutex_unlock(&g_klock);
+                if (out_rc) *out_rc = BCAT_RESULT_IO_ERROR;
+                return svc;
+            }
+            if (out_async) *out_async = true;
+            return svc;
+        }
+        if (out_rc) *out_rc = fail_rc;
+        return bcat_new_progress(fail_rc);
+    }
+    if (out_rc) *out_rc = BCAT_RESULT_IO_ERROR;
+    return bcat_new_progress(BCAT_RESULT_IO_ERROR);
+}
+
+bool bcat_cache_dir_valid(const char *root) {
+    if (!root || !*root) return false;
+    BcatPackage pkg;
+    if (bcat_load_package_inner(root, &pkg) != BCAT_LOAD_OK) return false;
+    bcat_pkg_free(&pkg);
+    return true;
 }
 
 // ------------------------------------------------------------------ IDeliveryCacheDirectoryService
@@ -1320,7 +1728,8 @@ static void bcat_file_handler(Service *s, IpcReq *req, IpcResp *resp) {
             break;
         }
         if (off >= f->size || !b || b->size == 0) {
-            OUT(uint64_t, 0) = 0;
+            uint64_t zero = 0;
+            memcpy(resp->data, &zero, sizeof zero);
             resp_size(resp, 8);
             resp->result = 0;
             break;
@@ -1358,7 +1767,7 @@ static void bcat_file_handler(Service *s, IpcReq *req, IpcResp *resp) {
             resp->result = BCAT_RESULT_IO_ERROR;
             break;
         }
-        OUT(uint64_t, 0) = done;
+        memcpy(resp->data, &done, sizeof done);
         resp_size(resp, 8);
         resp->result = 0;
         break;
@@ -1368,7 +1777,7 @@ static void bcat_file_handler(Service *s, IpcReq *req, IpcResp *resp) {
             resp->result = BCAT_RESULT_NOT_OPEN;
             break;
         }
-        OUT(int64_t, 0) = f->size;
+        memcpy(resp->data, &f->size, sizeof f->size);
         resp_size(resp, 8);
         resp->result = 0;
         break;
@@ -1487,24 +1896,6 @@ static void bcat_storage_handler(Service *s, IpcReq *req, IpcResp *resp) {
 }
 
 // ------------------------------------------------------------------ IBcatService & IServiceCreator
-static uint32_t bcat_eval_sync_result(uint64_t app_id, const char *opt_dir) {
-    if (!net_is_enabled()) return BCAT_RESULT_INTERNET_DENIED;
-    char root[BCAT_PATH_CAP];
-    BcatResolveStatus rstat = bcat_resolve_cache_dir(app_id, root, sizeof root);
-    if (rstat == BCAT_RESOLVE_TOO_LONG) return BCAT_RESULT_IO_ERROR;
-    if (rstat == BCAT_RESOLVE_NONE) return BCAT_RESULT_NO_CACHE;
-
-    BcatPackage pkg;
-    BcatLoadStatus ls = bcat_load_package(root, &pkg);
-    if (ls == BCAT_LOAD_NO_CACHE) return BCAT_RESULT_NO_CACHE;
-    if (ls != BCAT_LOAD_OK) return BCAT_RESULT_IO_ERROR;
-
-    uint32_t rc = 0;
-    if (opt_dir && !bcat_pkg_find_dir(&pkg, opt_dir, false)) rc = BCAT_RESULT_FAILED_OPEN_ENTITY;
-    bcat_pkg_free(&pkg);
-    return rc;
-}
-
 typedef struct {
     uint32_t ev_r;
 } BcatNotifier;
@@ -1531,27 +1922,44 @@ static void bcat_notifier_handler(Service *s, IpcReq *req, IpcResp *resp) {
 static Service *bcat_new_notifier(void) {
     BcatNotifier *n = calloc(1, sizeof *n);
     if (!n) return NULL;
-    uint32_t w = 0, r = 0;
-    kernel_create_event_pair(&w, &r);
+    uint32_t r = 0;
+    if (!bcat_create_readable_event(&r)) {
+        free(n);
+        return NULL;
+    }
     n->ev_r = r;
     Service *svc = service_new("INotifierService", bcat_notifier_handler, n);
     svc->on_close = bcat_notifier_close;
     return svc;
 }
 
+static const char *bcat_sync_reason(uint32_t rc) {
+    switch (rc) {
+    case 0: return "ok";
+    case BCAT_RESULT_INTERNET_DENIED: return "networking disabled";
+    case BCAT_RESULT_NO_CACHE: return "no local cache, and none downloaded (no bundle, download failed, or no downloader)";
+    case BCAT_RESULT_CANCELLED: return "cancelled (CancelSyncDeliveryCacheRequest or reset)";
+    case BCAT_RESULT_FAILED_OPEN_ENTITY: return "requested directory not found";
+    case BCAT_RESULT_IO_ERROR: return "invalid manifest, integrity mismatch, or path/symlink error";
+    default: return "error";
+    }
+}
+
 static void bcat_service_impl(Service *s, IpcReq *req, IpcResp *resp) {
     (void)s;
     switch (req->cmd) {
     case 10100: {  // RequestSyncDeliveryCache
-        uint32_t rc = bcat_eval_sync_result(0, NULL);
-        Service *prog = bcat_new_progress(rc);
+        uint32_t rc = 0;
+        bool async = false;
+        Service *prog = bcat_start_sync_progress(0, NULL, &rc, &async);
         if (!prog) {
             resp->result = BCAT_RESULT_IO_ERROR;
             return;
         }
         ipc_return_object(resp, prog);
         resp->result = 0;
-        LOG("[bcat] RequestSyncDeliveryCache -> Done (result 0x%x)\n", rc);
+        if (async) LOG("[bcat] RequestSyncDeliveryCache -> Queued (async fetch)\n");
+        else LOG("[bcat] RequestSyncDeliveryCache -> Done (result 0x%x: %s)\n", rc, bcat_sync_reason(rc));
         break;
     }
     case 10101: {  // RequestSyncDeliveryCacheWithDirectoryName(DirectoryName[32] inline)
@@ -1560,18 +1968,22 @@ static void bcat_service_impl(Service *s, IpcReq *req, IpcResp *resp) {
             resp->result = BCAT_RESULT_INVALID_ARGUMENT;
             return;
         }
-        uint32_t rc = bcat_eval_sync_result(0, dir_name);
-        Service *prog = bcat_new_progress(rc);
+        uint32_t rc = 0;
+        bool async = false;
+        Service *prog = bcat_start_sync_progress(0, dir_name, &rc, &async);
         if (!prog) {
             resp->result = BCAT_RESULT_IO_ERROR;
             return;
         }
         ipc_return_object(resp, prog);
         resp->result = 0;
-        LOG("[bcat] RequestSyncDeliveryCacheWithDirectoryName('%s') -> Done (result 0x%x)\n", dir_name, rc);
+        if (async) LOG("[bcat] RequestSyncDeliveryCacheWithDirectoryName('%s') -> Queued (async fetch)\n", dir_name);
+        else LOG("[bcat] RequestSyncDeliveryCacheWithDirectoryName('%s') -> Done (result 0x%x: %s)\n", dir_name, rc, bcat_sync_reason(rc));
         break;
     }
-    case 10200:  // CancelSyncDeliveryCacheRequest
+    case 10200:  // CancelSyncDeliveryCacheRequest (no argument: it names no request, so it cancels every sync in flight -
+                 // not checked against how the game uses it; tools/test_nextendo_bcat.py covers Cancel on a sync in flight)
+        bcat_cancel_active_workers();
         resp->result = 0;
         break;
     case 20100: {  // RequestSyncDeliveryCacheWithApplicationId(u32 flags @ +0, u64 app_id @ +8; sdk f_70080a7f48)
@@ -1580,8 +1992,7 @@ static void bcat_service_impl(Service *s, IpcReq *req, IpcResp *resp) {
             return;
         }
         uint64_t app_id = IN(uint64_t, 8);
-        uint32_t rc = bcat_eval_sync_result(app_id, NULL);
-        Service *prog = bcat_new_progress(rc);
+        Service *prog = bcat_start_sync_progress(app_id, NULL, NULL, NULL);
         if (!prog) {
             resp->result = BCAT_RESULT_IO_ERROR;
             return;
@@ -1601,8 +2012,7 @@ static void bcat_service_impl(Service *s, IpcReq *req, IpcResp *resp) {
             return;
         }
         uint64_t app_id = IN(uint64_t, 40);
-        uint32_t rc = bcat_eval_sync_result(app_id, dir_name);
-        Service *prog = bcat_new_progress(rc);
+        Service *prog = bcat_start_sync_progress(app_id, dir_name, NULL, NULL);
         if (!prog) {
             resp->result = BCAT_RESULT_IO_ERROR;
             return;

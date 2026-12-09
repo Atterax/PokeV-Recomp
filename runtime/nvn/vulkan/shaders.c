@@ -588,6 +588,10 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  if (pc.prj.z == 3.0) { o = vec4(vec3(fract(dist / 5.0)), 1.0); return; }\n"  // (debug: 5 m bands)
                 "  float radius = pc.prm.x;\n"
                 "  vec2 rUV = 0.5 * radius / (dist * pc.prj.xy);\n"  // (the radius in uv at that distance)
+                // (at most 80 of the AO's texels: a close-up - a cutscene's Pokémon a metre or two away - put the 1.5 m
+                // radius across half the picture, its few steps far apart, and the noise left a grid over smooth bodies and
+                // stripes on the ground the blur couldn't hide)
+                "  rUV *= min(1.0, 80.0 / (rUV.x * pc.sz.x));\n"
                 "  if (rUV.x * pc.sz.x < 1.0) { o = vec4(1.0); return; }\n"
                 "  float falloffRange = 0.615 * radius, falloffFrom = radius * (1.0 - 0.615);\n"
                 "  float falloffMul = -1.0 / falloffRange, falloffAdd = falloffFrom / falloffRange + 1.0;\n"
@@ -893,6 +897,10 @@ static const char *builtin_src(const char *name, int *stage) {
                 "}\n"
                 "float caustic(vec2 p, float t) { return 0.65 * caustic_layer(p * 1.8, t) + 0.35 * caustic_layer(p * 3.1 + 5.0, t * 1.2); }\n"
                 // (water there - the depth changed - and level, by the same test as main's)
+                // (the sky there drawn yet: Scarlet / Violet's cutscenes draw it after the water - the lit image before the
+                // water is still cleared, black, where it goes. Reflected, the sky came out black: streaks down the sea. The
+                // cube's sky instead)
+                "bool sky_drawn(vec2 u) { return dot(textureLod(t2, u, 0.0).rgb, vec3(1.0)) > 1e-5; }\n"
                 "bool level_px(vec2 u) {\n"
                 "  float a = depth_at(t0, u);\n"
                 "  if (!(a > depth_at(t1, u) + 1e-7)) return false;\n"
@@ -935,12 +943,28 @@ static const char *builtin_src(const char *name, int *stage) {
                 "    ws = 1.0;\n"
                 "  }\n"
                 "  vec3 V = normalize(pc.cam.xyz - P);\n"
+                // (seen from below - a cutscene's camera down at the waterline, Quaxly's fountain in Scarlet / Violet's first
+                // scene: the far water's surface a few cm above the camera - a mirror ray goes down, into the pool's dark
+                // floor at the bottom of the picture: the water went black. V.y is the camera's height over the water
+                // over its distance, so its sign is the camera's side of the water's level, the same for every pixel of
+                // it: at or below it nothing of the sky or the scene is mirrored - no reflection, the game's own water.
+                // The width, 0.002, is only that the camera crossing the level (a boat, a wave) doesn't pop the whole
+                // sea: 0.002 is 4 cm of height at 20 m, the scale of that scene. It isn't made wider on purpose - the fade went up to V.y 0.02, over the
+                // distant sea seen from an ordinary camera height (1.7 m: beyond 85 m), where Fresnel mirrors most.
+                // What the width doesn't cover - the ripples tilting the mirror ray under the surface - is R's, below)
+                "  ws *= smoothstep(0.0, 0.002, V.y);\n"
+                "  if (ws <= 0.0) { if (pc.prj.z > 2.5) { o = vec4(0.0, 0.0, 1.0, 1.0); return; } discard; }\n"
                 // (Z-A's water is level: straight up - the depth's own slope left thin lines at its triangles' seams -
                 // tilted by gentle moving ripples, prm.w the time)
                 "  float tm = pc.prm.w;\n"
                 "  vec2 rs = ripple_slope(P.xz, tm);\n"
                 "  vec3 N = normalize(vec3(-rs.x * 0.006, 1.0, -rs.y * 0.006));\n"
                 "  vec3 R = reflect(-V, N);\n"
+                // (the ripples' tilt is at most 0.006 * sum(f^-0.2) = 0.0234 (ripple_slope), which moves R.y by at most
+                // twice that, 0.047, from V.y: over V.y 0.047 no ray goes down and this does nothing. Under it a ray
+                // tilted below the surface - self-shadowed by the ripple in life - is taken up again, mirrored in the
+                // water's plane: it still reflects the sky and the scene, and not the floor below the water)
+                "  R.y = abs(R.y);\n"
                 "  float F = 0.05 + 0.95 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);\n"
                 "  float t = 0.1, found = 0.0, dz;\n"
                 "  vec2 hit = uv, occ_q = uv;\n"
@@ -1019,7 +1043,7 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  float hidden = found == 0.0 && n_after > 0.0 ? smoothstep(0.5, 0.9, n_hidden / n_after) : 0.0;\n"
                 "  if (found == 0.0 && hidden < 0.5 && !mir) {\n"  // (nothing hit: the sky, where the far end of the ray is on screen and is sky)
                 "    vec2 q = to_uv(vp, P + R * 5000.0, dz);\n"
-                "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0))) && depth_at(t1, q) <= 0.0) { found = 1.0; hit = q; }\n"
+                "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0))) && depth_at(t1, q) <= 0.0 && sky_drawn(q)) { found = 1.0; hit = q; }\n"
                 "  }\n"
                 "  vec2 e = min(hit, 1.0 - hit);\n"
                 "  float edge = found * clamp(min(e.x, e.y) * 12.0, 0.0, 1.0);\n"
@@ -1155,6 +1179,9 @@ static const char *builtin_src(const char *name, int *stage) {
                 "    for (int i = 0; i < 48; i++) {\n"
                 "      vec2 uv = (vec2(i, j) + 0.5) / vec2(48.0, 27.0);\n"
                 "      if (depth_at(t0, uv) > 0.0) continue;\n"
+                // (not drawn yet - a cutscene draws its sky after the water: cleared black, it pulled the cube to x0.001
+                // and the water went black)
+                "      if (dot(textureLod(t2, uv, 0.0).rgb, vec3(1.0)) <= 1e-5) continue;\n"
                 "      vec3 d = normalize(wpos(uv, 1e-5) - pc.cam.xyz);\n"  // (a point far along the pixel's ray)
                 "      sp += dot(textureLod(t2, uv, 0.0).rgb, lw);\n"
                 "      sc += dot(textureLod(t3, d, 3.0).rgb, lw);\n"

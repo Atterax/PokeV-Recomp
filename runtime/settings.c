@@ -290,7 +290,7 @@ void settings_load(void) {
         if (!strcmp(key, "mods_off")) { strlcpy(g_settings.mods_off, val, sizeof g_settings.mods_off); continue; }
         if (!strcmp(key, "mods_violet_off")) { strlcpy(g_settings.mods_violet_off, val, sizeof g_settings.mods_violet_off); continue; }
         if (!strcmp(key, "mods_scarlet_off")) { strlcpy(g_settings.mods_scarlet_off, val, sizeof g_settings.mods_scarlet_off); continue; }
-        if (!strcmp(key, "net_enabled")) { g_settings.net_enabled = atoi(val) != 0; continue; }
+        if (!strcmp(key, "net_enabled")) { __atomic_store_n(&g_settings.net_enabled, atoi(val) != 0, __ATOMIC_RELEASE); continue; }
         if (!strcmp(key, "net_redirect_host")) { strlcpy(g_settings.net_redirect_host, val, sizeof g_settings.net_redirect_host); continue; }
         if (!strcmp(key, "net_ca_file")) { strlcpy(g_settings.net_ca_file, val, sizeof g_settings.net_ca_file); continue; }
         if (!strcmp(key, "launcher_language")) {
@@ -341,6 +341,8 @@ void settings_load(void) {
         }
         else if (!strcmp(key, "npc_detail")) { int v = atoi(val); g_settings.npc_detail = v < 1 ? 1 : v > 16 ? 16 : v; }
         else if (!strcmp(key, "pokemon_detail")) { int v = atoi(val); g_settings.pokemon_detail = v < 1 ? 1 : v > 16 ? 16 : v; }
+        else if (!strcmp(key, "anim_distance")) { int v = atoi(val); g_settings.anim_distance = v < 1 ? 1 : v > 16 ? 16 : v; }
+        else if (!strcmp(key, "people_anim_distance")) { int v = atoi(val); g_settings.people_anim_distance = v < 1 ? 1 : v > 16 ? 16 : v; }
         else if (!strcmp(key, "water_reflection_method")) { int v = atoi(val); g_settings.water_mode = v < 0 ? 0 : v > 2 ? 2 : v; }
         else if (!strcmp(key, "water_depth")) g_settings.water_depth = atoi(val) != 0;
         else if (!strcmp(key, "water_caustics")) g_settings.water_caustics = atoi(val) != 0;
@@ -490,6 +492,8 @@ void settings_save(void) {
     fprintf(f, "world_detail_buildings = %d\n", g_settings.world_parts[4]);
     fprintf(f, "npc_detail = %d\n", g_settings.npc_detail < 1 ? 1 : g_settings.npc_detail);
     fprintf(f, "pokemon_detail = %d\n", g_settings.pokemon_detail < 1 ? 1 : g_settings.pokemon_detail);
+    fprintf(f, "anim_distance = %d\n", g_settings.anim_distance < 1 ? 1 : g_settings.anim_distance);
+    fprintf(f, "people_anim_distance = %d\n", g_settings.people_anim_distance < 1 ? 1 : g_settings.people_anim_distance);
     fprintf(f, "water_reflection_method = %d\n", g_settings.water_mode);
     fprintf(f, "water_depth = %d\n", g_settings.water_depth);
     fprintf(f, "water_caustics = %d\n", g_settings.water_caustics);
