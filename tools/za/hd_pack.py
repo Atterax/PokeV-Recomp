@@ -473,6 +473,9 @@ def auto():
     if old_alpha:
         print(f'auto: a pack from before {ALPHA_FIX!r}: its textures whose colour under alpha it lost are made again '
               f'({len(alpha_seen)} checked before)', flush=True)
+    # (the start screen's bar: a texture counts once it is made - and, a pack from before ALPHA_FIX, checked: each one
+    # it makes again is made again within its batch, so made alone stayed at 100% all through)
+    counted = lambda h: made(h) and (not old_alpha or h in skip or h in alpha_seen)
 
     for d in (SRC, UP, FIN, ENC):  # (a stopped batch's leftovers: made again)
         for f in os.listdir(d): os.remove(os.path.join(d, f))
@@ -499,7 +502,7 @@ def auto():
     for h in sorted(every):
         d = os.path.join(args.out, h + '.dds')
         if os.path.exists(d) and not dds_ok(d): print(f'auto: {h}.dds unreadable: made again'); os.remove(d)
-    total, done = len(every), sum(made(h) for h in every)
+    total, done = len(every), sum(counted(h) for h in every)
     left = sum(dds_bytes(*size[h]) for h in every if not made(h))  # (an upper bound: some turn out to be data)
     progress(done, total)
     # (the batches' work files on top: up to ~36 MB a 1024 px texture, src + up + final)
@@ -531,21 +534,20 @@ def auto():
                     im = decode_top(t)
                     again = im is not None and alpha_hurt(im)
                     alpha_seen.add(h); asn.write(h + '\n'); asn.flush()
+                    if len(alpha_seen) % 1000 == 0: progress(sum(counted(x) for x in every), total)
                 if made(h) and not again: continue
                 if again:
                     for x in ('.dds', '.png'):
                         if os.path.exists(os.path.join(args.out, h + x)): os.remove(os.path.join(args.out, h + x))
-                    done -= 1  # (counted as made)
                 im = im or decode_top(t)
                 if im is None or looks_like_data(im):
                     skip.add(h); sk.write(h + '\n'); sk.flush()
-                    done += 1
                     continue
                 keep_src(meta, im, where, t, h)
                 batch.append(h)
                 if len(batch) >= args.batch:
                     finish()
-                    done = sum(made(x) for x in every)
+                    done = sum(counted(x) for x in every)
                     left = sum(dds_bytes(*size[x]) for x in every if not made(x))
                     progress(done, total)
             if batch:
