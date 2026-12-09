@@ -69,6 +69,10 @@ typedef struct AuthState {
 
 static AuthState g = { PTHREAD_MUTEX_INITIALIZER, NEXTENDO_AUTH_IDLE, 0, 0,
                        NET_BAD_SOCK, {0}, {0}, {0}, {0}, {0}, {0} };
+#ifdef NEXTENDO_AUTH_TESTING
+/* tools/test_net_services.c only: signalled (under g.lock) when the sign-in worker has cleared worker_running. */
+static pthread_cond_t worker_exit_cv = PTHREAD_COND_INITIALIZER;
+#endif
 
 void nextendo_auth_secure_clear(void *memory, size_t size) {
     if (!memory) return;
@@ -756,7 +760,11 @@ static void *auth_worker(void*unused){(void)unused;char code[4096]={0};int cr=ca
     {char diag[256]="Nextendo profile or network configuration was incomplete";if(!fetch_profile(&s)||fetch_nex_token(&s,diag,sizeof diag)!=1||!fetch_network(&s)){pthread_mutex_lock(&g.lock);if(!g.cancel&&net_is_enabled())set_error_locked(diag);pthread_mutex_unlock(&g.lock);goto fail;}}
     s.config_valid=1;pthread_mutex_lock(&g.lock);if(g.cancel||!net_is_enabled()){if(g.status!=NEXTENDO_AUTH_IDLE)g.status=NEXTENDO_AUTH_CANCELLED;pthread_mutex_unlock(&g.lock);goto fail;}nextendo_auth_secure_clear(&g.session,sizeof g.session);memcpy(&g.session,&s,sizeof s);g.status=NEXTENDO_AUTH_READY;g.error[0]=0;pthread_mutex_unlock(&g.lock);
 fail: nextendo_auth_secure_clear(&s,sizeof s);
-done: nextendo_auth_secure_clear(code,sizeof code);pthread_mutex_lock(&g.lock);nextendo_auth_secure_clear(g.verifier,sizeof g.verifier);nextendo_auth_secure_clear(g.state,sizeof g.state);g.worker_running=0;pthread_mutex_unlock(&g.lock);return NULL;}
+done: nextendo_auth_secure_clear(code,sizeof code);pthread_mutex_lock(&g.lock);nextendo_auth_secure_clear(g.verifier,sizeof g.verifier);nextendo_auth_secure_clear(g.state,sizeof g.state);g.worker_running=0;
+#ifdef NEXTENDO_AUTH_TESTING
+    pthread_cond_broadcast(&worker_exit_cv);
+#endif
+    pthread_mutex_unlock(&g.lock);return NULL;}
 #endif /* HAVE_OPENSSL */
 
 int nextendo_auth_begin(char *url_out,size_t url_capacity){
@@ -905,6 +913,20 @@ report:
     fprintf(stderr,"[nextendo] publish to runtime: %s%s%s\n",ok?"ok":"failed",ok?"":" - ",ok?"":why?why:"unknown");
     return ok;
 }
+
+#ifdef NEXTENDO_AUTH_TESTING
+/* tools/test_net_services.c only: wait until the sign-in worker has really exited (worker_running cleared, signalled
+ * by the worker itself). Cancel and signout only ask it to stop - it can sit in its 250 ms select first - so the
+ * status (IDLE / CANCELLED) says nothing about the thread. Returns 1 when no worker is running, 0 when timeout_ms
+ * passed first (a bound that only turns a worker that never exits into a failure instead of a hang). */
+int nextendo_auth_test_wait_worker_exit(unsigned timeout_ms){
+    struct timespec until;clock_gettime(CLOCK_REALTIME,&until);
+    until.tv_sec+=timeout_ms/1000;until.tv_nsec+=(long)(timeout_ms%1000)*1000000L;
+    if(until.tv_nsec>=1000000000L){until.tv_sec++;until.tv_nsec-=1000000000L;}
+    int ok=1;pthread_mutex_lock(&g.lock);
+    while(g.worker_running){if(pthread_cond_timedwait(&worker_exit_cv,&g.lock,&until)!=0&&g.worker_running){ok=0;break;}}
+    pthread_mutex_unlock(&g.lock);return ok;}
+#endif
 
 #ifdef NEXTENDO_AUTH_TESTING
 /* tools/test_net_services.c only: put a session in as the sign-in worker would, without the network. */
