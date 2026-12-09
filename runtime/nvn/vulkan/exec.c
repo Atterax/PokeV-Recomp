@@ -10322,15 +10322,35 @@ static bool fsr2_early_on(void) {
 // didn't match and it blended the two: a halo around the faces and bodies, the out-of-focus tail of the starter in
 // front of the camera left behind in squares (game AA: none). Now the scene's own light (fsr2_scol: the float image
 // drawn with the scene's depth - lit, water, transparents) is resolved in place, as HDR with DLSS's own exposure, at
-// the first full-size draw that reads it into another image without a depth target: the game's post-processing pass
-// (depth of field, bloom and the lens: 7442358400; with nothing to compose, the tone map itself). Its smaller reads
-// before that (the depth of field's blur, the bloom's chain, at a quarter / half size) still see the jittered light:
-// blurred, the sub-pixel offset doesn't show. The picture's own resolve (fsr2_early_on, the copy) then has nothing left
-// to do. LARECOMP_DLAA_SCENE=0: resolved at the picture, as before
+// the first draw that reads it into another image without a depth target once the scene is drawn: the bloom's
+// chain (a quarter-size copy, 74423e2600 - fsr2_small) or, without one, the game's post-processing pass (depth of
+// field, bloom and the lens: 7442358400; with nothing to compose, the tone map itself). The picture's own resolve
+// (fsr2_early_on, the copy) then has nothing left to do. LARECOMP_DLAA_SCENE=0: resolved at the picture, as before
 static bool fsr2_scene_on(void) {
     static int on = -1;
     if (on < 0) on = !ENV("LARECOMP_DLAA_SCENE") || atoi(ENV("LARECOMP_DLAA_SCENE")) != 0;
     return on && g_settings.taa == TAA_DLAA && vk_dlaa_scene_available();  // (not once its HDR feature failed: the picture's resolve)
+}
+// The smaller reads of the scene's light. Resolved at the post-processing pass, the bloom's chain before it (a
+// quarter-size copy of the light, then smaller ones, each blurred) still read the jittered light: at a quarter size
+// each frame's sub-pixel offset picked other details, and the glow they spread over the picture changed with DLAA's
+// 8-frame jitter cycle - the blurred background behind a speaking character shimmered (a battle's opening line,
+// Carmine in Kitakami: 1.48 average change a frame there, 0.17 with the game's AA and now, 2026-12-09). So the light is
+// resolved at the first such read too - a smaller image, no depth target. Not the reads in the middle of the scene,
+// the scene drawn on after them: the depth of field's blur, taken after the solid draws and before the transparent
+// ones (7442231200; resolved there, the transparent draws would miss DLAA - and its own blur, read from the jittered
+// light, didn't show it). Those are learnt by their program - the scene drawn after a read resolved this way, its one
+// frame (fsr2_small_mid) - and then left alone. LARECOMP_DLAA_SMALL=0: resolved at the post-processing pass, as before
+static uint64_t fsr2_small_frame = ~0ull, fsr2_small_key;  // (the frame and program of a resolve at a smaller read)
+static uint64_t fsr2_small_mid[8];  // (programs whose read comes in the middle of the scene)
+static bool fsr2_small_on(void) {
+    static int on = -1;
+    if (on < 0) on = !ENV("LARECOMP_DLAA_SMALL") || atoi(ENV("LARECOMP_DLAA_SMALL")) != 0;
+    return on;
+}
+static bool fsr2_small_known(uint64_t key) {
+    for (int i = 0; i < 8; i++) if (fsr2_small_mid[i] == key) return true;
+    return false;
 }
 static bool fsr2_reads(Prog *pr, NvnTexture *t) {
     for (int i = 0; t && pr && pr->fi && i < pr->fi->ntex; i++) if (frag_tex(pr, i) == t) return true;
@@ -10365,8 +10385,13 @@ static bool fsr2_copy(Prog *pr) {
         if (st.rt.depth && st.rt.depth == mv_depth) {
             // (the scene's light: a float image drawn with the scene's depth - not the G-buffer's, 8-bit)
             if (rb->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || rb->format == VK_FORMAT_R16G16B16A16_SFLOAT) {
-                static int nlate;
-                if (fsr2_ok_frame == f && rt == fsr2_scol && nlate++ < 5)
+                static int nlate, next;
+                if (fsr2_ok_frame == f && rt == fsr2_scol && fsr2_small_frame == f && !fsr2_small_known(fsr2_small_key)) {
+                    // (resolved at a read in the middle of the scene: that read is left alone from now on)
+                    fsr2_small_mid[next++ & 7] = fsr2_small_key;
+                    LOG("[dlaa] the scene's light read in the middle of the scene by fs %llx (the depth of field's blur): "
+                        "not resolved there from now on\n", (unsigned long long)fsr2_small_key);
+                } else if (fsr2_ok_frame == f && rt == fsr2_scol && nlate++ < 5)
                     LOG("[dlaa] frame %llu: the scene's light drawn again after its resolve (fs %llx)\n", (unsigned long long)f,
                         (unsigned long long)(pr->code[1] ? pr->code[1] : pr->prep_fh));
                 fsr2_scol = rt, fsr2_scol_w = rb->width, fsr2_scol_h = rb->height;
@@ -10375,6 +10400,12 @@ static bool fsr2_copy(Prog *pr) {
                    rb->width == ((TexBackend *)fsr2_scol->backend)->width && rb->height == ((TexBackend *)fsr2_scol->backend)->height &&
                    fsr2_reads(pr, fsr2_scol)) {
             fsr2_copy_(pr, fsr2_scol);  // (resolved in place; the draw goes on, reading it)
+            return false;
+        } else if (!st.rt.depth && fsr2_ok_frame != f && fsr2_scol && rt != fsr2_scol && fsr2_scol->backend && fsr2_small_on() &&
+                   rb->width < ((TexBackend *)fsr2_scol->backend)->width && fsr2_reads(pr, fsr2_scol)) {
+            // a smaller read (the bloom's chain): resolved now, unless it is one in the middle of the scene
+            uint64_t key = pr->code[1] ? pr->code[1] : pr->prep_fh;
+            if (!fsr2_small_known(key) && fsr2_copy_(pr, fsr2_scol)) fsr2_small_frame = f, fsr2_small_key = key;
             return false;
         }
     }
