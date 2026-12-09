@@ -7,6 +7,7 @@
 #include "../kernel.h"
 #include "nvn.h"
 #include "present_lock.h"
+#include "late_read.h"
 #include "rqueue.h"
 #include "../settings.h"
 
@@ -1037,7 +1038,8 @@ NVN(nvnQueueAcquireTexture) {
 // thread's own times vary more than in a test run: steering on the shortest kept the wait near 0 there; steering on
 // none coming near 2 ms over kept it at ~5-11 ms). Player's route: ~50 ms from the controller to the screen (~65
 // without it).
-// LARECOMP_LATE_READ=0 off, =<ms> a fixed wait (tests). Each 10 s a "[pace] late read" line.
+// The steering is late_read.c (tools/test_late_read.py). LARECOMP_LATE_READ=0 off, =<ms> a fixed wait (tests). Each
+// 10 s a "[pace] late read" line.
 static _Atomic int64_t late_wait_ns;
 static _Atomic bool main_read_done;
 static int late_read_mode(void) {  // -1 off, 0 steered, >0 fixed ms
@@ -1057,30 +1059,19 @@ bool lat_main_read(void) {  // (input.c: a game thread's controller read; true f
 }
 static int u64cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return (x > y) - (x < y); }
 static void late_read_steer(uint64_t gap, int interval) {  // gap: the presenting thread's, from its call's return to this present
-    static uint64_t ring[60];
-    static int at, n, frames, drops;
+    static LrSteer lr;  // (late_read.c: the steering itself)
+    static int frames, drops;
     static double wsum, wmin = 1e9, wmax, gmax;
     static uint64_t gs[300];
     int mode = late_read_mode();
     if (mode < 0 || interval != 2 || !gap || gap > 100000000ull) {
-        if (mode < 0 || interval != 2) atomic_store_explicit(&late_wait_ns, 0, memory_order_relaxed);
-        n = 0;
+        if (mode < 0 || interval != 2) atomic_store_explicit(&late_wait_ns, 0, memory_order_relaxed), lr.wait = 0;
+        lr_reset(&lr);
         return;
     }
-    int64_t w = atomic_load_explicit(&late_wait_ns, memory_order_relaxed);
-    ring[at] = gap, at = (at + 1) % 60;
-    if (n < 60) n++;
-    if (mode > 0) w = (int64_t)mode * 1000000;
-    else if (n >= 30) {
-        uint64_t s[60];
-        memcpy(s, ring, (size_t)n * sizeof *s);
-        qsort(s, (size_t)n, sizeof *s, u64cmp);
-        uint64_t p50 = s[n / 2], p90 = s[n * 9 / 10];
-        if (gap > p50 + 3000000) w -= 2000000, drops++;   // (this one waited for the game's frame)
-        else if (p90 > p50 + 2000000) w -= 200000;        // (often a little late)
-        else if (p90 < p50 + 1000000) w += 100000;        // (never: room to read later)
-    }
-    w = w < 0 ? 0 : w > 25000000 ? 25000000 : w;
+    int what = LR_HOLD;
+    int64_t w = mode > 0 ? (int64_t)mode * 1000000 : lr_step(&lr, gap, &what);
+    if (what == LR_DROP) drops++;
     atomic_store_explicit(&late_wait_ns, w, memory_order_relaxed);
     wsum += w / 1e6, wmin = w / 1e6 < wmin ? w / 1e6 : wmin, wmax = w / 1e6 > wmax ? w / 1e6 : wmax;
     gmax = gap / 1e6 > gmax ? gap / 1e6 : gmax;
