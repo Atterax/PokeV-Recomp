@@ -20,7 +20,7 @@
 #             run has the most textures for its time. It writes <out>/pack.txt first (the texture hash its files are
 #             named by: runtime/nvn/tex_hash.h TEX_HASH_PACK_VERSION; the runtime uses no pack of another one), checks
 #             the free disk space before it starts and before each batch, and at the end checks every texture the game
-#             has is in --out (a .dds the runtime can read, or a .png) or known to be data. It ends with an exit code
+#             has is in --out (a .dds the runtime can read, or a whole .png) or known to be data. It ends with an exit code
 #             and <out>.status "<code> <text>" for the start screen: 0 every texture made; 3 some not made (their
 #             hashes in <out>.missing; running again tries them again); 4 Real-ESRGAN or texconv made nothing of a
 #             batch (no Vulkan GPU it can use, blocked by an antivirus...: its output in the log); 5 not enough disk
@@ -141,6 +141,27 @@ def dds_ok(path):
         return nat.dds_check(hdr, len(hdr), os.path.getsize(path)) == 0
     except OSError:
         return False
+
+
+def png_ok(path):
+    """the file is a whole .png: its signature, an IHDR first (13 bytes, a size not 0) and an IEND last - an empty or
+    cut one isn't (runtime/nvn/vulkan/textures.c decodes it whole when the game draws the texture)"""
+    try:
+        size = os.path.getsize(path)
+        if size < 8 + 25 + 12: return False  # (signature, IHDR chunk, IEND chunk)
+        with open(path, 'rb') as f:
+            head = f.read(33)
+            f.seek(size - 12)
+            tail = f.read(12)
+    except OSError:
+        return False
+    w, h = int.from_bytes(head[16:20], 'big'), int.from_bytes(head[20:24], 'big')
+    return (head[:8] == b'\x89PNG\r\n\x1a\n' and head[8:16] == b'\0\0\0\x0dIHDR' and w > 0 and h > 0 and
+            tail[:8] == b'\0\0\0\0IEND')
+
+
+def pack_ok(path):
+    return dds_ok(path) if path.endswith('.dds') else png_ok(path)
 
 
 def gb(n): return f'{n / 1e9:.1f}'
@@ -381,9 +402,15 @@ def encode():
 def auto():
     """The whole game, batch by batch (see the top). A first pass counts the textures to do (~1-2 min: every pack
     file is decompressed), the second makes them."""
-    if not os.path.exists(esrgan()): sys.exit(f'error: no Real-ESRGAN: {esrgan()}')
-    if not args.ooz: sys.exit('error: no ooz library: pass --ooz')
+    if not os.path.exists(esrgan()): raise Stop(EXIT_TOOL, f'no Real-ESRGAN: {esrgan()}')
+    if not args.ooz: raise Stop(EXIT_TOOL, 'no ooz library (pass --ooz)')
     oodle = trinity.Oodle(args.ooz)
+    # (a file of the pack the runtime can't use - an empty or cut .png or .dds, from a run stopped while it wrote one -
+    # is made again: counted as made by its name alone, a Continue would never redo it and end incomplete each time)
+    for f in os.listdir(args.out):
+        if f.endswith(('.dds', '.png')) and not pack_ok(os.path.join(args.out, f)):
+            print(f'auto: {f} unusable, made again', flush=True)
+            os.remove(os.path.join(args.out, f))
     skip = set(l.strip() for l in open(SKIP)) if os.path.exists(SKIP) else set()
     clouds = set(l.strip() for l in open(CLOUDS)) if os.path.exists(CLOUDS) else set()
     made = lambda h: h in skip or os.path.exists(os.path.join(args.out, h + '.dds')) or \
@@ -484,7 +511,7 @@ def auto():
             if batch:
                 finish()
     # every texture the game has: in the pack (a .dds the runtime reads, or a .png) or known to be data
-    bad = [h for h in sorted(every) if h not in skip and not os.path.exists(os.path.join(args.out, h + '.png'))
+    bad = [h for h in sorted(every) if h not in skip and not png_ok(os.path.join(args.out, h + '.png'))
            and not dds_ok(os.path.join(args.out, h + '.dds'))]
     left = sum(dds_bytes(*size[h]) for h in bad)
     progress(total - len(bad), total)
@@ -503,20 +530,37 @@ def status(code, text):
     os.replace(STATUS + '.tmp', STATUS)
 
 
-try:
-    for st in args.stages: {'extract': extract, 'upscale': upscale, 'blend': blend, 'encode': encode, 'auto': auto}[st]()
-except Stop as e:
-    print(f'error: {e}', flush=True)
-    status(e.code, str(e))
-    sys.exit(e.code)
-except OSError as e:
-    if e.errno != errno.ENOSPC:
-        status(1, f'stopped by an error: {e}')
+def run(stages):
+    """the stages, and how they ended: <out>.status and the exit code. The last run's status goes first - a run that
+    ends before it writes its own (killed: the start screen's Stop, a closed console) must not leave an earlier run's
+    "0 done" for the start screen to read as this one's"""
+    if 'auto' in args.stages and os.path.exists(STATUS): os.remove(STATUS)
+    try:
+        for st in stages: st()
+    except Stop as e:
+        print(f'error: {e}', flush=True)
+        status(e.code, str(e))
+        return e.code
+    except OSError as e:
+        if e.errno != errno.ENOSPC:
+            status(1, f'stopped by an error: {e}')
+            raise
+        print(f'error: the disk is full: {e}', flush=True)
+        status(EXIT_DISK, f'the disk filled up ({e.filename or ""})')
+        return EXIT_DISK
+    except KeyboardInterrupt:
+        status(1, 'stopped (interrupted)')
         raise
-    print(f'error: the disk is full: {e}', flush=True)
-    status(EXIT_DISK, f'the disk filled up ({e.filename or ""})')
-    sys.exit(EXIT_DISK)
-except Exception as e:  # (anything else: the start screen says it stopped, the log has the trace)
-    status(1, f'stopped by an error: {type(e).__name__}: {e}')
-    raise
-status(0, 'done')
+    except SystemExit as e:  # (a sys.exit in a library or a stage: its text, or a code)
+        code = e.code if isinstance(e.code, int) else 1
+        status(code or 1, f'stopped: {e.code}')
+        raise
+    except Exception as e:  # (anything else: the start screen says it stopped, the log has the trace)
+        status(1, f'stopped by an error: {type(e).__name__}: {e}')
+        raise
+    status(0, 'done')
+    return 0
+
+
+sys.exit(run([{'extract': extract, 'upscale': upscale, 'blend': blend, 'encode': encode, 'auto': auto}[st]
+              for st in args.stages]))

@@ -766,6 +766,9 @@ static void hd_start(void) {
     if (g_hd_proc || !hd_tool(tool, sizeof tool) || !file_exists(g_root + "/romfs.bin")) return;
     mkdir("textures", 0755);
     if (FILE *f = fopen("textures/hd.wanted", "wb")) fclose(f);
+    // (the last run's outcome goes: a run that ends before zahd writes its own - zahd missing a library, killed -
+    // would leave an earlier "0 done", read with a full textures/hd.progress as this run's Ready; zahd removes it too)
+    remove("textures/hd.status");
     std::string romfs = g_root + "/romfs.bin";
     const char *argv[] = {tool, "auto", "--romfs", romfs.c_str(), "--mods", "mods", "--work", "textures/hd-work",
                           "--out", "textures/hd", "--progress", "textures/hd.progress", NULL};
@@ -4228,6 +4231,9 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                     bool usable = !is_dir("textures/hd") ||
                                   hd_pack_check("textures/hd", "tex_hash_full", TEX_HASH_PACK_VERSION, why, sizeof why);
                     if (scode == 6) usable = false;  // (zahd found a pack of another hash: Continue would only stop again)
+                    // (zahd's exit code this session, when it ended: a failure is one whatever the status file says)
+                    if (scode == 0 && g_hd_exit != -2 && g_hd_exit != 0)
+                        scode = 1, snprintf(stext, sizeof stext, "zahd ended with exit code %d (textures/hd.log)", g_hd_exit);
                     bool ready = prog && done >= total && scode == 0 && usable;
                     // (this run's rate, for the time left: from its first finished batch - not from its start, which
                     // first counts the game's textures for a minute or two with the last run's numbers in the file)

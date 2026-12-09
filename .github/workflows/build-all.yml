@@ -232,6 +232,11 @@ jobs:
                   extract_dir = tmp_dir / "unpacked"
                   zf.extractall(extract_dir)
                   app_dir = extract_dir / "PokeV-Recomp"
+                  # the frozen HD pack maker starts: its bundled modules (numpy, Pillow, texture2ddecoder, trinity)
+                  # import and its arguments parse - a missing one is found here, not by a player hours into a pack
+                  r = subprocess.run([str(app_dir / "zahd" / "zahd.exe"), "--help"], capture_output=True, text=True,
+                                     timeout=120)
+                  assert r.returncode == 0 and "--progress" in r.stdout, f"zahd --help: exit {r.returncode}: {r.stdout}{r.stderr}"
                   exe = app_dir / "PokeV-Recomp.exe"
                   assert exe.is_file()
 

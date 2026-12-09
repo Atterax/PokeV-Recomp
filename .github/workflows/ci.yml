@@ -281,6 +281,7 @@ jobs:
             tools/test_fmt.py
             tools/test_gamebuild_resume.py
             tools/test_game_identity.py
+            tools/test_hd_pack.py
             tools/test_hd_read.py
             tools/test_kernel_spin.py
             tools/test_movie_box.py
