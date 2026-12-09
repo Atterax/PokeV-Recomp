@@ -121,5 +121,24 @@ with tempfile.TemporaryDirectory() as d:
     code, st = outcome(lambda: None, stale=False)
     check('a run without auto writes no status', code == 0 and st is None)
 
+# resize: the colour under alpha 0 kept (Pillow resizes RGBA premultiplied: the eyes' layer masks, red under alpha 0,
+# came out black). Needs Pillow (the pack maker's own): skipped without it
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+if Image is None:
+    print('skip resize (no Pillow)')
+else:
+    rs = {'Image': Image}
+    exec(next(ast.get_source_segment(src, n) for n in tree.body
+              if isinstance(n, ast.FunctionDef) and n.name == 'resize'), rs)
+    mask = Image.new('RGBA', (32, 32), (255, 0, 0, 0))
+    check('resize keeps the colour under alpha 0', rs['resize'](mask, (64, 64)).getpixel((20, 20)) == (255, 0, 0, 0))
+    half = Image.new('RGBA', (32, 32), (200, 100, 50, 255))
+    half.paste((10, 220, 30, 3), (0, 0, 16, 32))
+    px = rs['resize'](half, (64, 64)).getpixel((8, 30))
+    check(f'resize: the colour under a faint alpha not rounded off ({px})', px == (10, 220, 30, 3))
+
 print('PASS: hd_pack outcome tests' if not failed else f'FAILED: {failed}')
 sys.exit(1 if failed else 0)

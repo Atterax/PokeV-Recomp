@@ -58,6 +58,8 @@ ap.add_argument('--want', default=None, help='only these textures: a folder of <
 args = ap.parse_args()
 SRC, UP, FIN, ENC = (os.path.join(args.work, d) for d in ('src', 'up', 'final', 'enc'))
 META = os.path.join(args.work, 'meta.tsv')
+ALPHA_FIX = 'alpha straight'  # (pack.txt: its textures with alpha were made straight: resize, texconv -sepalpha)
+ALPHA_SEEN = os.path.join(args.work, 'alpha.txt')  # (auto, a pack from before ALPHA_FIX: textures checked / made again)
 SKIP = os.path.join(args.work, 'skip.txt')  # (auto: textures that turned out to be data, not colour: not tried again)
 CLOUDS = os.path.join(args.work, 'clouds.txt')  # (the sky's cloud sprites made with their soft halo: see CLOUD)
 for d in (SRC, UP, FIN, ENC, args.out): os.makedirs(d, exist_ok=True)
@@ -188,6 +190,26 @@ def decode_top(t):
     return im.crop((0, 0, t.w, t.h))
 
 
+def resize(im, size):
+    """Lanczos with the alpha left alone: Pillow resizes RGBA premultiplied (as RGBa), which blacks out the colour under
+    alpha 0 and rounds it off under a faint one. Pokémon Scarlet / Violet keep data there - the eyes' layer masks
+    (pm<n>_eye_lym, red under alpha 0; the same bytes as pm0553_00_00_eye_id, a colour texture, so in the pack) came out
+    black: white or off-colour eyes on Mudbray, Bonsly, Petilil... Each channel on its own instead (and texconv's
+    mipmaps the same way: -sepalpha, in encode)"""
+    return Image.merge(im.mode, [c.resize(size, Image.LANCZOS) for c in im.split()])
+
+
+def alpha_hurt(im):
+    """a pack made before resize / -sepalpha got this texture's colour wrong somewhere: its 2x resized premultiplied
+    (as it was) and on its own differ by more than 16 in some texel (Violet: ~3,100 of the ~12,900 textures with any
+    alpha under 255; the rest only under a faint alpha, rounding)"""
+    if im.getextrema()[3][0] == 255: return False
+    size = (im.width * 2, im.height * 2)
+    was = np.asarray(im.convert('RGBA').resize(size, Image.LANCZOS), np.int16)[..., :3]
+    now = np.asarray(resize(im.convert('RGBA'), size), np.int16)[..., :3]
+    return int(np.abs(was - now).max()) > 16
+
+
 def looks_like_data(im):
     """normal maps (blue full, red / green around the middle; or blue empty: BC5-style XY) and flat greys"""
     a = np.asarray(im.convert('RGB').resize((32, 32)), np.float32)
@@ -303,7 +325,7 @@ def upscale():
             if not os.path.exists(p4): print('upscale: not made', f); continue
             try:
                 src = Image.open(os.path.join(SRC, f))
-                Image.open(p4).convert('RGBA').resize((src.width * 2, src.height * 2), Image.LANCZOS).save(os.path.join(UP, f))
+                resize(Image.open(p4).convert('RGBA'), (src.width * 2, src.height * 2)).save(os.path.join(UP, f))
                 made += 1
             except (OSError, ValueError) as e:
                 if isinstance(e, OSError) and e.errno == errno.ENOSPC: raise
@@ -321,7 +343,7 @@ def blend_one(f):
     reads grain - asphalt, stone, fabric - as noise). Alpha: the original's, smooth (the model's can ring)."""
     src = Image.open(os.path.join(SRC, f)).convert('RGBA')
     ai = Image.open(os.path.join(UP, f)).convert('RGBA')
-    lz = src.resize(ai.size, Image.LANCZOS)
+    lz = resize(src, ai.size)
     a, l = np.asarray(ai, np.float32), np.asarray(lz, np.float32)
     hp_l = l - np.asarray(lz.filter(ImageFilter.GaussianBlur(1.5)), np.float32)
     hp_a = a - np.asarray(ai.filter(ImageFilter.GaussianBlur(1.5)), np.float32)
@@ -382,7 +404,9 @@ def encode():
             with open(lst, 'w') as f:
                 for h in group[i:i + 200]: f.write(os.path.abspath(os.path.join(FIN, h + '.png')) + '\n')
             # (into enc/ first, then moved in whole: a game starting meanwhile never reads half a file)
-            cmd = [tc, '-nologo', '-y', '-m', '0', '-f', 'BC7_UNORM_SRGB' if s else 'BC7_UNORM', '-o', ENC,
+            # (-sepalpha: the mipmaps' colour not weighted by alpha - see resize: the eyes' masks went black from
+            # their second level down, the one a Pokémon's eye on screen samples)
+            cmd = [tc, '-nologo', '-y', '-m', '0', '-sepalpha', '-f', 'BC7_UNORM_SRGB' if s else 'BC7_UNORM', '-o', ENC,
                    '-flist', lst] + (['-srgb'] if s else [])
             r = tool(cmd, 'encode')
             made = 0
@@ -428,16 +452,27 @@ def auto():
     # the pack's texture hash, first (a pack of another one: not mixed with this one)
     name, version = ('hash_full' if args.old_hash else 'tex_hash_full'), nat.pack_hash_version() if not args.old_hash else 1
     want = f'hash {name} {version}'
+    lines = [l.strip() for l in open(MANIFEST)] if os.path.exists(MANIFEST) else []
+    # (a pack made before resize kept the alpha straight: its textures alpha_hurt are made again - see resize -, once:
+    # ALPHA_FIX goes into pack.txt when every one has been, and the start screen shows it as not ready until then)
+    old_alpha = ALPHA_FIX not in lines and any(f.endswith(('.dds', '.png')) for f in os.listdir(args.out))
     if os.path.exists(MANIFEST):
-        have = next((l.strip() for l in open(MANIFEST) if l.startswith('hash ')), '(none)')
+        have = next((l for l in lines if l.startswith('hash ')), '(none)')
         if have != want:
             raise Stop(EXIT_PACK, f'textures/hd was made for another texture hash ({have}; this version: {want}): '
                                   'delete it and create it again')
     elif any(f.endswith(('.dds', '.png')) for f in os.listdir(args.out)) and want != 'hash tex_hash_full 1':
         raise Stop(EXIT_PACK, f'textures/hd was made before pack.txt (tex_hash_full 1; this version: {want}): delete it '
                               'and create it again')
-    with open(MANIFEST + '.tmp', 'w') as f: f.write(f'pokev-hd-pack\n{want}\n')
-    os.replace(MANIFEST + '.tmp', MANIFEST)
+
+    def manifest(alpha_ok):
+        with open(MANIFEST + '.tmp', 'w') as f: f.write(f'pokev-hd-pack\n{want}\n' + (ALPHA_FIX + '\n' if alpha_ok else ''))
+        os.replace(MANIFEST + '.tmp', MANIFEST)
+    manifest(not old_alpha)
+    alpha_seen = set(l.strip() for l in open(ALPHA_SEEN)) if old_alpha and os.path.exists(ALPHA_SEEN) else set()
+    if old_alpha:
+        print(f'auto: a pack from before {ALPHA_FIX!r}: its textures whose colour under alpha it lost are made again '
+              f'({len(alpha_seen)} checked before)', flush=True)
 
     for d in (SRC, UP, FIN, ENC):  # (a stopped batch's leftovers: made again)
         for f in os.listdir(d): os.remove(os.path.join(d, f))
@@ -484,19 +519,24 @@ def auto():
             for f in os.listdir(d): os.remove(os.path.join(d, f))
         batch.clear()
 
-    with open(SKIP, 'a') as sk:
+    with open(SKIP, 'a') as sk, open(ALPHA_SEEN, 'a') as asn:
         for small in (True, False):  # (small textures first: see the top)
             seen = set()
             for where, t, h in candidates(oodle):
                 if h in seen or (max(t.w, t.h) <= 256) != small: continue
                 seen.add(h)
                 again = CLOUD.search(t.name) and h not in clouds and h not in skip and made(h)  # (a pack from before: CLOUD)
+                im = None
+                if old_alpha and not again and h not in skip and h not in alpha_seen and made(h):
+                    im = decode_top(t)
+                    again = im is not None and alpha_hurt(im)
+                    alpha_seen.add(h); asn.write(h + '\n'); asn.flush()
                 if made(h) and not again: continue
                 if again:
                     for x in ('.dds', '.png'):
                         if os.path.exists(os.path.join(args.out, h + x)): os.remove(os.path.join(args.out, h + x))
                     done -= 1  # (counted as made)
-                im = decode_top(t)
+                im = im or decode_top(t)
                 if im is None or looks_like_data(im):
                     skip.add(h); sk.write(h + '\n'); sk.flush()
                     done += 1
@@ -521,6 +561,9 @@ def auto():
         raise Stop(EXIT_INCOMPLETE, f'{len(bad)} of {total} textures not made (textures/hd.missing, textures/hd.log); '
                                     'Continue tries them again')
     if os.path.exists(MISSING): os.remove(MISSING)
+    if old_alpha:
+        manifest(True)
+        if os.path.exists(ALPHA_SEEN): os.remove(ALPHA_SEEN)
     print('auto: done, every texture checked', flush=True)
 
 
