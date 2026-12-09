@@ -11,12 +11,14 @@ Tests: `python3 tools/test_diag.py` (any C compiler; `CC=` to choose).
 [break] svcBreak reason 0x0 = Panic, info 0x... size 0x4, at main+0x1234 (func+0x10)
 [break] the info block reads as result 0xcc74 (2116-0102, module 116 desc 102)
 [break] the game last called IApplicationFunctions::SetTerminateResult(0x...)   <- only if it did
-[break] the failed check is not identified: ...
+[break] script assertion (a Lua function called Abort; arg 1 was true): message "...", message hash ..., message at 0x...
+                                                  <- Pokémon Scarlet / Violet, when a game script's own assertion ended the game;
+[break] the failed check is not identified: ...   <- otherwise (this line is then NOT printed: never both)
 [break] thread id 7 handle 0xd001 entry main+0x4d0 (name not tracked), last IPC IApplicationFunctions cmd 22
   guest pc  main+0x1234 ...
   guest lr  main+0x...
   guest #0  main+0x...      <- frame-pointer chain, up to 24 frames
-FATAL: svcBreak(reason=0, info=..., size=4) at 700... <- unchanged (runtime/crash_explain.c matches "svcBreak")
+FATAL: svcBreak(reason=0, info=..., size=4) at 700... [script assertion: message] <- the suffix only for a script assertion; otherwise unchanged (runtime/crash_explain.c matches "svcBreak")
 host backtrace (guest functions are f_<addr>): ...
 [crash] <thread line>
 guest: sp=.. lr=..   then x0..x30
@@ -125,6 +127,26 @@ Tests: `python3 tools/test_diag.py` (in CI on all three platforms, but CI has no
 formatter, the real guest-window read helpers against a real mapping with unreadable pages around it (a rejected
 read that dereferenced would kill the test), and the note table under 8 threads. It does not run the kernel, a
 real `svcBreak` or a host fault.
+
+## A game script's own assertion (Issue #108's crash)
+
+In Pokémon Scarlet / Violet a crash that ends in `svcBreak` is usually a game script checking a state it treats as
+impossible: a Lua C function (main+0x841140 in 4.0.0) calls the game's `Abort` helper with the script's message. The
+break itself carries no text, so `kernel.c` (`lua_abort_message`) looks for that call in the guest's frame chain: the
+three instructions before the helper's call (`cmp w19,#0 / cset w0,ne / mov x1,sp`, unique in both 4.0.0 builds)
+mark the Lua function, whose info block (hash, message pointer) lies at its frame pointer - 0x20. All reads go through
+`plat_self_read` (cannot fault, takes no lock), so a stale pointer gives a note, never a second crash.
+
+- **Found:** one `[break] script assertion ...` line with the message, replaces "the failed check is not identified"; the
+  FATAL line ends in `[script assertion: <message>]` and the crash dialog says "The game stopped at one of its own
+  script checks" with the message (the message never picks the dialog's category).
+- **Not found** (another game version, a pattern that doesn't match, an unreadable chain): the report is exactly the
+  previous one, including "not identified". A frame or message pointer that cannot be read gives a line saying so.
+- **Limits:** found only in Scarlet / Violet 4.0.0 builds checked statically (two); not validated against a real crash
+  yet; the message says *what* the script asserted, not *why* the game state was reached. It does not change the game's
+  behaviour, and it is not a fix for any crash.
+- Tests: `python3 tools/test_lua_abort_message.py` (the Linux-only parts report SKIPPED elsewhere; the `crash_explain`
+  part runs everywhere) and the script-assertion cases of `tools/test_diag.py`.
 
 ## Using it on a user report
 

@@ -926,6 +926,53 @@ static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc) {
         c->x[1], c->x[2], pc);
 }
 
+// Pokémon Scarlet / Violet: the abort in a crash is usually a game script's own assertion. A Lua C function (main+0x841140 in
+// 4.0.0) reads arg 1 (a boolean: abort when true) and arg 2 (the message), builds a 32-byte info {FNV-1a hash, message
+// pointer, ...} at its sp and calls the assert_api.cpp Abort helper, which aborts with that message - the svcBreak itself
+// carries no text. The call is found by its code (the three instructions before the call, "cmp w19,#0 / cset w0,ne /
+// mov x1,sp", a unique match in both 4.0.0 builds) in the return addresses of the guest's frame chain: `ret` is the
+// return address into the Lua function, `lfp` the [fp] of the frame record that holds it (the helper's): the Lua
+// function's own x29 = sp + 0x20, so the info lies at lfp - 0x20. Every read goes through guest_peek (plat_self_read:
+// it can't fault whatever the guest has mapped, takes no lock, and can't wrap an address around): a stale or odd
+// pointer gives no message, never a second crash. The report line is diag.c's (diag_script_assert_str).
+typedef struct { int kind; char text[160]; bool cut; uint64_t hash, addr; } ScriptAssert;
+static bool guest_peek(uint64_t a, void *to, size_t n, size_t *got) {  // (n bytes of the guest window; *got: how many)
+    size_t g = 0;
+    bool ok = a >= GUEST_LO && a < GUEST_HI && n <= GUEST_HI - a && plat_self_read(a, to, n, &g);
+    if (got) *got = ok ? n : g;
+    return ok;
+}
+static bool lua_abort_message(uint64_t ret, uint64_t lfp, ScriptAssert *sa) {
+    static const uint32_t pat[3] = {0x7100027f, 0x1a9f07e0, 0x910003e1};  // cmp w19,#0 ; cset w0,ne ; mov x1,sp
+    if (g_nmodules < 1 || g_game_is_la) return false;
+    const Module *m = &g_modules[0];
+    if (!m->base || ret < m->base + m->text_off + 16 || ret >= m->base + m->text_off + m->text_size || (ret & 3)) return false;
+    uint32_t code[3];
+    if (!guest_peek(ret - 16, code, sizeof code, NULL) || memcmp(code, pat, sizeof pat) != 0) return false;
+    memset(sa, 0, sizeof *sa);
+    uint64_t info[4];
+    if (lfp < GUEST_LO + 0x20 || (lfp & 7) || !guest_peek(lfp - 0x20, info, sizeof info, NULL)) {
+        sa->kind = DIAG_SCRIPT_NOFRAME; sa->addr = lfp;
+        return true;
+    }
+    sa->hash = info[0]; sa->addr = info[1];
+    size_t got = 0;
+    if (sa->addr >= GUEST_LO && sa->addr < GUEST_HI) {  // (the text may end at the end of a mapping: whatever was read counts)
+        size_t want = sizeof sa->text - 1 < GUEST_HI - sa->addr ? sizeof sa->text - 1 : (size_t)(GUEST_HI - sa->addr);
+        plat_self_read(sa->addr, sa->text, want, &got);
+    }
+    if (!got) { sa->kind = sa->addr ? DIAG_SCRIPT_BADPTR : DIAG_SCRIPT_NOPTR; return true; }
+    size_t len = 0;
+    while (len < got && sa->text[len]) {  // (the game's text: control characters never reach the log, the dialog or the FATAL line)
+        if ((unsigned char)sa->text[len] < 0x20 || (unsigned char)sa->text[len] >= 0x7f) sa->text[len] = '?';
+        len++;
+    }
+    sa->cut = len == sizeof sa->text - 1;
+    sa->text[len] = 0;
+    sa->kind = DIAG_SCRIPT_TEXT;
+    return true;
+}
+
 static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     uint64_t *x = c->x;
     switch (imm) {
@@ -1120,6 +1167,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
             else
                 LOG("[kernel] abort info at %llx could not be read\n", (unsigned long long)x[1]);
         }
+        char sfx[200] = "";  // (the FATAL line's " [script assertion: ...]" suffix: a local, so another thread's crash never gets it)
         {   // the report (runtime/diag.c): what the break says, which thread, where; then the guest's call chain
             // (frame records: [fp] = caller's fp, [fp + 8] = return address). Read once, only here.
             char rep[1536], th[320], fr[3072];
@@ -1128,13 +1176,28 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
             uint32_t th_handle = 0, last_cmd = 0;
             char last_svc[32] = "";
             kernel_current_thread_info(&tid, &th_handle, &entry, last_svc, sizeof last_svc, &last_cmd);
+            ScriptAssert sa;  // (a script's own assertion: its message goes into the report, the dialog and the FATAL line)
+            char sline[512] = "";
+            {
+                uint64_t fp = c->x[29], rec[2], prev = 0;
+                for (int i = 0; i < 24 && !(fp & 7) && fp > prev && guest_peek(fp, rec, sizeof rec, NULL); i++, prev = fp, fp = rec[0])
+                    if (lua_abort_message(rec[1], rec[0], &sa)) {  // (the first one on the stack)
+                        diag_script_assert_str(sline, sizeof sline, sa.kind, sa.text, sa.cut, sa.hash, sa.addr);
+                        break;
+                    }
+            }
+            if (sline[0]) {  // (only the call's own result picks the dialog's category: never what the message says)
+                rt_crash_script_assertion(sa.kind == DIAG_SCRIPT_TEXT ? (sa.text[0] ? sa.text : "(empty message)") :
+                                          sa.kind == DIAG_SCRIPT_NOFRAME ? "(frame unreadable)" : "(no message)");
+                snprintf(sfx, sizeof sfx, " [script assertion: %s]", sa.kind == DIAG_SCRIPT_TEXT ? sa.text : "no message");
+            }
             diag_break_report(rep, sizeof rep, env, x[0], x[1], x[2], pc,
-                              __atomic_load_n(&g_am_terminate_result, __ATOMIC_RELAXED));
+                              __atomic_load_n(&g_am_terminate_result, __ATOMIC_RELAXED), sline);
             diag_thread_str(th, sizeof th, env, tid, th_handle, entry, last_svc, last_cmd);
             diag_guest_frames(fr, sizeof fr, env, pc, c->x[30], c->x[29], 24);
             LOG("%s[break] %s\n%s", rep, th, fr);
         }
-        FATAL("svcBreak(reason=%llx, info=%llx, size=%llx) at %llx\n", x[0], x[1], x[2], pc);
+        FATAL("svcBreak(reason=%llx, info=%llx, size=%llx) at %llx%s\n", x[0], x[1], x[2], pc, sfx);
     case 0x27: debug_string(x[0], x[1]); x[0] = R_OK; break;
     case 0x29: {  // GetInfo(_, id0, handle, id1)
         uint32_t id0 = (uint32_t)x[1];

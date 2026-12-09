@@ -44,7 +44,15 @@ void diag_addr_str(char *out, size_t n, const DiagEnv *env, uint64_t addr);
 // says (an abort's failed Result when it can be read), and a note on what could not be determined. `terminate`:
 // IApplicationFunctions::SetTerminateResult's last value (0xffffffff: never set).
 void diag_break_report(char *out, size_t n, const DiagEnv *env, uint64_t reason, uint64_t info, uint64_t size,
-                       uint64_t pc, uint32_t terminate);
+                       uint64_t pc, uint32_t terminate, const char *script);
+
+// A game script's own assertion (Pokémon Scarlet / Violet: a Lua C function called the Abort helper; kernel.c
+// lua_abort_message finds it). kind: DIAG_SCRIPT_TEXT (text is the script's message, possibly empty), _NOPTR (the message
+// pointer is NULL), _BADPTR (it is not readable), _NOFRAME (the Lua function's frame is not readable). Gives one
+// "[break] script assertion ..." line (with its \n) for diag_break_report's `script` (NULL there: no assertion found, the
+// "failed check is not identified" note stays). The text is the game's: control characters are shown as '?'.
+enum { DIAG_SCRIPT_TEXT = 0, DIAG_SCRIPT_NOPTR, DIAG_SCRIPT_BADPTR, DIAG_SCRIPT_NOFRAME };
+void diag_script_assert_str(char *out, size_t n, int kind, const char *text, bool cut, uint64_t hash, uint64_t addr);
 
 // The guest's call chain by frame records ([fp] = caller's fp, [fp + 8] = return address), at most max_frames
 // ("  guest #0 main+0x1234 ..." per line). pc and lr come first when non-zero. Stops at an unreadable or

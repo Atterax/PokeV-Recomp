@@ -284,6 +284,7 @@ jobs:
             tools/test_hd_pack.py
             tools/test_hd_read.py
             tools/test_kernel_spin.py
+            tools/test_lua_abort_message.py
             tools/test_movie_box.py
             tools/test_objmv_cbuf.py
             tools/test_late_read.py

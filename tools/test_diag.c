@@ -116,31 +116,57 @@ int main(void) {
 
     // ---- svcBreak report: an abort whose info block holds a Result
     poke(0x7300000000ull, 0xcc74);
-    diag_break_report(b, sizeof b, &full, 0, 0x7300000000ull, 4, 0x7100001010ull, 0xFFFFFFFFu);
+    diag_break_report(b, sizeof b, &full, 0, 0x7300000000ull, 4, 0x7100001010ull, 0xFFFFFFFFu, NULL);
     HAS(b, "reason 0x0 = Panic"); HAS(b, "main+0x1010 (nn::diag::AbortImpl+0x10)");
     HAS(b, "the info block reads as result 0xcc74 (2116-0102"); LACKS(b, "holds the failed result"); HAS(b, "failed check is not identified" /* the text of the check is not known */ );
     LACKS(b, "SetTerminateResult");  // never set: not mentioned
     // a zero result: not an error, said so (Issue #108's log)
     poke(0x7300000100ull, 0);
-    diag_break_report(b, sizeof b, &full, 0, 0x7300000100ull, 4, 0x7100001010ull, 0xFFFFFFFFu);
+    diag_break_report(b, sizeof b, &full, 0, 0x7300000100ull, 4, 0x7100001010ull, 0xFFFFFFFFu, NULL);
     // the whole two lines, in order: what the block reads as, then that 0 is Success and what that does not tell
     HAS(b, "[break] the info block reads as result 0x0 (2000-0000, module 0 desc 0) = success\n"
            "[break] 0 is Success; the info block may not contain a Result for this break.\n");
     LACKS(b, "failed result");  // (neither line calls a 0 a failure)
     LACKS(b, "not a Result"); LACKS(b, "is not an error");  // (no claim about what the check was)
     // SetTerminateResult recorded
-    diag_break_report(b, sizeof b, &full, 0, 0x7300000000ull, 4, 0x7100001010ull, 0xcc74);
+    diag_break_report(b, sizeof b, &full, 0, 0x7300000000ull, 4, 0x7100001010ull, 0xcc74, NULL);
     HAS(b, "SetTerminateResult(0xcc74");
     // an assert with a different info size: no layout invented
-    diag_break_report(b, sizeof b, &full, 1, 0x7300000000ull, 0x30, 0x7100001010ull, 0xFFFFFFFFu);
+    diag_break_report(b, sizeof b, &full, 1, 0x7300000000ull, 0x30, 0x7100001010ull, 0xFFFFFFFFu, NULL);
     HAS(b, "= Assert"); HAS(b, "no known layout"); HAS(b, "failed check is not identified"); LACKS(b, "failed result");
     // info unreadable / null / no memory access at all
-    diag_break_report(b, sizeof b, &full, 0, 0x7399999999ull, 4, 0x7100001010ull, 0xFFFFFFFFu);
+    diag_break_report(b, sizeof b, &full, 0, 0x7399999999ull, 4, 0x7100001010ull, 0xFFFFFFFFu, NULL);
     HAS(b, "could not be read"); HAS(b, "not identified");
-    diag_break_report(b, sizeof b, &full, 0, 0, 4, 0x7100001010ull, 0xFFFFFFFFu);
+    diag_break_report(b, sizeof b, &full, 0, 0, 4, 0x7100001010ull, 0xFFFFFFFFu, NULL);
     HAS(b, "no info block");
-    diag_break_report(b, sizeof b, &bare, 7, 0x7300000000ull, 4, 0x7100001010ull, 0xFFFFFFFFu);
+    diag_break_report(b, sizeof b, &bare, 7, 0x7300000000ull, 4, 0x7100001010ull, 0xFFFFFFFFu, NULL);
     HAS(b, "= CppException"); HAS(b, "could not be read"); HAS(b, "outside every module");
+
+    // ---- a game script's own assertion (Issue #108): its line replaces the "not identified" note, never both
+    {
+        char sl[512];
+        diag_script_assert_str(sl, sizeof sl, DIAG_SCRIPT_TEXT, "Nemona script check", false, 0x1234, 0x7300000200ull);
+        CHECK(!strcmp(sl, "[break] script assertion (a Lua function called Abort; arg 1 was true): message \"Nemona script check\", "
+                          "message hash 0000000000001234, message at 0x7300000200\n"), "%s", sl);
+        diag_break_report(b, sizeof b, &full, 0, 0x7300000000ull, 4, 0x7100001010ull, 0xFFFFFFFFu, sl);
+        HAS(b, "script assertion"); HAS(b, "\"Nemona script check\""); LACKS(b, "not identified");  // (no contradiction)
+        HAS(b, "the info block reads as result");  // (the rest of the report is as before)
+        diag_break_report(b, sizeof b, &full, 0, 0x7300000000ull, 4, 0x7100001010ull, 0xFFFFFFFFu, "");
+        HAS(b, "failed check is not identified"); LACKS(b, "script assertion");  // an empty line is no line: the fallback stays
+        diag_script_assert_str(sl, sizeof sl, DIAG_SCRIPT_TEXT, "a\x01\n%s%n\x7f", true, 1, 2);
+        HAS(sl, "\"a??%s%n?...\""); CHECK(strchr(sl, '\n') == sl + strlen(sl) - 1, "one line only: %s", sl);
+        diag_script_assert_str(sl, sizeof sl, DIAG_SCRIPT_TEXT, "", false, 3, 4);
+        HAS(sl, "message \"\", message hash 0000000000000003");
+        diag_script_assert_str(sl, sizeof sl, DIAG_SCRIPT_NOPTR, "", false, 5, 0);
+        HAS(sl, "no message (NULL pointer)");
+        diag_script_assert_str(sl, sizeof sl, DIAG_SCRIPT_BADPTR, "", false, 6, 0x7399999999ull);
+        HAS(sl, "0x7399999999 is not readable");
+        diag_script_assert_str(sl, sizeof sl, DIAG_SCRIPT_NOFRAME, "", false, 0, 0x10);
+        HAS(sl, "frame (0x10) is not readable");
+        char tiny[40];  // a buffer too small: cut, terminated, never overrun
+        diag_script_assert_str(tiny, sizeof tiny, DIAG_SCRIPT_TEXT, "Nemona script check", false, 1, 2);
+        CHECK(strlen(tiny) < sizeof tiny, "terminated");
+    }
 
     // ---- guest stack walk: frame records, pc and lr first
     poke(0x7400000000ull, 0x7400000100ull); poke(0x7400000008ull, 0x7100001020ull);
@@ -307,7 +333,7 @@ int main(void) {
         HAS(b, "stack memory not readable"); LACKS(b, "guest #0");
         diag_guest_frames(b, sizeof b, &env, 0, 0, hi - 8, 16);  // [fp + 8] is past hi
         HAS(b, "stack memory not readable");
-        diag_break_report(b, sizeof b, &env, 0, UINT64_MAX - 3, 4, 0x7100001010ull, 0xFFFFFFFFu);  // an abort whose info wraps
+        diag_break_report(b, sizeof b, &env, 0, UINT64_MAX - 3, 4, 0x7100001010ull, 0xFFFFFFFFu, NULL);  // an abort whose info wraps
         HAS(b, "could not be read");
 #ifdef _WIN32
         VirtualFree(base, 0, MEM_RELEASE);
