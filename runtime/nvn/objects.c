@@ -7,6 +7,7 @@
 #include "../kernel.h"
 #include "nvn.h"
 #include "present_lock.h"
+#include "late_read.h"
 #include "rqueue.h"
 #include "../settings.h"
 
@@ -1019,6 +1020,79 @@ NVN(nvnQueueAcquireTexture) {
 // Interval 2 (Scarlet / Violet's 30 fps): on a display that has shown it is a steady ~60 Hz, the timer follows its
 // vsyncs (present_lock.c: the period measured from when the images were shown, each frame's phase steered); anything
 // else - other rates, VRR, immediate, no VK_KHR_present_wait, Metal, LARECOMP_PRESENT_LOCK=0 - the timer as before.
+// Low latency (LARECOMP_LOW_LATENCY=0: off): the image goes out as soon as the game presents it, and the pacer's wait
+// for the frame's time comes after, before the call returns to the game. The game makes a frame on two of its threads,
+// one stepping the world (from the controller), the other presenting what that one made; the presenting one was
+// ready ~1.7 ms into its frame time, and the pacer then held the finished image for the rest of it (on a hidden route
+// start at 30 fps, 65 ms from the game's controller read to the image's present, 31.6 of them held). The game is
+// paced the same - the presenting thread still gets its call back once a frame time - and the images still go out
+// once a frame time, now at the start of it: ~31 ms less from the controller to the screen. The display lock
+// (present_lock.c) steers the frame times from when the GPU finished each image to its vsync (device.c's present waiter).
+// And the controller read as late as the frame allows: the game steps the world from the controller (its read is one
+// of its jobs, on the main thread or a job thread) in ~12 ms of a 33 ms frame, then its frame waits for the presenting
+// thread, which takes it at the start of the next frame time. So the frame's first controller read waits first
+// (lat_main_read), as long as it can and still be done in time. Steered by the presenting thread's time from its call
+// returning to its next present (its own ~2 ms; longer when it waited for the game's frame), over the last 60: the
+// wait creeps up 0.1 ms a frame while their 90th percentile is within 1 ms of their median, eases 0.2 ms a frame when
+// it's over 2 ms, and drops 2 ms at once for a present 3 ms over the median (on a player's route the presenting
+// thread's own times vary more than in a test run: steering on the shortest kept the wait near 0 there; steering on
+// none coming near 2 ms over kept it at ~5-11 ms). Player's route: ~50 ms from the controller to the screen (~65
+// without it).
+// The steering is late_read.c (tools/test_late_read.py). LARECOMP_LATE_READ=0 off, =<ms> a fixed wait (tests). Each
+// 10 s a "[pace] late read" line.
+static _Atomic int64_t late_wait_ns;
+static _Atomic bool main_read_done;
+static int late_read_mode(void) {  // -1 off, 0 steered, >0 fixed ms
+    static int m = -2;
+    if (m == -2) {
+        const char *e = ENV("LARECOMP_LATE_READ");
+        m = !e ? 0 : atoi(e) <= 0 ? -1 : atoi(e);
+        LOG("[pace] late controller read: %s\n", m < 0 ? "off" : m ? "fixed wait (test)" : "on");
+    }
+    return m;
+}
+bool lat_main_read(void) {  // (input.c: a game thread's controller read; true for the frame's first)
+    if (atomic_exchange_explicit(&main_read_done, true, memory_order_relaxed)) return false;
+    int64_t w = atomic_load_explicit(&late_wait_ns, memory_order_relaxed);
+    if (w > 0) plat_sleep_until_ns(plat_now_ns() + (uint64_t)w);
+    return true;
+}
+static int u64cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return (x > y) - (x < y); }
+static void late_read_steer(uint64_t gap, int interval) {  // gap: the presenting thread's, from its call's return to this present
+    static LrSteer lr;  // (late_read.c: the steering itself)
+    static int frames, drops;
+    static double wsum, wmin = 1e9, wmax, gmax;
+    static uint64_t gs[300];
+    int mode = late_read_mode();
+    if (mode < 0 || interval != 2 || !gap || gap > 100000000ull) {
+        if (mode < 0 || interval != 2) atomic_store_explicit(&late_wait_ns, 0, memory_order_relaxed), lr.wait = 0;
+        lr_reset(&lr);
+        return;
+    }
+    int what = LR_HOLD;
+    int64_t w = mode > 0 ? (int64_t)mode * 1000000 : lr_step(&lr, gap, &what);
+    if (what == LR_DROP) drops++;
+    atomic_store_explicit(&late_wait_ns, w, memory_order_relaxed);
+    wsum += w / 1e6, wmin = w / 1e6 < wmin ? w / 1e6 : wmin, wmax = w / 1e6 > wmax ? w / 1e6 : wmax;
+    gmax = gap / 1e6 > gmax ? gap / 1e6 : gmax;
+    gs[frames] = gap;
+    if (++frames == 300) {  // (each ~10 s at 30 fps)
+        qsort(gs, 300, sizeof *gs, u64cmp);
+        LOG("[pace] late read: wait %.1f ms on average (%.1f - %.1f), %d drops; the presenting thread's time to its present: "
+            "median %.1f, 90%% %.1f, at most %.1f ms\n", wsum / frames, wmin, wmax, drops, gs[150] / 1e6, gs[270] / 1e6, gmax);
+        frames = drops = 0, wsum = wmax = gmax = 0, wmin = 1e9;
+    }
+}
+
+static int low_latency(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = !ENV("LARECOMP_LOW_LATENCY") || atoi(ENV("LARECOMP_LOW_LATENCY")) != 0;
+        LOG("[pace] low latency (the image out first, the pacer's wait after): %s\n", on ? "on" : "off");
+    }
+    return on;
+}
+
 static void present_pace(int interval) {
     static int forced = -2;
     static uint64_t next;
@@ -1039,10 +1113,20 @@ static void present_pace(int interval) {
     next += period;
 }
 
+// Controller latency (the "[pc] latency" line: device.c vk_lat_add): for each image, the game's first controller poll
+// since its last present (input.c fill_state), when it presented (its frame's work done) and when the pacer let the
+// image go. The backend carries them to the image's vkQueuePresentKHR and the vsync it was shown on.
+_Atomic uint64_t g_lat_poll_first;
+uint64_t g_lat_poll, g_lat_done, g_lat_go;  // (this present's: the game thread's, taken by backend_present on it)
 NVN(nvnQueuePresentTexture) {
     NvnWindow *w = HOST(NvnWindow, A(1));
     int i = (int)A(2);
     if (i >= 0 && i < w->num) {
+        g_lat_done = plat_now_ns();
+        g_lat_poll = atomic_exchange_explicit(&g_lat_poll_first, 0, memory_order_relaxed);
+        static uint64_t returned;  // (when this thread's last present call returned: low latency, the pacer's wait in it)
+        late_read_steer(returned && low_latency() ? g_lat_done - returned : 0, w->interval);
+        atomic_store_explicit(&main_read_done, false, memory_order_relaxed);
         {   // [present] the size of what the game presents and its crop, logged when either changes
             static int lw, lh, lc[4];
             NvnTexture *pt = HOST(NvnTexture, w->textures[i]);
@@ -1054,13 +1138,17 @@ NVN(nvnQueuePresentTexture) {
             g_present_tex[0] = pt ? (int)pt->width : 0;
             g_present_tex[1] = pt ? (int)pt->height : 0;
         }
-        present_pace(w->interval);
+        bool after = low_latency();
+        if (!after) present_pace(w->interval);
+        g_lat_go = plat_now_ns();
         backend_present(HOST(NvnTexture, w->textures[i]));
         // (the present just queued: a render queue item with the queue on, as nvnQueueFenceSync's - nvnSyncWait takes
         // the number as one. The GPU submission number it was got ahead of the items, ~3 submissions a frame to ~2
         // items: a few minutes in (sooner the faster the game ran) every wait was on the newest frame, untranslated -
         // the GPU overlap lost, a Violet town at World detail 4x down from 60 to ~42 fps for good)
         if (i < 8) w->present_seq[i] = rq_on() ? rq_fence_seq() : renderer_fence_seq();
+        if (after) present_pace(w->interval);
+        returned = plat_now_ns();
     }
 }
 
