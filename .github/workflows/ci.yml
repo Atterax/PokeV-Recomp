@@ -398,6 +398,19 @@ jobs:
           "$SPY" -m pip install -q jsonschema
           RECOMPLAUNCHER_SCHEMA="$RUNNER_TEMP/recomplauncher.schema.json" REQUIRE_RECOMPLAUNCHER_SCHEMA=1 "$SPY" tools/test_recomplauncher.py
 
+      # The HD pack maker's own packages (pinned as in tools/za/dist.sh) in a venv of their own: test_hd_pack.py's
+      # resize / bc1_alpha checks need them, and fail (never skip) here without them.
+      - name: HD Pack Tests (Pillow, numpy)
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/hd-venv"
+          if [ -x "$RUNNER_TEMP/hd-venv/Scripts/python.exe" ]; then HDPY="$RUNNER_TEMP/hd-venv/Scripts/python.exe"; else HDPY="$RUNNER_TEMP/hd-venv/bin/python"; fi
+          "$HDPY" -m pip install -q pillow==13.0.0 numpy==2.5.4
+          REQUIRE_HD_PACK_PIL=1 "$HDPY" tools/test_hd_pack.py
+
       # The generator's own packages (pinned as in the Makefile / tools/za scripts) in a venv of their own: the jump-table
       # test imports tools/gen.py, and it fails (never skips) without them.
       - name: Generator Tests (jump tables)
