@@ -72,9 +72,14 @@ static struct {
     PFN_Release release;
     bool tried, loaded, available, failed;
     NgxParam *params;
-    NgxHandle *feat;  // the DLSS feature, at the scene's size (made again when that changes)
-    uint32_t fw, fh;
-    bool fhdr;
+    // DLSS features, each with its own history and size (made again when that changes): [0] the scene's, [1] / [2]
+    // the clothing screen's character - its colour and its alpha (exec.c pv_resolve)
+    NgxHandle *feat[3];
+    uint32_t fw[3], fh[3];
+    bool fhdr[3];
+    // [1] / [2]: that feature couldn't be made - not tried again this run (the menu asked for it every frame: two
+    // creation calls and a log line each time). The scene's own failure is N.failed (DLAA off).
+    bool sfail[3];
     bool hdr_failed;  // the scene's-light (HDR) feature failed: that resolve is off for the run, the picture's goes on
 } N;
 
@@ -217,6 +222,7 @@ void vk_dlaa_init(VkInstance inst, VkPhysicalDevice phys, VkDevice dev) {
 }
 
 bool vk_dlaa_available(void) { return vk_dlaa_wanted() && N.available && !N.failed; }
+bool vk_dlaa_slot_usable(int slot) { return vk_dlaa_available() && !(slot > 0 && slot < 3 && N.sfail[slot]); }
 // DLAA can resolve the scene's light before the game's post-processing (exec.c fsr2_scene_on): not once that failed
 bool vk_dlaa_scene_available(void) { return vk_dlaa_available() && !N.hdr_failed; }
 
@@ -256,12 +262,14 @@ bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f) {
     if (!N.params && !NGX_OK(N.alloc_params(&N.params))) return fail("parameter allocation", 0);
     NgxParam *p = N.params;
     bool reset = f->reset;
-    if (N.feat && (N.fw != f->w || N.fh != f->h || N.fhdr != f->hdr)) {  // (another size or kind of input: a new feature)
+    int sl = f->slot > 0 && f->slot < 3 ? f->slot : 0;
+    if (N.sfail[sl]) return false;
+    if (N.feat[sl] && (N.fw[sl] != f->w || N.fh[sl] != f->h || N.fhdr[sl] != f->hdr)) {  // (another size or kind of input: a new feature)
         vkDeviceWaitIdle(dev);
-        N.release(N.feat);
-        N.feat = NULL;
+        N.release(N.feat[sl]);
+        N.feat[sl] = NULL;
     }
-    if (!N.feat) {
+    if (!N.feat[sl]) {
         p_setu(p, "CreationNodeMask", 1);
         p_setu(p, "VisibilityNodeMask", 1);
         p_setu(p, "Width", f->w);
@@ -281,23 +289,32 @@ bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f) {
         }
         // DLAA's quality value; an older DLSS (before it had one) gets Max Quality at the same size
         p_seti(p, "PerfQualityValue", NGX_PERFQ_DLAA);
-        // LARECOMP_DLAA_FAIL_HDR=1 (test): the scene's-light (HDR) feature's creation taken as failed, as NGX's own
-        // failure; =2 its evaluation (below)
-        bool fake = f->hdr && fail_hdr() == 1;
-        NgxResult r = fake ? (NgxResult)0xBAD00005u : N.create(cmd, NGX_FEATURE_SUPERSAMPLING, p, &N.feat);
-        if (!NGX_OK(r) || !N.feat) {
-            N.feat = NULL;
+        // LARECOMP_DLAA_FAIL_SLOT=<n> (test, 1 or 2): feature n's creation taken as failed, as NGX's own failure;
+        // LARECOMP_DLAA_FAIL_HDR=1 (test): the scene's-light (HDR) feature's, =2 its evaluation (below)
+        static int fail_slot = -1;
+        if (fail_slot < 0) fail_slot = getenv("LARECOMP_DLAA_FAIL_SLOT") ? atoi(getenv("LARECOMP_DLAA_FAIL_SLOT")) : 0;
+        bool fake = sl ? sl == fail_slot : f->hdr && fail_hdr() == 1;
+        NgxResult r = fake ? (NgxResult)0xBAD00005u : N.create(cmd, NGX_FEATURE_SUPERSAMPLING, p, &N.feat[sl]);
+        if (!NGX_OK(r) || !N.feat[sl]) {
+            N.feat[sl] = NULL;
             p_seti(p, "PerfQualityValue", NGX_PERFQ_MAXQUALITY);
-            r = fake ? (NgxResult)0xBAD00005u : N.create(cmd, NGX_FEATURE_SUPERSAMPLING, p, &N.feat);
-            if (!NGX_OK(r) || !N.feat) {
-                N.feat = NULL;
+            r = fake ? (NgxResult)0xBAD00005u : N.create(cmd, NGX_FEATURE_SUPERSAMPLING, p, &N.feat[sl]);
+            if (!NGX_OK(r) || !N.feat[sl]) {
+                N.feat[sl] = NULL;
+                if (sl) {  // (the clothing screen's character: only that one goes without - the scene's DLAA stays)
+                    N.sfail[sl] = true;  // (sticky: logged once, never asked for again - vk_dlaa_slot_usable)
+                    LOG("[dlaa] DLSS feature %d creation failed (%08x): the clothing screen's character without DLAA for "
+                        "this run\n", sl, (unsigned)r);
+                    return false;
+                }
                 return f->hdr ? hdr_fail("DLSS feature creation", r) : fail("DLSS feature creation", r);
             }
             LOG("[dlaa] this DLSS has no DLAA quality value: Max Quality at the scene's size\n");
         }
-        N.fw = f->w, N.fh = f->h, N.fhdr = f->hdr;
+        N.fw[sl] = f->w, N.fh[sl] = f->h, N.fhdr[sl] = f->hdr;
         reset = true;
-        LOG("[dlaa] DLSS feature created at %ux%u -> %ux%u%s\n", f->w, f->h, f->ow, f->oh, f->hdr ? " (HDR, auto exposure)" : "");
+        if (sl) LOG("[dlaa] DLSS feature %d (clothing screen's character) created at %ux%u\n", sl, f->w, f->h);
+        else LOG("[dlaa] DLSS feature created at %ux%u -> %ux%u%s\n", f->w, f->h, f->ow, f->oh, f->hdr ? " (HDR, auto exposure)" : "");
     }
     NgxResourceVK rc = res_image(f->color_view, f->color, f->color_format, f->w, f->h, VK_IMAGE_ASPECT_COLOR_BIT, false);
     NgxResourceVK ro = res_image(f->out_view, f->out, f->out_format, f->ow, f->oh, VK_IMAGE_ASPECT_COLOR_BIT, true);
@@ -324,8 +341,15 @@ bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f) {
     p_setf(p, "DLSS.Pre.Exposure", 1.0f);
     p_setf(p, "DLSS.Exposure.Scale", 1.0f);
     p_setf(p, "FrameTimeDeltaInMsec", f->dt_ms);
-    NgxResult r = f->hdr && fail_hdr() == 2 ? (NgxResult)0xBAD00005u : N.evaluate(cmd, N.feat, p, NULL);
-    if (!NGX_OK(r)) return f->hdr ? hdr_fail("DLSS evaluation", r) : fail("DLSS evaluation", r);
+    NgxResult r = !sl && f->hdr && fail_hdr() == 2 ? (NgxResult)0xBAD00005u : N.evaluate(cmd, N.feat[sl], p, NULL);
+    if (!NGX_OK(r)) {
+        if (sl) {
+            static int nl;
+            if (nl++ < 5) LOG("[dlaa] DLSS feature %d evaluation failed (%08x)\n", sl, (unsigned)r);
+            return false;
+        }
+        return f->hdr ? hdr_fail("DLSS evaluation", r) : fail("DLSS evaluation", r);
+    }
     return true;
 }
 
@@ -337,6 +361,7 @@ void vk_dlaa_device_exts(const VkExtensionProperties *have, uint32_t nhave, cons
 }
 void vk_dlaa_init(VkInstance inst, VkPhysicalDevice phys, VkDevice dev) { (void)inst, (void)phys, (void)dev; }
 bool vk_dlaa_available(void) { return false; }
+bool vk_dlaa_slot_usable(int slot) { (void)slot; return false; }
 bool vk_dlaa_scene_available(void) { return false; }
 bool vk_dlaa_record(VkDevice dev, VkCommandBuffer cmd, const VkFsr2Frame *f) { (void)dev, (void)cmd, (void)f; return false; }
 #endif

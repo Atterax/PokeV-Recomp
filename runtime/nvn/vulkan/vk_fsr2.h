@@ -19,6 +19,7 @@ typedef struct {
     float jx, jy, dt_ms, near_z, fov_y, sharpness;
     bool reset;
     bool hdr;  // (DLAA: the scene's own light, before the game's post-processing - exec.c fsr2_scene_on)
+    int slot;  // (DLAA) which DLSS feature - history: 0 the scene's, 1 / 2 the clothing screen's character (exec.c pv_resolve)
 } VkFsr2Frame;
 
 // Records FSR 2 into cmd (a command buffer the caller records itself, not the recorder's); false: not done (logged)
