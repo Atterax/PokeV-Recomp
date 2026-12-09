@@ -58,8 +58,7 @@ ap.add_argument('--want', default=None, help='only these textures: a folder of <
 args = ap.parse_args()
 SRC, UP, FIN, ENC = (os.path.join(args.work, d) for d in ('src', 'up', 'final', 'enc'))
 META = os.path.join(args.work, 'meta.tsv')
-ALPHA_FIX = 'alpha straight'  # (pack.txt: its textures with alpha were made straight: resize, texconv -sepalpha)
-ALPHA_SEEN = os.path.join(args.work, 'alpha.txt')  # (auto, a pack from before ALPHA_FIX: textures checked / made again)
+REPAIR_SEEN = os.path.join(args.work, 'repair.txt')  # (auto, a pack from before some FIXES: textures checked)
 SKIP = os.path.join(args.work, 'skip.txt')  # (auto: textures that turned out to be data, not colour: not tried again)
 CLOUDS = os.path.join(args.work, 'clouds.txt')  # (the sky's cloud sprites made with their soft halo: see CLOUD)
 for d in (SRC, UP, FIN, ENC, args.out): os.makedirs(d, exist_ok=True)
@@ -187,7 +186,20 @@ def decode_top(t):
     if kind == 'bc2': return None
     raw = getattr(td, 'decode_' + kind)(lin, wb * 4, hb * 4)  # (BGRA)
     im = Image.frombytes('RGBA', (wb * 4, hb * 4), raw, 'raw', 'BGRA')
+    if kind == 'bc1': im.putalpha(Image.fromarray(bc1_alpha(lin, wb, hb)))
     return im.crop((0, 0, t.w, t.h))
+
+
+def bc1_alpha(lin, wb, hb):
+    """a BC1 texture's 1-bit alpha (wb x hb blocks, linear): a block whose colour0 <= colour1 has three colours and
+    index 3 transparent black. texture2ddecoder makes those texels opaque black: Pokémon Scarlet / Violet's DLC title
+    cards (dlc_start_*: the letters and lines are BC1 cut out this way, up to 63% transparent) came out as black boxes"""
+    b = np.frombuffer(lin, np.dtype([('c0', '<u2'), ('c1', '<u2'), ('i', '<u4')]), wb * hb).reshape(hb, wb)
+    three = b['c0'] <= b['c1']
+    a = np.full((hb, 4, wb, 4), 255, np.uint8)
+    for j in range(16):  # (texel j: row j // 4, column j % 4; two bits each, from the low ones)
+        a[:, j // 4, :, j % 4][three & (((b['i'] >> (2 * j)) & 3) == 3)] = 0
+    return a.reshape(hb * 4, wb * 4)
 
 
 def resize(im, size):
@@ -208,6 +220,15 @@ def alpha_hurt(im):
     was = np.asarray(im.convert('RGBA').resize(size, Image.LANCZOS), np.int16)[..., :3]
     now = np.asarray(resize(im.convert('RGBA'), size), np.int16)[..., :3]
     return int(np.abs(was - now).max()) > 16
+
+
+# What a pack's textures were made with, one line each in its pack.txt. A pack made before one of them: auto makes
+# again, once, the textures it got wrong (fix -> test on the texture and its top level), and the start screen shows it
+# as made by an earlier version until then (runtime/ui/launcher.mm HD_PACK_FIXES: the same lines)
+FIXES = {
+    'alpha straight': lambda t, im: alpha_hurt(im),  # (resize, texconv -sepalpha)
+    'bc1 alpha': lambda t, im: t.fmt >> 8 == 0x1a and im.getextrema()[3][0] < 255,  # (bc1_alpha)
+}
 
 
 def looks_like_data(im):
@@ -453,9 +474,10 @@ def auto():
     name, version = ('hash_full' if args.old_hash else 'tex_hash_full'), nat.pack_hash_version() if not args.old_hash else 1
     want = f'hash {name} {version}'
     lines = [l.strip() for l in open(MANIFEST)] if os.path.exists(MANIFEST) else []
-    # (a pack made before resize kept the alpha straight: its textures alpha_hurt are made again - see resize -, once:
-    # ALPHA_FIX goes into pack.txt when every one has been, and the start screen shows it as not ready until then)
-    old_alpha = ALPHA_FIX not in lines and any(f.endswith(('.dds', '.png')) for f in os.listdir(args.out))
+    # (a pack made before some FIXES: the textures each missing one got wrong are made again, once; its line goes
+    # into pack.txt when every texture has been checked. An empty pack has nothing to repair)
+    missing = [x for x in FIXES if x not in lines] if any(f.endswith(('.dds', '.png')) for f in os.listdir(args.out)) else []
+    old_alpha = bool(missing)
     if os.path.exists(MANIFEST):
         have = next((l for l in lines if l.startswith('hash ')), '(none)')
         if have != want:
@@ -465,15 +487,20 @@ def auto():
         raise Stop(EXIT_PACK, f'textures/hd was made before pack.txt (tex_hash_full 1; this version: {want}): delete it '
                               'and create it again')
 
-    def manifest(alpha_ok):
-        with open(MANIFEST + '.tmp', 'w') as f: f.write(f'pokev-hd-pack\n{want}\n' + (ALPHA_FIX + '\n' if alpha_ok else ''))
+    def manifest(fixed):
+        with open(MANIFEST + '.tmp', 'w') as f:
+            f.write(f'pokev-hd-pack\n{want}\n' + ''.join(x + '\n' for x in FIXES if fixed or x not in missing))
         os.replace(MANIFEST + '.tmp', MANIFEST)
     manifest(not old_alpha)
-    alpha_seen = set(l.strip() for l in open(ALPHA_SEEN)) if old_alpha and os.path.exists(ALPHA_SEEN) else set()
+    # (the textures checked so far, for a resume: its first line names the fixes they were checked for)
+    head = 'fixes: ' + ', '.join(missing)
+    seen_lines = open(REPAIR_SEEN).read().split('\n') if old_alpha and os.path.exists(REPAIR_SEEN) else []
+    alpha_seen = set(l for l in seen_lines[1:] if l) if seen_lines[:1] == [head] else set()
     if old_alpha:
-        print(f'auto: a pack from before {ALPHA_FIX!r}: its textures whose colour under alpha it lost are made again '
+        with open(REPAIR_SEEN, 'w') as f: f.write(head + '\n' + ''.join(h + '\n' for h in sorted(alpha_seen)))
+        print(f'auto: a pack from before {", ".join(missing)}: the textures they got wrong are made again '
               f'({len(alpha_seen)} checked before)', flush=True)
-    # (the start screen's bar: a texture counts once it is made - and, a pack from before ALPHA_FIX, checked: each one
+    # (the start screen's bar: a texture counts once it is made - and, a pack from before some FIXES, checked: each one
     # it makes again is made again within its batch, so made alone stayed at 100% all through)
     counted = lambda h: made(h) and (not old_alpha or h in skip or h in alpha_seen)
 
@@ -522,7 +549,7 @@ def auto():
             for f in os.listdir(d): os.remove(os.path.join(d, f))
         batch.clear()
 
-    with open(SKIP, 'a') as sk, open(ALPHA_SEEN, 'a') as asn:
+    with open(SKIP, 'a') as sk, open(REPAIR_SEEN, 'a') as asn:
         for small in (True, False):  # (small textures first: see the top)
             seen = set()
             for where, t, h in candidates(oodle):
@@ -532,7 +559,7 @@ def auto():
                 im = None
                 if old_alpha and not again and h not in skip and h not in alpha_seen and made(h):
                     im = decode_top(t)
-                    again = im is not None and alpha_hurt(im)
+                    again = im is not None and any(FIXES[x](t, im) for x in missing)
                     alpha_seen.add(h); asn.write(h + '\n'); asn.flush()
                     if len(alpha_seen) % 1000 == 0: progress(sum(counted(x) for x in every), total)
                 if made(h) and not again: continue
@@ -565,7 +592,7 @@ def auto():
     if os.path.exists(MISSING): os.remove(MISSING)
     if old_alpha:
         manifest(True)
-        if os.path.exists(ALPHA_SEEN): os.remove(ALPHA_SEEN)
+        if os.path.exists(REPAIR_SEEN): os.remove(REPAIR_SEEN)
     print('auto: done, every texture checked', flush=True)
 
 

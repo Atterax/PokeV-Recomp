@@ -777,17 +777,23 @@ static void hd_start(void) {
     fprintf(stderr, "[launcher] HD textures: %s\n", g_hd_proc ? "being made (zahd, textures/hd.log)" : "zahd didn't start");
     if (g_hd_proc && !g_settings.tex_hd) g_settings.tex_hd = true, settings_save();  // (what they're made for)
 }
-// a pack whose textures with alpha zahd made before it kept the alpha straight (tools/za/hd_pack.py resize: the colour
-// under alpha 0 went black - white eyes on Mudbray, Bonsly, Petilil...): its pack.txt has no "alpha straight" line.
-// Not ready: Continue makes those again (the rest stays)
+// a pack zahd made before one of its fixes (tools/za/hd_pack.py FIXES, one line each in pack.txt): "alpha straight"
+// (resize: the colour under alpha 0 went black - white eyes on Mudbray, Bonsly, Petilil...), "bc1 alpha" (bc1_alpha:
+// BC1's 1-bit alpha read as opaque black - black boxes on the DLC title cards). Not ready: Continue makes again the
+// textures a missing one got wrong (the rest stays)
+static const char *const HD_PACK_FIXES[] = {"alpha straight", "bc1 alpha"};
 static bool hd_alpha_old(void) {
     FILE *f = fopen("textures/hd/pack.txt", "rb");
     if (!f) return is_dir("textures/hd");
     char line[200];
-    bool ok = false;
-    while (!ok && fgets(line, sizeof line, f)) ok = !strncmp(line, "alpha straight", 14);
+    unsigned have = 0;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        for (unsigned i = 0; i < sizeof HD_PACK_FIXES / sizeof *HD_PACK_FIXES; i++)
+            if (!strcmp(line, HD_PACK_FIXES[i])) have |= 1u << i;
+    }
     fclose(f);
-    return !ok;
+    return have != (1u << (sizeof HD_PACK_FIXES / sizeof *HD_PACK_FIXES)) - 1;
 }
 // forget: not resumed at the next start either
 static void hd_stop(bool forget) {
@@ -4277,10 +4283,12 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                         snprintf(st, sizeof st, "%s", TR("Made for another version: delete them and create them again",
                                                          "Feitas para outra versão: apague e crie de novo")), sc_col = C_RED;
                     else if (alpha_old && scode <= 0)
-                        snprintf(st, sizeof st, "%s", TR("Made by an earlier version: Continue makes the textures with "
-                                                         "transparency again (some Pokémon's eyes came out white)",
-                                                         "Feitas por uma versão anterior: Continuar refaz as texturas com "
-                                                         "transparência (os olhos de alguns Pokémon saíam brancos)")), sc_col = C_RED;
+                        snprintf(st, sizeof st, "%s", TR("Made by an earlier version: Continue makes again the textures "
+                                                         "it got wrong (white eyes on some Pokémon, black boxes on the "
+                                                         "DLC titles)",
+                                                         "Feitas por uma versão anterior: Continuar refaz as texturas que "
+                                                         "ela errou (olhos brancos em alguns Pokémon, caixas pretas nos "
+                                                         "títulos das DLCs)")), sc_col = C_RED;
                     else if (ready)
                         snprintf(st, sizeof st, TR("Ready: %ld textures, all checked", "Prontas: %ld texturas, todas conferidas"),
                                  total), sc_col = C_GREEN;
