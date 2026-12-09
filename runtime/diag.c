@@ -114,7 +114,7 @@ void diag_addr_str(char *out, size_t n, const DiagEnv *env, uint64_t addr) {
 }
 
 void diag_break_report(char *out, size_t n, const DiagEnv *env, uint64_t reason, uint64_t info, uint64_t size,
-                       uint64_t pc, uint32_t terminate) {
+                       uint64_t pc, uint32_t terminate, const char *script) {
     OUT_INIT(out, n);
     char a[160], r[160];
     diag_addr_str(a, sizeof a, env, pc);
@@ -138,9 +138,27 @@ void diag_break_report(char *out, size_t n, const DiagEnv *env, uint64_t reason,
         diag_result_str(r, sizeof r, terminate);
         put(&o, "[break] the game last called IApplicationFunctions::SetTerminateResult(%s)\n", r);
     }
-    // (a result says what failed, not which check of the game raised it: that is the guest pc / call chain's job)
-    put(&o, "[break] the failed check is not identified: the runtime does not see the game's assertion text; "
-            "locate it from the guest addresses\n");
+    // (a result says what failed, not which check of the game raised it: that is the guest pc / call chain's job -
+    // except for a script's own assertion, whose message kernel.c finds: then that line says it)
+    if (script && *script) put(&o, "%s", script);
+    else put(&o, "[break] the failed check is not identified: the runtime does not see the game's assertion text; "
+                 "locate it from the guest addresses\n");
+}
+
+void diag_script_assert_str(char *out, size_t n, int kind, const char *text, bool cut, uint64_t hash, uint64_t addr) {
+    OUT_INIT(out, n);
+    put(&o, "[break] script assertion (a Lua function called Abort; arg 1 was true): ");
+    switch (kind) {
+    case DIAG_SCRIPT_TEXT:
+        put(&o, "message \"");
+        for (const char *q = text; q && *q; q++) put(&o, "%c", (unsigned char)*q < 0x20 || (unsigned char)*q >= 0x7f ? '?' : *q);
+        put(&o, "%s\", message hash %016" PRIx64 ", message at 0x%" PRIx64 "\n", cut ? "..." : "", hash, addr);
+        break;
+    case DIAG_SCRIPT_NOPTR: put(&o, "no message (NULL pointer), message hash %016" PRIx64 "\n", hash); break;
+    case DIAG_SCRIPT_BADPTR:
+        put(&o, "message pointer 0x%" PRIx64 " is not readable, message hash %016" PRIx64 "\n", addr, hash); break;
+    default: put(&o, "the Lua function's frame (0x%" PRIx64 ") is not readable\n", addr); break;
+    }
 }
 
 void diag_guest_frames(char *out, size_t n, const DiagEnv *env, uint64_t pc, uint64_t lr, uint64_t fp, int max_frames) {

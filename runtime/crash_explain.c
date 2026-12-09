@@ -30,6 +30,17 @@ void rt_crash_fault(const char *what, uint64_t fa, uint64_t pc) {
     if (!g_pc) g_pc = pc;
 }
 
+// A game script's own assertion (kernel.c lua_abort_message). Its text is the script's, so it is kept apart from g_line:
+// the explanation below is picked by this flag first and never from what the message says.
+static char g_script_assert[200];
+// Called by the dying thread just before its FATAL line (which ends in abort(): the flag never outlives the process, and
+// a reboot's unwind never reaches it). Only if no fatal line was kept yet - when another thread's crash got there first,
+// that one is what the dialog explains, not this.
+void rt_crash_script_assertion(const char *msg) {
+    if (g_line[0]) return;
+    snprintf(g_script_assert, sizeof g_script_assert, "%s", msg && *msg ? msg : "(no message)");  // (set: it picks the explanation)
+}
+
 static bool has(const char *s) { return strstr(g_line, s) != NULL; }
 
 const char *rt_host_fn_name(uint64_t pc, uint64_t *offset);  // runtime/dispatch.c: inside the game code?
@@ -63,7 +74,11 @@ void rt_crash_explain(char *out, size_t n, const char *log_path) {
     const char *app = g_game_is_la ? "LAS Recomp" : "PokeV-Recomp";
     char head[160], what[400];
     // (the file count is Link's Awakening's: Pokémon Z-A's RomFS has its own, and every crash read as missing files)
-    if (g_game_is_la && rt_romfs_files >= 0 && rt_romfs_files < ROMFS_FILES) {
+    if (g_script_assert[0]) {  // (Pokémon Scarlet / Violet: a game script called its own Abort; first, so its text can't pick another)
+        snprintf(head, sizeof head, "The game stopped at one of its own script checks");
+        snprintf(what, sizeof what, "A game script found a state it treats as impossible and stopped the game. Its "
+                 "message: \"%s\". %s", g_script_assert, report);
+    } else if (g_game_is_la && rt_romfs_files >= 0 && rt_romfs_files < ROMFS_FILES) {
         snprintf(head, sizeof head, "Your game files are incomplete");
         snprintf(what, sizeof what, "%s found %d of the game's %d files, and the game stopped when it needed "
                  "one that's missing. Copy your game files again so none are missing, then set them up again on the "
