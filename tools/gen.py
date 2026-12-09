@@ -19,6 +19,7 @@ from unicorn import arm64_const as A
 
 import flagfuse
 import regpromote
+import scratchpromote
 from analyze import eh_frame_functions
 from lifter import Insn, Lifter, Unsupported, bits, emit_asm_batch, hx, sext
 from nso import Nso, R_AARCH64_RELATIVE
@@ -434,7 +435,7 @@ class Module:
                 return [f'c->x[30] = {hx(a + 4)}; {fname(t)}(c);']
             return [f'c->x[30] = {hx(a + 4)}; c->pc = {hx(t)}; rt_dispatch(c);']
         if k == 'blr':
-            return [f'c->pc = {ins.target}; c->x[30] = {hx(a + 4)}; rt_dispatch(c);']
+            return [f'c->pc = {ins.target}; c->x[30] = {hx(a + 4)}; rt_call(c);']
         if k == 'br':
             return [f'c->pc = {ins.target}; __attribute__((musttail)) return rt_dispatch(c);']
         if k == 'ret':
@@ -564,7 +565,7 @@ class Module:
                 else:
                     out.append(f'    c->x[30] = {hx(a + 4)}; c->pc = {hx(t)}; rt_dispatch(c);')
             elif k == 'blr':
-                out.append(f'    c->pc = {ins.target}; c->x[30] = {hx(a + 4)}; rt_dispatch(c);')
+                out.append(f'    c->pc = {ins.target}; c->x[30] = {hx(a + 4)}; rt_call(c);')
             elif k == 'br':
                 jt = tables.get(a)
                 if jt == 'all':
@@ -595,6 +596,10 @@ class Module:
         if not (all_labels or rando_here or hooks_here or setjmp_site or any(a in PATCHES for a in range(entry, end, 4))):
             out = regpromote.promote(out)
             self.stats['reg_promoted'] += 1
+            # and x0..x18, x29, x30, sp (tools/scratchpromote.py): the struct right only at calls and exits
+            prev = out
+            out = scratchpromote.promote(out)
+            self.stats['scratch_promoted'] += out is not prev
         return out
 
 

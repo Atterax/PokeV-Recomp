@@ -278,6 +278,7 @@ jobs:
             tools/test_fence_sequence.py
             tools/test_field_regions.py
             tools/test_flagfuse.py
+            tools/test_fmt.py
             tools/test_gamebuild_resume.py
             tools/test_game_identity.py
             tools/test_hd_read.py
@@ -285,11 +286,15 @@ jobs:
             tools/test_movie_box.py
             tools/test_objmv_cbuf.py
             tools/test_pace.py
+            tools/test_panim.py
             tools/test_perfmon_threads.py
+            tools/test_present_lock.py
+            tools/test_present_wait.py
             tools/test_vcache.py
             tools/test_recomplauncher.py
             tools/test_regpromote.py
             tools/test_save.py
+            tools/test_scratchpromote.py
             tools/test_settings.py
             tools/test_tex_hash.py
             tools/test_sw_water.py
@@ -304,8 +309,14 @@ jobs:
               tools/test_data_dir.py
               tools/test_issue22_fix.py
               tools/test_net_services.py
+              tools/test_nextendo_bcat.py
               tools/test_sv_indoor_camera.py
               tools/test_sv_timeline.py
+            )
+          fi
+          if [ "${{ matrix.platform }}" = "macos" ]; then
+            tests+=(
+              tools/test_nextendo_bcat.py
             )
           fi
           if [ "${{ matrix.platform }}" != "macos" ]; then
@@ -317,6 +328,7 @@ jobs:
           fi
           if [ "${{ matrix.platform }}" = "windows" ]; then
             tests+=(
+              tools/test_nextendo_bcat.py
               tools/test_windows_logs.py
               tools/test_windows_processes.py
             )
@@ -352,6 +364,23 @@ jobs:
           print(f"=== Completed {len(tests)} tests across {workers} workers in {total_dur:.2f}s ===", flush=True)
           sys.exit(1 if failed else 0)
           PY
+
+      - name: Run BCAT Downloader Sanitizers (ASan+UBSan, TSan)
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          clang --version | head -n 1
+          echo "=== ASan + UBSan ==="
+          EXTRA_CFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -g -O1" \
+            ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+            python3 tools/test_nextendo_bcat.py
+          echo "=== TSan ==="
+          EXTRA_CFLAGS="-fsanitize=thread -fno-sanitize-recover=all -g -O1" \
+            TSAN_OPTIONS="halt_on_error=1" \
+            python3 tools/test_nextendo_bcat.py
 
       - name: Validate recomplauncher.json Against Official Schema
         shell: bash

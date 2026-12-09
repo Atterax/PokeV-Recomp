@@ -4113,6 +4113,401 @@ static void test_plug_and_play_and_play_gate(void) {
     printf("[test] Nextendo plug-and-play profile and Play auth gate passed\n");
 }
 
+#if defined(HAVE_OPENSSL) && !defined(_WIN32)
+static void run_nncs_udp_case(Service *bsd, int n1_send, int n1_reply, int n2_send, int n2_reply,
+                              const char *expected_summary) {
+    char logpath[] = "/tmp/pokev_nncs_log_XXXXXX";
+    int lfd = mkstemp(logpath);
+    assert(lfd >= 0);
+
+    uint32_t udp_in[3] = {BSD_AF_INET, BSD_SOCK_DGRAM, BSD_IPPROTO_UDP};
+    IpcResp r = call_svc(bsd, 2, udp_in, sizeof udp_in, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    int32_t s1 = *(int32_t *)r.data;
+    r = call_svc(bsd, 2, udp_in, sizeof udp_in, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    int32_t s2 = *(int32_t *)r.data;
+    r = call_svc(bsd, 2, udp_in, sizeof udp_in, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    int32_t cli = *(int32_t *)r.data;
+    assert(s1 >= 3 && s2 >= 3 && cli >= 3);
+
+    BsdSockAddrIn lo = {0};
+    lo.sin_len = sizeof lo;
+    lo.sin_family = BSD_AF_INET;
+    lo.sin_addr = htonl(INADDR_LOOPBACK);
+    assert(*(int32_t *)call_svc(bsd, 13, &s1, 4, &lo, sizeof lo, NULL, 0, NULL, 0, NULL, 0).data == 0);
+    assert(*(int32_t *)call_svc(bsd, 13, &s2, 4, &lo, sizeof lo, NULL, 0, NULL, 0, NULL, 0).data == 0);
+    assert(*(int32_t *)call_svc(bsd, 13, &cli, 4, &lo, sizeof lo, NULL, 0, NULL, 0, NULL, 0).data == 0);
+
+    BsdSockAddrIn a1 = {0}, a2 = {0}, acli = {0};
+    assert(*(int32_t *)call_svc(bsd, 16, &s1, 4, NULL, 0, NULL, 0, &a1, sizeof a1, NULL, 0).data == 0);
+    assert(*(int32_t *)call_svc(bsd, 16, &s2, 4, NULL, 0, NULL, 0, &a2, sizeof a2, NULL, 0).data == 0);
+    assert(*(int32_t *)call_svc(bsd, 16, &cli, 4, NULL, 0, NULL, 0, &acli, sizeof acli, NULL, 0).data == 0);
+
+    struct sockaddr_in h1 = {0}, h2 = {0};
+    h1.sin_family = AF_INET;
+    h1.sin_addr.s_addr = a1.sin_addr;
+    h1.sin_port = a1.sin_port;
+    h2.sin_family = AF_INET;
+    h2.sin_addr.s_addr = a2.sin_addr;
+    h2.sin_port = a2.sin_port;
+
+    nxe_nncs_reset();
+    nxe_note_nncs_resolved(NXE_NNCS_1, &h1, sizeof h1);
+    nxe_note_nncs_resolved(NXE_NNCS_2, &h2, sizeof h2);
+
+    fflush(stderr);
+    int saved = dup(2);
+    dup2(lfd, 2);
+
+    const uint8_t probe1[16] = {0, 0, 0, 0x65, 'S', 'E', 'C', 'R', 'E', 'T', '_', 'P', 'R', 'O', 'B', '1'};
+    const uint8_t probe2[16] = {0, 0, 0, 0x67, 'S', 'E', 'C', 'R', 'E', 'T', '_', 'P', 'R', 'O', 'B', '2'};
+    const uint8_t reply1[16] = {0, 0, 0, 0x66, 'R', 'E', 'P', 'L', 'Y', '_', 'O', 'N', 'E', '_', 'O', 'K'};
+    const uint8_t reply2[16] = {0, 0, 0, 0x68, 'R', 'E', 'P', 'L', 'Y', '_', 'T', 'W', 'O', '_', 'O', 'K'};
+    uint32_t send_cli[2] = {(uint32_t)cli, 0};
+    uint32_t recv_cli[2] = {(uint32_t)cli, 0};
+
+    for (int i = 0; i < n1_send; i++) {
+        r = call_svc(bsd, 11, send_cli, sizeof send_cli, probe1, sizeof probe1, &a1, sizeof a1, NULL, 0, NULL, 0);
+        assert(*(int32_t *)r.data == 16);
+    }
+    for (int i = 0; i < n2_send; i++) {
+        r = call_svc(bsd, 11, send_cli, sizeof send_cli, probe2, sizeof probe2, &a2, sizeof a2, NULL, 0, NULL, 0);
+        assert(*(int32_t *)r.data == 16);
+    }
+    uint32_t send_s1[2] = {(uint32_t)s1, 0};
+    for (int i = 0; i < n1_reply; i++) {
+        r = call_svc(bsd, 11, send_s1, sizeof send_s1, reply1, sizeof reply1, &acli, sizeof acli, NULL, 0, NULL, 0);
+        assert(*(int32_t *)r.data == 16);
+        uint8_t got[16] = {0};
+        BsdSockAddrIn peer = {0};
+        r = call_svc(bsd, 9, recv_cli, sizeof recv_cli, NULL, 0, NULL, 0, got, sizeof got, &peer, sizeof peer);
+        assert(*(int32_t *)r.data == 16 && memcmp(got, reply1, 16) == 0);
+    }
+    uint32_t send_s2[2] = {(uint32_t)s2, 0};
+    for (int i = 0; i < n2_reply; i++) {
+        r = call_svc(bsd, 11, send_s2, sizeof send_s2, reply2, sizeof reply2, &acli, sizeof acli, NULL, 0, NULL, 0);
+        assert(*(int32_t *)r.data == 16);
+        uint8_t got[16] = {0};
+        BsdSockAddrIn peer = {0};
+        r = call_svc(bsd, 9, recv_cli, sizeof recv_cli, NULL, 0, NULL, 0, got, sizeof got, &peer, sizeof peer);
+        assert(*(int32_t *)r.data == 16 && memcmp(got, reply2, 16) == 0);
+    }
+
+    call_svc(bsd, 26, &cli, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    call_svc(bsd, 26, &s1, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    call_svc(bsd, 26, &s2, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+
+    fflush(stderr);
+    dup2(saved, 2);
+    close(saved);
+    close(lfd);
+
+    char buf[8192] = {0};
+    FILE *f = fopen(logpath, "r");
+    assert(f != NULL);
+    size_t nread = fread(buf, 1, sizeof buf - 1, f);
+    buf[nread] = 0;
+    fclose(f);
+    unlink(logpath);
+
+    if (expected_summary) {
+        assert(strstr(buf, expected_summary) != NULL);
+    } else {
+        assert(strstr(buf, "NAT check summary") == NULL);
+    }
+    assert(strstr(buf, "SECRET_PROB") == NULL);
+    assert(strstr(buf, "REPLY_ONE") == NULL);
+    assert(strstr(buf, "127.0.0.1") == NULL);
+}
+
+// The NNCS table is filled by sfdnsres from BOTH resolver paths (GetAddrInfo and GetHostByName); the NAT-check summary in
+// bsd.c reads it. This drives the real service calls and checks the table afterwards (not just the table's own API).
+static NxeNncsServer nncs_probe(uint32_t ip_host_order, uint16_t port) {
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(ip_host_order);
+    a.sin_port = htons(port);
+    return nxe_nncs_of(&a, sizeof a);
+}
+
+typedef struct { int id; volatile int bad; } NncsRace;
+static void *nncs_race_thread(void *arg) {
+    NncsRace *r = (NncsRace *)arg;
+    for (int i = 0; i < 4000; i++) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(0x0a000000u + (uint32_t)((i + r->id * 7) % 40));
+        a.sin_port = htons((uint16_t)((i % 3) ? 0 : 10025));
+        switch ((i + r->id) % 4) {
+        case 0: nxe_note_nncs_resolved(NXE_NNCS_1, &a, sizeof a); break;
+        case 1: nxe_note_nncs_resolved(NXE_NNCS_2, &a, sizeof a); break;
+        case 2: {
+            NxeNncsServer v = nxe_nncs_of(&a, sizeof a);
+            if (v != NXE_NNCS_NONE && v != NXE_NNCS_1 && v != NXE_NNCS_2) r->bad = 1;
+            break;
+        }
+        default:
+            if (r->id == 0 && i % 500 == 0) nxe_nncs_reset();
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void test_nncs_dns_registration(void) {
+    Service *dns = service_lookup("sfdnsres");
+    uint8_t buf[2048];
+    assert(dns != NULL);
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+    g_settings.net_enabled = true;
+    assert(nxe_profile() == NXE_NPLN_REFERENCE);
+    snprintf(g_settings.net_redirect_host, sizeof g_settings.net_redirect_host, "127.0.0.1");
+    const uint32_t lo = 0x7f000001u;
+
+    // 1. GetAddrInfo (cmd 12, with a service): the entry carries the port, so only that port is attributed
+    nxe_nncs_reset();
+    assert(nncs_probe(lo, 10025) == NXE_NNCS_NONE);
+    IpcResp r = dns_call(dns, 12, "nncs2-lp1.n.n.srv.nintendo.net", "10025", buf, sizeof buf);
+    assert(*(int32_t *)(r.data + 4) == 0);
+    assert(nncs_probe(lo, 10025) == NXE_NNCS_2);
+    assert(nncs_probe(lo, 443) == NXE_NNCS_NONE);
+
+    // 2. GetAddrInfo without a service (port 0): wildcard, any port of that address
+    nxe_nncs_reset();
+    r = dns_call(dns, 12, "nncs1-lp1.n.n.srv.nintendo.net", NULL, buf, sizeof buf);
+    if (*(int32_t *)(r.data + 4) == 0) {  // (a lookup with neither service nor hints may be refused by some hosts)
+        assert(nncs_probe(lo, 10025) == NXE_NNCS_1 && nncs_probe(lo, 443) == NXE_NNCS_1);
+    }
+
+    // 3. GetHostByName (cmd 2 legacy order, cmd 10 with options): the same registration; the lookup is IPv4 and has no
+    // port, so it is a wildcard entry. Each server name, each command.
+    const struct { uint32_t cmd; const char *host; NxeNncsServer want; } hb[] = {
+        {2, "nncs1-lp1.n.n.srv.nintendo.net", NXE_NNCS_1},
+        {2, "nncs2-lp1.n.n.srv.nintendo.net", NXE_NNCS_2},
+        {10, "nncs1-lp1.n.n.srv.nintendo.net", NXE_NNCS_1},
+        {10, "nncs2-lp1.n.n.srv.nintendo.net", NXE_NNCS_2},
+    };
+    for (size_t i = 0; i < sizeof hb / sizeof *hb; i++) {
+        nxe_nncs_reset();
+        memset(buf, 0, sizeof buf);
+        r = dns_call(dns, hb[i].cmd, hb[i].host, NULL, buf, sizeof buf);
+        assert(r.result == 0);
+        int32_t herr = hb[i].cmd == 2 ? *(int32_t *)r.data : *(int32_t *)(r.data + 4);
+        assert(herr == 0);
+        assert(nncs_probe(lo, 10025) == hb[i].want && nncs_probe(lo, 443) == hb[i].want);
+        assert(nncs_probe(0x7f000002u, 10025) == NXE_NNCS_NONE);  // (a different address stays unattributed)
+    }
+
+    // 4. No false positives: the NPLN tenant (class NPLN, redirected) and a plain numeric host register nothing
+    nxe_nncs_reset();
+    r = dns_call(dns, 2, "api.lp1.npln.nintendo.net", NULL, buf, sizeof buf);
+    assert(r.result == 0);
+    r = dns_call(dns, 12, "api.lp1.npln.nintendo.net", "443", buf, sizeof buf);
+    r = dns_call(dns, 2, "127.0.0.1", NULL, buf, sizeof buf);
+    r = dns_call(dns, 12, "127.0.0.1", "443", buf, sizeof buf);
+    assert(nncs_probe(lo, 10025) == NXE_NNCS_NONE && nncs_probe(lo, 443) == NXE_NNCS_NONE);
+
+    // 5. Off the npln-reference profile (experiment off) neither path registers
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "off", 1);
+    assert(nxe_profile() == NXE_OFF);
+    nxe_nncs_reset();
+    r = dns_call(dns, 2, "nncs1-lp1.n.n.srv.nintendo.net", NULL, buf, sizeof buf);
+    r = dns_call(dns, 12, "nncs1-lp1.n.n.srv.nintendo.net", "443", buf, sizeof buf);
+    assert(nncs_probe(lo, 443) == NXE_NNCS_NONE);
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+
+    // 6. IPv6 through GetAddrInfo (where the host has it): family is part of the key; the v4 probe of the same
+    // numbers is not attributed, and a v4-mapped probe of an IPv4 entry is
+    nxe_nncs_reset();
+    snprintf(g_settings.net_redirect_host, sizeof g_settings.net_redirect_host, "::1");
+    r = dns_call(dns, 12, "nncs1-lp1.n.n.srv.nintendo.net", "10025", buf, sizeof buf);
+    if (*(int32_t *)(r.data + 4) == 0) {
+        struct sockaddr_in6 a6;
+        memset(&a6, 0, sizeof a6);
+        a6.sin6_family = AF_INET6;
+        a6.sin6_addr = in6addr_loopback;
+        a6.sin6_port = htons(10025);
+        assert(nxe_nncs_of(&a6, sizeof a6) == NXE_NNCS_1);
+        assert(nncs_probe(lo, 10025) == NXE_NNCS_NONE);
+    }
+    snprintf(g_settings.net_redirect_host, sizeof g_settings.net_redirect_host, "127.0.0.1");
+    nxe_nncs_reset();
+    {
+        struct sockaddr_in a4 = {0};
+        a4.sin_family = AF_INET;
+        a4.sin_addr.s_addr = htonl(lo);
+        a4.sin_port = htons(10025);
+        nxe_note_nncs_resolved(NXE_NNCS_2, &a4, sizeof a4);
+        struct sockaddr_in6 m = {0};
+        m.sin6_family = AF_INET6;
+        memcpy((uint8_t *)&m.sin6_addr + 10, "\xff\xff\x7f\x00\x00\x01", 6);
+        m.sin6_port = htons(10025);
+        assert(nxe_nncs_of(&m, sizeof m) == NXE_NNCS_2);
+    }
+
+    // 7. Same address again is an update in place (the later registration wins) and costs no slot: 16 distinct
+    // addresses fill the table, re-registering the first many times must evict none of them
+    nxe_nncs_reset();
+    for (uint32_t i = 0; i < 16; i++) {
+        struct sockaddr_in a = {0};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(0x0a000100u + i);
+        nxe_note_nncs_resolved(NXE_NNCS_1, &a, sizeof a);
+    }
+    for (int k = 0; k < 40; k++) {
+        struct sockaddr_in a = {0};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(0x0a000100u);
+        nxe_note_nncs_resolved(k & 1 ? NXE_NNCS_1 : NXE_NNCS_2, &a, sizeof a);
+    }
+    assert(nncs_probe(0x0a000100u, 0) == NXE_NNCS_1);  // (the last write was k=39, odd: NNCS_1)
+    for (uint32_t i = 1; i < 16; i++) assert(nncs_probe(0x0a000100u + i, 0) == NXE_NNCS_1);
+    // a 17th distinct address evicts exactly the oldest slot, not the table
+    {
+        struct sockaddr_in a = {0};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(0x0a000200u);
+        nxe_note_nncs_resolved(NXE_NNCS_2, &a, sizeof a);
+        assert(nncs_probe(0x0a000200u, 0) == NXE_NNCS_2);
+        assert(nncs_probe(0x0a000100u, 0) == NXE_NNCS_NONE);
+        for (uint32_t i = 1; i < 16; i++) assert(nncs_probe(0x0a000100u + i, 0) == NXE_NNCS_1);
+    }
+
+    // 8. Reset empties the table
+    nxe_nncs_reset();
+    for (uint32_t i = 0; i < 16; i++) assert(nncs_probe(0x0a000100u + i, 0) == NXE_NNCS_NONE);
+
+    // 9. Concurrency: writers, readers and a resetter on the same table (what the resolver threads and the socket
+    // threads do); nothing may crash or return a value outside the enum, and the table must work afterwards
+    pthread_t th[6];
+    NncsRace race[6];
+    for (int i = 0; i < 6; i++) {
+        race[i].id = i;
+        race[i].bad = 0;
+        assert(pthread_create(&th[i], NULL, nncs_race_thread, &race[i]) == 0);
+    }
+    for (int i = 0; i < 6; i++) {
+        pthread_join(th[i], NULL);
+        assert(!race[i].bad);
+    }
+    nxe_nncs_reset();
+    r = dns_call(dns, 2, "nncs2-lp1.n.n.srv.nintendo.net", NULL, buf, sizeof buf);
+    assert(nncs_probe(lo, 443) == NXE_NNCS_2);
+    nxe_nncs_reset();
+    g_settings.net_redirect_host[0] = 0;
+    printf("[test] NNCS registration through GetAddrInfo and GetHostByName (ports, IPv6, no false positives, off, dedup, reset, race) passed\n");
+}
+
+static void test_nncs_nat_summary_and_acc_log(void) {
+    // 1. Host classification & independence from NxeHostClass (NNCS1 sharing an IP with NPLN tenant)
+    assert(nxe_nncs_server("nncs1-%.n.n.srv.nintendo.net") == NXE_NNCS_1);
+    assert(nxe_nncs_server("nncs2-lp1.n.n.srv.nintendo.net") == NXE_NNCS_2);
+    assert(nxe_nncs_server("t-50e39f8f-lp1.lp1.t.npln.srv.nintendo.net") == NXE_NNCS_NONE);
+    assert(nxe_nncs_server("example.com") == NXE_NNCS_NONE);
+
+    nxe_nncs_reset();
+    struct sockaddr_in shared = {0};
+    shared.sin_family = AF_INET;
+    shared.sin_addr.s_addr = htonl(0x33b21dc2u);  // synthetic test IP
+    shared.sin_port = 0;
+    nxe_note_resolved(NXE_HOST_NPLN, &shared, sizeof shared);
+    nxe_note_nncs_resolved(NXE_NNCS_1, &shared, sizeof shared);
+    shared.sin_port = htons(10025);
+    assert(nxe_nncs_of(&shared, sizeof shared) == NXE_NNCS_1);
+
+    // 2. Plug-and-play automatic npln-reference (net_enabled = 1, NO LARECOMP_NEXTENDO_EXPERIMENT env var)
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+    g_settings.net_enabled = true;
+    assert(nxe_profile() == NXE_NPLN_REFERENCE);
+
+    Service *bsd = service_lookup("bsd:u");
+    assert(bsd != NULL);
+    run_nncs_udp_case(bsd, 6, 0, 6, 3, "[npln-stage] NAT check summary: nncs1 tx=6 rx=0, nncs2 tx=6 rx=3");
+    run_nncs_udp_case(bsd, 3, 3, 3, 3, "[npln-stage] NAT check summary: nncs1 tx=3 rx=3, nncs2 tx=3 rx=3");
+    run_nncs_udp_case(bsd, 2, 2, 2, 0, "[npln-stage] NAT check summary: nncs1 tx=2 rx=2, nncs2 tx=2 rx=0");
+    run_nncs_udp_case(bsd, 2, 0, 2, 0, "[npln-stage] NAT check summary: nncs1 tx=2 rx=0, nncs2 tx=2 rx=0");
+
+    // 3. LARECOMP_NEXTENDO_EXPERIMENT=off disables NNCS stage tracking without breaking UDP transport
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "off", 1);
+    assert(nxe_profile() == NXE_OFF);
+    run_nncs_udp_case(bsd, 1, 1, 1, 1, NULL);
+    close_svc(bsd);
+    nxe_nncs_reset();
+
+    // 4. acc:u0 under plug-and-play npln-reference (no env var) must NOT emit "so none is built"
+    NextendoIdTokenIdentity id = {
+        .pid = 424242,
+        .account_username = "tester",
+        .nex_token = "nx2.dGVzdA.c2ln",
+        .nex_token_expires_at = (uint64_t)time(NULL) + 7200,
+    };
+    assert(nextendo_id_token_set_identity(&id) == NEXTENDO_ID_TOKEN_OK);
+    nxe_set_title_version("4.0.0");
+
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+    char logpath[] = "/tmp/pokev_acc_log_XXXXXX";
+    int lfd = mkstemp(logpath);
+    assert(lfd >= 0);
+    fflush(stderr);
+    int saved = dup(2);
+    dup2(lfd, 2);
+    setenv("LARECOMP_NET_TRACE", "1", 1);
+
+    Service *acc = service_lookup("acc:u0");
+    Service *mgr = call_svc(acc, 101, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0).objects[0];
+    IpcResp r2 = call_svc(mgr, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(r2.objects[0] != NULL);
+    IpcResp gr = call_svc(r2.objects[0], 3, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(gr.result == 0);
+    close_svc(r2.objects[0]);
+    char jwt_buf[4096] = {0};
+    IpcResp r3 = call_svc(mgr, 3, NULL, 0, NULL, 0, NULL, 0, jwt_buf, sizeof jwt_buf, NULL, 0);
+    assert(r3.result == 0 && *(uint32_t *)r3.data > 0);
+
+    // 5. LARECOMP_NEXTENDO_EXPERIMENT=off keeps acc:u0 fail-closed (0xca7c)
+    setenv("LARECOMP_NEXTENDO_EXPERIMENT", "off", 1);
+    IpcResp r2_off = call_svc(mgr, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(r2_off.objects[0] != NULL);
+    IpcResp gr_off = call_svc(r2_off.objects[0], 3, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(gr_off.result == MAKE_RESULT(124, 101));
+    close_svc(r2_off.objects[0]);
+    IpcResp r3_off = call_svc(mgr, 3, NULL, 0, NULL, 0, NULL, 0, jwt_buf, sizeof jwt_buf, NULL, 0);
+    assert(r3_off.result == MAKE_RESULT(124, 101));
+
+    close_svc(mgr);
+    close_svc(acc);
+
+    unsetenv("LARECOMP_NET_TRACE");
+    unsetenv("LARECOMP_NEXTENDO_EXPERIMENT");
+    g_settings.net_enabled = false;
+    nextendo_id_token_clear();
+    fflush(stderr);
+    dup2(saved, 2);
+    close(saved);
+    close(lfd);
+
+    char abuf[8192] = {0};
+    FILE *af = fopen(logpath, "r");
+    assert(af != NULL);
+    size_t an = fread(abuf, 1, sizeof abuf - 1, af);
+    abuf[an] = 0;
+    fclose(af);
+    unlink(logpath);
+
+    assert(strstr(abuf, "candidate built") != NULL);
+    assert(strstr(abuf, "token handed to the game") != NULL);
+    assert(strstr(abuf, "profile npln-reference") != NULL);
+    assert(strstr(abuf, "nx2.") == NULL);
+    // In the off phase, fail-closed message is expected; verify the npln-reference lines never logged it before candidate built
+    const char *cand = strstr(abuf, "candidate built");
+    const char *none = strstr(abuf, "so none is built");
+    assert(cand != NULL && none != NULL && none > cand);
+
+    printf("[test] NNCS1/NNCS2 NAT check summary (plug-and-play + off + 4 scenarios) and acc log passed\n");
+}
+#endif
+
 int main(int argc, char **argv) {
     test_tls_time();  // (first: it needs the TLS trace switch unread)
     test_offline_defaults();
@@ -4149,6 +4544,8 @@ int main(int argc, char **argv) {
     test_nextendo_auth_tls_trust_and_logs();
     test_grpc_roots();
     test_bcat_sync_ends();
+    test_nncs_dns_registration();
+    test_nncs_nat_summary_and_acc_log();
     test_error_applet_code_log();
     test_web_applet_terminated();
 #endif

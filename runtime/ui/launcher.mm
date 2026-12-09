@@ -29,6 +29,7 @@
 #include "pad_nav.h"
 #include "updater.h"
 #include "../services/nextendo_auth.h"
+#include "../services/net_common.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -3263,7 +3264,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                             g_tab = TAB_ONLINE;
                         if (button("##play_offline_off", TR("Turn Online OFF (play offline)", "Desligar Online (jogar offline)"),
                                    x + 212, ty + 66, 250, 34, BTN_SECONDARY)) {
-                            g_settings.net_enabled = false;
+                            net_set_enabled(false);
                             nextendo_auth_signout();
                             settings_save();
                             online_block = NEXTENDO_LAUNCH_ALLOWED;
@@ -3948,10 +3949,12 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                     text(dl, F_SMALL, 12, x + 44, y + 32, C_MUTED,
                          TR("Offline by default. Disabling signs out and blocks online session handoff.",
                             "Offline por padrão. Desativar encerra a sessão e impede envio ao jogo."));
-                    bool was_on = g_settings.net_enabled;
-                    if (toggle("##nextendo_online_toggle", &g_settings.net_enabled, x + w - 28 - 16 - 54,
+                    bool was_on = net_is_enabled();
+                    bool ui_on = was_on;
+                    if (toggle("##nextendo_online_toggle", &ui_on, x + w - 28 - 16 - 54,
                                y + (row_h - 30) / 2)) {
-                        if (was_on && !g_settings.net_enabled) {
+                        net_set_enabled(ui_on);
+                        if (was_on && !ui_on) {
                             browser_open_failed = false;
                             nextendo_auth_signout();
                         }
@@ -4064,7 +4067,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                 } else if (button("##nextendo_signout", TR("Sign out", "Sair da conta"), bx, y,
                                   170, 44, BTN_SECONDARY, true)) {
                     nextendo_auth_signout();
-                    g_settings.net_enabled = false;
+                    net_set_enabled(false);
                     settings_save();
                 }
                 bar = {C_TEAL, TR("Nextendo Online (BETA) is opt-in; offline mode remains the default (net_enabled=0)",
