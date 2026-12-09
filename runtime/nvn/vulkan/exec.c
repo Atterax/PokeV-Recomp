@@ -10178,7 +10178,7 @@ static VkPipeline post_pipeline_kind(const char *fs, int kind, VkFormat dsfmt, V
 // 3, 4: FSR EASU / RCAS (also the sharpening after the box downscale), 5: box downscale, 6: the sharpening at the
 // image's own size, 7, 8: GTAO raw / filtered. (f: its format - 9, 10, the indirect light: RGBA16F)
 static TexBackend *post_image_f(int i, uint32_t w, uint32_t h, VkFormat f) {
-    static TexBackend img[15];  // (11 / 12: pvao_apply's raw and filtered AO, 13 / 14 its normals, at the character image's size)
+    static TexBackend img[17];  // (11 / 12: pvao_apply's raw and filtered AO, 13 / 14 its normals, 15 / 16 its closed depth, at the character image's size)
     TexBackend *d = &img[i];
     if (d->image && (d->width != w || d->height != h || d->format != f)) {
         vk_views_forget(d);
@@ -11205,7 +11205,23 @@ static void pvao_apply(void) {
     TexBackend *na = smooth ? post_image_f(13, w, h, VK_FORMAT_R16G16B16A16_SFLOAT) : NULL;
     TexBackend *nb = smooth ? post_image_f(14, w, h, VK_FORMAT_R16G16B16A16_SFLOAT) : NULL;
     post_pc_big = pc;
-    VkImageView in[2] = {zv, zv};
+    // (the depth with hair's narrow grooves filled - pv_dclose.frag: their stair-stepped edges gave dashed normals and AO,
+    // a trail crawling over the hair as the character turned, 2026-12-09; LARECOMP_PV_AO_CLOSE=<pixels>, 2: gaps up to
+    // 5 wide; 0: the depth as it is)
+    static int crad = -1;
+    if (crad < 0) crad = (int)fmaxf(0, fminf(6, gtao_env("LARECOMP_PV_AO_CLOSE", 2)));
+    VkImageView zc = zv;
+    if (crad > 0) {
+        TexBackend *ca = post_image_f(15, w, h, VK_FORMAT_R32_SFLOAT), *cbk = post_image_f(16, w, h, VK_FORMAT_R32_SFLOAT);
+        pc[23] = (float)crad;
+        post_pass(c, "pv_dclose.frag", &zv, 1, ca, NULL, false);  // (the nearest within crad)
+        VkImageView t = post_view(ca);
+        pc[23] = (float)-crad;
+        post_pass(c, "pv_dclose.frag", &t, 1, cbk, NULL, false);  // (the farthest of those)
+        pc[23] = 0;
+        zc = post_view(cbk);
+    }
+    VkImageView in[2] = {zc, zc};
     if (na && nb) {
         post_pass(c, "pv_dnorm.frag", in, 1, na, NULL, false);
         VkImageView t = post_view(na);
@@ -11219,8 +11235,23 @@ static void pvao_apply(void) {
         post_pass(c, "gtao_nt.frag", in, 2, raw, NULL, false);
     } else
         post_pass(c, "gtao.frag", in, 1, raw, NULL, false);
-    VkImageView bin[2] = {post_view(raw), zv};
-    post_pass(c, "gtao_blur.frag", bin, 2, filt, NULL, false);
+    // (the AO averaged with the smoothed normals' neighbours, LARECOMP_PV_AO_BRAD pixels each side, rows then columns:
+    // the 5x5 depth average left the screen-fixed noise as dotted streaks on hair, crawling as it turned, 2026-12-09;
+    // LARECOMP_PV_AO_BRAD=0: that 5x5 average)
+    static int brad = -1;
+    if (brad < 0) brad = (int)fmaxf(0, fminf(24, gtao_env("LARECOMP_PV_AO_BRAD", 8)));
+    if (na && nb && brad > 0) {
+        VkImageView t[2] = {post_view(raw), post_view(na)};
+        pc[23] = (float)-brad;
+        post_pass(c, "pv_aoblur.frag", t, 2, nb, NULL, false);  // (along the rows, into the free normals image)
+        t[0] = post_view(nb);
+        pc[23] = (float)brad;
+        post_pass(c, "pv_aoblur.frag", t, 2, filt, NULL, false);  // (along the columns)
+        pc[23] = 0;
+    } else {
+        VkImageView bin[2] = {post_view(raw), zc};
+        post_pass(c, "gtao_blur.frag", bin, 2, filt, NULL, false);
+    }
     VkImageView ain[2] = {pc[30] >= 2 ? post_view(raw) : post_view(filt), zv};
     post_pass_ex(c, "gtao_apply.frag", ain, 2, cb, NULL, false, NULL, pc[30] != 0 ? 0 : 3);
     post_pc_big = NULL;
