@@ -5,7 +5,10 @@
 // constant, xor-shift), folded in order at the end. A change of any one 64-bit word always changes its lane, so it
 // can't go unseen; the lanes keep the CPU's multipliers busy (M3 Max: 33 GB/s, against 19 for the 4-lane hash and
 // 5 for the 1-lane one before; about memory speed). A hardware CRC32C was measured no faster here and keeps only 32
-// bits per lane. Values are only compared within a run.
+// bits per lane. Its values also name the HD texture pack's files (textures/hd/<hash>.dds, tools/za/hd_pack.py, which
+// takes this header through hd_native.c), a pack that takes hours to make: any change to tex_hash_full must raise
+// TEX_HASH_PACK_VERSION (written in the pack's pack.txt; a pack of another version isn't used, and the start screen
+// says so) - tools/test_tex_hash.py's fixed values fail until it is.
 //
 // tex_hash_sample: the change detector for textures not seen changing: the same 4096 strided places as before, but
 // 8 bytes at each (more of the data seen) in four chains (the old byte-at-a-time chain waited on each multiply);
@@ -14,6 +17,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define TEX_HASH_PACK_VERSION 1
 
 static inline uint64_t tex_hash_full(const uint8_t *p, uint64_t n) {
     uint64_t h[8] = {0x9E3779B97F4A7C15ull ^ n, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull,

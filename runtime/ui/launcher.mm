@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <vector>
 #include <algorithm>
+#include <filesystem>
 #include <atomic>
 
 #include "imgui.h"
@@ -48,6 +49,8 @@ extern "C" {
 #include "settings.h"
 #include "input_bind.h"
 #include "xbox_attack_layout.h"
+#include "../nvn/hd_read.h"  // (hd_pack_check: the pack's texture hash)
+#include "../nvn/tex_hash.h"
 bool controls_ui_took_back(void);  // ui/controls_ui.mm: B went back a step on Configure inputs
 void input_mouse_release(SDL_Window *w);   // runtime/hle/input.c
 void ui_window_init(void);
@@ -715,6 +718,72 @@ static bool make_prompts(bool wait) {
     g_prompts_busy = false;
     return r == 0;
 }
+// ---- HD textures (Files > HD textures): zahd (tools/za/hd_pack.py auto, frozen by tools/zahd.spec) scales the game's
+// colour textures 2x on the graphics card (Real-ESRGAN, ncnn Vulkan) from the player's own romfs.bin into
+// textures/hd/<hash>.dds, which runtime/nvn/vulkan/textures.c draws in the game's textures' place (F1 > Textures: HD).
+// The whole game takes hours (Violet: ~18,000 distinct textures, ~12 h on an RTX 4060, ~30 GB), so it goes batch by
+// batch, can be stopped at any point and goes on from there; it is stopped when a game starts (it would take the GPU
+// from it) and resumed when this screen opens again while textures/hd.wanted says it was asked for and isn't done.
+// textures/hd.progress: "<done> <total> <bytes still to write>" (zahd's), log textures/hd.log. textures/hd.status: how
+// zahd's last run ended, "<code> <text>" (tools/za/hd_pack.py: 0 every texture made and checked, 3 some not made, 4
+// Real-ESRGAN / texconv made nothing, 5 disk space, 6 a pack of another texture hash, 1 any other error): the pack is
+// only shown ready on a 0. An error isn't resumed by itself (it would fail again): Continue, once its cause is fixed.
+static PlatProc g_hd_proc;
+static int g_hd_exit = -2;  // (the last run's exit code this session; -2: none)
+static bool hd_tool(char *tool, size_t n) {
+    return rt_resource("zahd/zahd" PLAT_EXE_SUFFIX, "build/helper/zahd/zahd" PLAT_EXE_SUFFIX, tool, n);
+}
+static bool hd_progress(long *done, long *total, double *left_bytes = NULL) {
+    FILE *f = fopen("textures/hd.progress", "rb");
+    if (!f) return false;
+    double left = -1;
+    bool ok = fscanf(f, "%ld %ld %lf", done, total, &left) >= 2 && *total > 0;
+    fclose(f);
+    if (left_bytes) *left_bytes = left;
+    return ok;
+}
+// zahd's last run: its exit code (-1: no textures/hd.status - none yet, or a pack made before it) and text
+static int hd_status(char *text, size_t n) {
+    FILE *f = fopen("textures/hd.status", "rb");
+    if (n) text[0] = 0;
+    if (!f) return -1;
+    int code = -1;
+    if (fscanf(f, "%d ", &code) == 1 && n && fgets(text, (int)n, f)) text[strcspn(text, "\r\n")] = 0;
+    fclose(f);
+    return code;
+}
+static bool hd_running(void) {
+    if (!g_hd_proc) return false;
+    int r = plat_proc_wait(g_hd_proc, false);
+    if (r < 0) return true;
+    g_hd_proc = 0, g_hd_exit = r;
+    remove("textures/hd.wanted");  // (done; or an error: not resumed by itself, see above)
+    fprintf(stderr, "[launcher] HD textures: zahd exit %d (textures/hd.log)\n", r);
+    return false;
+}
+static void hd_start(void) {
+    char tool[1100];
+    if (g_hd_proc || !hd_tool(tool, sizeof tool) || !file_exists(g_root + "/romfs.bin")) return;
+    mkdir("textures", 0755);
+    if (FILE *f = fopen("textures/hd.wanted", "wb")) fclose(f);
+    // (the last run's outcome goes: a run that ends before zahd writes its own - zahd missing a library, killed -
+    // would leave an earlier "0 done", read with a full textures/hd.progress as this run's Ready; zahd removes it too)
+    remove("textures/hd.status");
+    std::string romfs = g_root + "/romfs.bin";
+    const char *argv[] = {tool, "auto", "--romfs", romfs.c_str(), "--mods", "mods", "--work", "textures/hd-work",
+                          "--out", "textures/hd", "--progress", "textures/hd.progress", NULL};
+    g_hd_proc = plat_spawn(argv, "textures/hd.log", true);
+    g_hd_exit = -2;
+    fprintf(stderr, "[launcher] HD textures: %s\n", g_hd_proc ? "being made (zahd, textures/hd.log)" : "zahd didn't start");
+    if (g_hd_proc && !g_settings.tex_hd) g_settings.tex_hd = true, settings_save();  // (what they're made for)
+}
+// forget: not resumed at the next start either
+static void hd_stop(bool forget) {
+    if (g_hd_proc) plat_proc_kill(g_hd_proc);
+    g_hd_proc = 0;
+    if (forget) remove("textures/hd.wanted");
+}
+
 // The Xbox battle layout (only with its option on): zaprompts takes the one battle archive out of the game into
 // mods/_XboxAttackLayout before the game mounts the RomFS. Only that archive, not the icons: a second or two.
 static void xbox_layout_before_play(void) {
@@ -2588,6 +2657,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
     SDL_Window *win = ui_window();
     g_launcher_win = win;
     input_mouse_release(win);  // (back from the game: its mouse camera held the cursor)
+    if (file_exists("textures/hd.wanted")) hd_start();  // (HD textures being made when a game started: on from there)
 #ifdef __APPLE__
     CAMetalLayer *layer = (__bridge CAMetalLayer *)ui_metal_layer();
     id<MTLDevice> dev = (__bridge id<MTLDevice>)ui_metal_device();
@@ -2655,8 +2725,8 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
     g_mods_changed = true, g_save_scanned = false;
     bool play = false;
     // LARECOMP_LAUNCHER_SHOT=<frame>[:<page>] (test): save build/launcher.png at that frame and exit; page: mods /
-    // saves / about / cheats / settings[:<tab>] / askdelete / setup / extracting / fail<1-8> / tip / aspect; :pt or :en after it
-    // picks the language
+    // saves / about / cheats / settings[:<tab>] / askdelete / hdask (the HD textures' question) / setup / extracting /
+    // fail<1-8> / tip / aspect; :pt or :en after it picks the language
     long shot_at = getenv("LARECOMP_LAUNCHER_SHOT") ? atol(getenv("LARECOMP_LAUNCHER_SHOT")) : 0, frame = 0;
     bool test_busy = false;
     if (shot_at) {
@@ -2670,7 +2740,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
         if (pg && !strncmp(pg + 1, "saves", 5)) g_tab = TAB_SAVES;
         if (pg && !strncmp(pg + 1, "about", 5)) g_tab = TAB_ABOUT;
         if (pg && !strncmp(pg + 1, "cheats", 6)) g_tab = TAB_CHEATS, g_cheat_cat = CHEAT_CAT_ITEMS;
-        if (pg && (!strncmp(pg + 1, "files", 5) || !strcmp(pg + 1, "askdelete"))) g_tab = TAB_FILES;
+        if (pg && (!strncmp(pg + 1, "files", 5) || !strcmp(pg + 1, "askdelete") || !strncmp(pg + 1, "hdask", 5))) g_tab = TAB_FILES;
         if (pg && !strncmp(pg + 1, "settings", 8)) g_tab = TAB_SETTINGS, menu_tabs_focus(true);
         if (pg && !strncmp(pg + 1, "settings", 8) && pg[9] == ':' && isdigit((unsigned char)pg[10])) g_tab_request_ext = atoi(pg + 10);
         if (pg && !strncmp(pg + 1, "setup", 5)) g_changing_folder = true;
@@ -4146,6 +4216,178 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                 if (!g_font_msg.empty())
                     text(dl, F_BODY, 14, rx + 26, ry + 58, C_SOFT, g_font_msg.c_str(), cw - 52);
 
+                {   // HD textures (hd_start above: zahd scaling the game's textures on the GPU into textures/hd)
+                    float hy = ry + 58 + 34;
+                    hy += text(dl, F_H2, 24, rx + 26, hy, C_TEXT, TR("HD Textures", "Texturas HD")).y + 10;
+                    char tool[1100];
+                    bool have_tool = hd_tool(tool, sizeof tool), have_game = file_exists(g_root + "/romfs.bin");
+                    bool run = hd_running();
+                    long done = 0, total = 0;
+                    double left_bytes = -1;
+                    bool prog = hd_progress(&done, &total, &left_bytes);
+                    char stext[300], why[400] = "";
+                    int scode = run ? -2 : hd_status(stext, sizeof stext);
+                    // (a finished pack this build can't use: made for another texture hash)
+                    bool usable = !is_dir("textures/hd") ||
+                                  hd_pack_check("textures/hd", "tex_hash_full", TEX_HASH_PACK_VERSION, why, sizeof why);
+                    if (scode == 6) usable = false;  // (zahd found a pack of another hash: Continue would only stop again)
+                    // (zahd's exit code this session, when it ended: a failure is one whatever the status file says)
+                    if (scode == 0 && g_hd_exit != -2 && g_hd_exit != 0)
+                        scode = 1, snprintf(stext, sizeof stext, "zahd ended with exit code %d (textures/hd.log)", g_hd_exit);
+                    bool ready = prog && done >= total && scode == 0 && usable;
+                    // (this run's rate, for the time left: from its first finished batch - not from its start, which
+                    // first counts the game's textures for a minute or two with the last run's numbers in the file)
+                    static double t0;
+                    static long d0, dfirst = -1;
+                    if (!run) t0 = 0, dfirst = -1;
+                    else if (prog && dfirst < 0) dfirst = done;
+                    else if (prog && t0 == 0 && done != dfirst) t0 = SDL_GetTicks() / 1000.0, d0 = done;
+                    char st[200];
+                    ImU32 sc_col = C_SOFT;
+                    if (!have_tool)
+                        snprintf(st, sizeof st, "%s", TR("Not in this build (zahd missing)", "Não incluído nesta versão (falta o zahd)"));
+                    else if (run && !prog)
+                        snprintf(st, sizeof st, "%s", TR("Starting: counting the game's textures...",
+                                                         "Começando: contando as texturas do jogo..."));
+                    else if (run) {
+                        double el = t0 > 0 ? SDL_GetTicks() / 1000.0 - t0 : 0, rate = el > 30 && done > d0 ? (done - d0) / el : 0;
+                        int left = rate > 0 ? (int)((total - done) / rate / 60) : -1;
+                        if (left >= 0)
+                            snprintf(st, sizeof st, TR("Creating: %ld / %ld (%d%%) · about %d h %02d min left",
+                                                       "Criando: %ld / %ld (%d%%) · cerca de %d h %02d min restantes"),
+                                     done, total, (int)(100 * done / total), left / 60, left % 60);
+                        else
+                            snprintf(st, sizeof st, TR("Creating: %ld / %ld (%d%%)", "Criando: %ld / %ld (%d%%)"), done,
+                                     total, (int)(100 * done / total));
+                        sc_col = C_TEAL;
+                    } else if (!usable)
+                        snprintf(st, sizeof st, "%s", TR("Made for another version: delete them and create them again",
+                                                         "Feitas para outra versão: apague e crie de novo")), sc_col = C_RED;
+                    else if (ready)
+                        snprintf(st, sizeof st, TR("Ready: %ld textures, all checked", "Prontas: %ld texturas, todas conferidas"),
+                                 total), sc_col = C_GREEN;
+                    else if (scode == 3)
+                        snprintf(st, sizeof st, TR("Incomplete: %ld textures couldn't be made (textures/hd.missing). Continue "
+                                                   "tries them again.",
+                                                   "Incompletas: %ld texturas não puderam ser feitas (textures/hd.missing). "
+                                                   "Continuar tenta de novo."), total - done), sc_col = C_RED;
+                    else if (scode == 4)
+                        snprintf(st, sizeof st, "%s", TR("Stopped: Real-ESRGAN or texconv made nothing (a Vulkan graphics card it "
+                                                         "can use? an antivirus?). See textures/hd.log.",
+                                                         "Parou: o Real-ESRGAN ou o texconv não fez nada (uma placa com Vulkan "
+                                                         "que ele possa usar? um antivírus?). Veja textures/hd.log.")), sc_col = C_RED;
+                    else if (scode == 5)
+                        snprintf(st, sizeof st, TR("Stopped: not enough disk space (%s)", "Parou: falta espaço em disco (%s)"),
+                                 stext), sc_col = C_RED;
+                    else if (scode == 6)
+                        snprintf(st, sizeof st, "%s", TR("Made for another version: delete them and create them again",
+                                                         "Feitas para outra versão: apague e crie de novo")), sc_col = C_RED;
+                    else if (scode > 0 || g_hd_exit > 0)
+                        snprintf(st, sizeof st, TR("Stopped by an error at %ld / %ld (see textures/hd.log)",
+                                                   "Parou por um erro em %ld / %ld (veja textures/hd.log)"),
+                                 done, total), sc_col = C_RED;
+                    else if (prog && done >= total)  // (no status: made before the check - Continue checks them)
+                        snprintf(st, sizeof st, "%s", TR("Made, not checked yet: Continue checks every texture",
+                                                         "Feitas, ainda não conferidas: Continuar confere cada textura"));
+                    else if (prog)
+                        snprintf(st, sizeof st, TR("Paused at %ld / %ld", "Pausado em %ld / %ld"), done, total);
+                    else
+                        snprintf(st, sizeof st, "%s", TR("Not created", "Não criadas"));
+                    hy += text(dl, F_LABEL, 15, rx + 26, hy, sc_col, st, cw - 52).y + 8;  // (wrapped: the errors are long)
+                    if (prog) {  // (the bar)
+                        float bw = cw - 52, f = total > 0 ? (float)done / total : 0;
+                        dl->AddRectFilled(P(rx + 26, hy), P(rx + 26 + bw, hy + 8), IM_COL32(255, 255, 255, 30), 4 * g_s);
+                        if (f > 0) dl->AddRectFilled(P(rx + 26, hy), P(rx + 26 + bw * fminf(f, 1), hy + 8), C_TEAL, 4 * g_s);
+                        hy += 18;
+                    }
+                    const char *hdesc = TR("Scales the game's textures to twice their size with Real-ESRGAN on your graphics card, "
+                                           "from your own game files. The whole game takes hours and ~30 GB (Violet on an RTX 4060: "
+                                           "~12 h); small textures go first. It pauses while you play and goes on when this screen "
+                                           "opens. Textures already made are used at the next start. Switch them in Settings > "
+                                           "Textures (F1 in game).",
+                                           "Amplia as texturas do jogo para o dobro do tamanho com o Real-ESRGAN na sua placa de "
+                                           "vídeo, a partir dos seus arquivos do jogo. O jogo inteiro leva horas e ~30 GB (Violet numa "
+                                           "RTX 4060: ~12 h); as texturas pequenas vêm primeiro. Pausa enquanto você joga e continua "
+                                           "quando esta tela abre. As texturas já feitas valem no próximo início. Troque em "
+                                           "Configurações > Texturas (F1 no jogo).");
+                    hy += text(dl, F_BODY, 14, rx + 26, hy, C_SOFT, hdesc, cw - 52).y + 14;
+                    float hbx = rx + 26;
+                    static bool shot_hd = getenv("LARECOMP_LAUNCHER_SHOT") && strstr(getenv("LARECOMP_LAUNCHER_SHOT"), ":hdask");
+                    if (!run) {
+                        const char *lbl = prog && done < total ? TR("Continue", "Continuar") : TR("Create HD textures", "Criar texturas HD");
+                        if (button("##hdmake", lbl, hbx, hy, 0, 44, BTN_PRIMARY, have_tool && have_game && !busy && !ready && usable,
+                                   IC_PLAY, F_LABEL, 15, false) || shot_hd)
+                            shot_hd = false, ImGui::OpenPopup("##hdmake_q");
+                    } else if (button("##hdstop", TR("Pause", "Pausar"), hbx, hy, 0, 44, BTN_SECONDARY))
+                        hd_stop(true);
+                    hbx += ImGui::GetItemRectSize().x / g_s + 10;
+                    if (button("##hddel", TR("Delete HD textures", "Apagar texturas HD"), hbx, hy, 0, 44, BTN_SECONDARY,
+                               (prog || is_dir("textures/hd")) && !busy, IC_TRASH))
+                        ImGui::OpenPopup("##hddel_q");
+                    if (begin_question("##hdmake_q", s)) {  // (before hours of work: what it takes, and what it changes)
+                        // (the disk: zahd's own figure once it has counted the game - the files still to write -, else
+                        // the whole game's as measured; its work files on top)
+                        double need = (left_bytes >= 0 ? left_bytes : 30e9) + 5e9, have = -1;
+                        std::error_code ec;  // (std::filesystem: every platform - fs is Windows-only above)
+                        std::filesystem::space_info sp = std::filesystem::space(std::filesystem::current_path(ec), ec);
+                        if (!ec) have = (double)sp.available;
+                        char q[700];
+                        snprintf(q, sizeof q,
+                                 TR("This takes hours: Violet took ~12 h on an RTX 4060 (slower cards take longer). It needs about "
+                                    "%.0f GB free on this drive%s. Small textures are made first; you can pause at any time.\n\n"
+                                    "It also turns on HD textures (Settings > Textures, F1 in game).",
+                                    "Isto leva horas: o Violet levou ~12 h numa RTX 4060 (placas mais lentas levam mais). Precisa "
+                                    "de cerca de %.0f GB livres neste disco%s. As texturas pequenas vêm primeiro; dá para pausar "
+                                    "a qualquer momento.\n\nTambém liga as texturas HD (Configurações > Texturas, F1 no jogo)."),
+                                 need / 1e9, have >= 0 ? (std::string(TR(" (now: ", " (agora: ")) +
+                                                          std::to_string((long)(have / 1e9)) + " GB)").c_str() : "");
+                        ImGui::PushTextWrapPos(0);
+                        ImGui::TextUnformatted(q);
+                        bool room = have < 0 || have >= need;
+                        if (!room) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(C_RED));
+                            ImGui::TextUnformatted(TR("Not enough free space on this drive.", "Não há espaço livre suficiente neste disco."));
+                            ImGui::PopStyleColor();
+                        }
+                        ImGui::PopTextWrapPos();
+                        ImGui::Dummy(ImVec2(0, 10 * s));
+                        ImGui::BeginDisabled(!room);
+                        if (ImGui::Button(TR("Start", "Começar"), ImVec2(220 * s, 44 * s))) {
+                            hd_start();
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::EndDisabled();
+                        ImGui::SameLine();
+                        ImGui::SetItemDefaultFocus();
+                        if (ImGui::Button(TR("Cancel", "Cancelar"), ImVec2(220 * s, 44 * s)) ||
+                            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+                            ImGui::CloseCurrentPopup();
+                        ImGui::EndPopup();
+                    }
+                    if (begin_question("##hddel_q", s)) {
+                        ImGui::PushTextWrapPos(0);
+                        ImGui::TextUnformatted(TR("Delete the HD textures? Making them again takes hours.",
+                                                  "Apagar as texturas HD? Fazê-las de novo leva horas."));
+                        ImGui::PopTextWrapPos();
+                        ImGui::Dummy(ImVec2(0, 10 * s));
+                        if (ImGui::Button(TR("Delete", "Apagar"), ImVec2(220 * s, 44 * s))) {
+                            hd_stop(true);
+                            plat_remove_tree("textures/hd");
+                            plat_remove_tree("textures/hd-work");
+                            remove("textures/hd.progress");
+                            remove("textures/hd.status");
+                            remove("textures/hd.missing");
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::SameLine();
+                        ImGui::SetItemDefaultFocus();
+                        if (ImGui::Button(TR("Cancel", "Cancelar"), ImVec2(220 * s, 44 * s)) ||
+                            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+                            ImGui::CloseCurrentPopup();
+                        ImGui::EndPopup();
+                    }
+                }
+
                 bar = {C_TEAL, TR("Game files and DLC are managed independently per title",
                                   "Arquivos do jogo e DLC são gerenciados de forma independente por título")};
                 if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
@@ -4670,6 +4912,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
     // play: hand the window to the game - fullscreen now, if that is the setting (the start screen always opens in a
     // window: ui_window_init and menu_apply_window_requests leave it windowed while g_start_screen is set)
     updater_shutdown();
+    hd_stop(false);  // (the HD textures' scaling would take the GPU from the game: on again when this screen opens)
     if (root && root_cap) snprintf(root, root_cap, "%s", g_root.c_str());
     settings_save();
     xbox_layout_before_play();

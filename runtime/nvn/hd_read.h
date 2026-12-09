@@ -6,6 +6,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifdef __cplusplus
+extern "C" {  // (the start screen, launcher.mm: hd_pack_check)
+#endif
 
 // ---- a .dds file's layout: BC7 / BC1 / BC3 (DX10 header, sRGB or not; or the legacy DXT1 / DXT5 codes), one 2D
 // image with its mip levels, as tools/za/hd_pack.py writes them
@@ -25,6 +28,12 @@ const char *hd_dds_why(int err);
 typedef struct { uint64_t *h; int n; char dir[48]; } HdSet;
 int hd_set_scan(HdSet *s, const char *dir);  // (s zeroed or scanned before: replaced) its count; 0: no folder / none
 bool hd_set_has(const HdSet *s, uint64_t h);
+
+// ---- a pack's manifest, <dir>/pack.txt (tools/za/hd_pack.py writes it first): its files are named by a texture hash,
+// and a pack made with another hash (or another version of it, tex_hash.h TEX_HASH_PACK_VERSION) would match nothing -
+// or the wrong textures. "hash <name> <version>" must be the runtime's. No pack.txt: a pack made before it, all of
+// them tex_hash_full version 1. true: usable; false: why (for the log and the start screen)
+bool hd_pack_check(const char *dir, const char *hash_name, int version, char *why, size_t why_len);
 
 // ---- the read-ahead queue
 enum { HDQ_QUEUED, HDQ_READING, HDQ_READ, HDQ_FAILED, HDQ_NO_ROOM };  // a request's state
@@ -75,3 +84,7 @@ bool hdq_ask(HdQueue *q, void *tex, uint64_t h, const char *path);
 void hdq_frame(HdQueue *q);               // between frames: the textures whose files are read get them, frame_max bytes at most
 void hdq_forget(HdQueue *q, void *tex);   // tex destroyed: dropped from the waits (render thread)
 void hdq_stop(HdQueue *q);                // the readers joined, every request freed (tests; shutdown)
+
+#ifdef __cplusplus
+}
+#endif

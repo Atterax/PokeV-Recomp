@@ -194,10 +194,28 @@ jobs:
                   "PokeV-Recomp/za-default.ini",
                   "PokeV-Recomp/lasgen/lasgen.exe",
                   "PokeV-Recomp/zaprompts/zaprompts.exe",
+                  "PokeV-Recomp/zahd/zahd.exe",
+                  "PokeV-Recomp/zahd/tools/realesrgan/realesrgan-ncnn-vulkan.exe",
                   "PokeV-Recomp/gamelib-src/gamelib_entry.c",
               ]
               for req in required:
                   assert req in names, f"Missing required ZIP entry: {req}"
+
+              # the HD pack maker's tools: the pinned official releases (tools/za/hdtools.sha256, dist.sh)
+              import hashlib
+              for line in Path("tools/za/hdtools.sha256").read_text().splitlines():
+                  digest, rel = line.split(None, 1)
+                  if rel.endswith(".zip"):
+                      continue
+                  entry = "PokeV-Recomp/zahd/tools/" + rel
+                  assert entry in names, f"Missing HD tool in ZIP: {entry}"
+                  got = hashlib.sha256(zf.read(entry)).hexdigest()
+                  assert got == digest, f"{entry}: SHA-256 {got}, pinned {digest} (tools/za/hdtools.sha256)"
+              for lic in ("PokeV-Recomp/zahd/COPYING-GPLv3.txt", "PokeV-Recomp/zahd/tools/realesrgan/LICENSE.txt",
+                          "PokeV-Recomp/zahd/tools/realesrgan/LICENSE-realesrgan-ncnn-vulkan.txt",
+                          "PokeV-Recomp/zahd/tools/realesrgan/LICENSE-ncnn.txt",
+                          "PokeV-Recomp/zahd/tools/texconv-LICENSE.txt"):
+                  assert lic in names, f"Missing licence in ZIP: {lic}"
 
               dlls = [n for n in names if n.startswith("PokeV-Recomp/") and n.lower().endswith(".dll")]
               assert len(dlls) > 0, "Expected bundled DLLs in PokeV-Recomp/"
@@ -214,6 +232,11 @@ jobs:
                   extract_dir = tmp_dir / "unpacked"
                   zf.extractall(extract_dir)
                   app_dir = extract_dir / "PokeV-Recomp"
+                  # the frozen HD pack maker starts: its bundled modules (numpy, Pillow, texture2ddecoder, trinity)
+                  # import and its arguments parse - a missing one is found here, not by a player hours into a pack
+                  r = subprocess.run([str(app_dir / "zahd" / "zahd.exe"), "--help"], capture_output=True, text=True,
+                                     timeout=120)
+                  assert r.returncode == 0 and "--progress" in r.stdout, f"zahd --help: exit {r.returncode}: {r.stdout}{r.stderr}"
                   exe = app_dir / "PokeV-Recomp.exe"
                   assert exe.is_file()
 
