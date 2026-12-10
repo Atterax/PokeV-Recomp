@@ -368,7 +368,7 @@ void rt_fatal_trace(void) {
     fprintf(stderr, "host backtrace (guest functions are f_<addr>):\n");
     plat_print_backtrace();
     {   // the Vulkan recorder's packets (#131: a driver crash on that thread names the Vulkan command it was recording)
-        char rt[1024];
+        char rt[2048];  // (16 of the longest handler names, the header and 64 argument bytes: ~900)
         if (rec_trace_format(rt, sizeof rt)) fprintf(stderr, "%s", rt);
     }
     bool trusted = false;

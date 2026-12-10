@@ -100,11 +100,25 @@ int main(void) {
     LACKS(out, "h24,");
     HAS(out, "(last: 47)");
 
+    // the longest report (the size rt_fatal_trace gives it: 2048): 16 packets of record.c's longest handler name, the
+    // running one with 64 argument bytes - whole, the running packet last
+    static const RecTraceName longest[] = {{1000, "CmdSetPrimitiveRestartEnable_run"}};
+    rec_trace_names(longest, 1);
+    for (int i = 0; i < 15; i++) packet(1000, ring, 0, NULL);
+    static char big[2048];
+    rec_trace_enter(1000, ring, 200);
+    size_t nb = rec_trace_format(big, sizeof big);
+    rec_trace_leave();
+    CHECK(nb + 1 < sizeof big, "the longest report needs %zu bytes", nb + 1);
+    HAS(big, "CmdSetPrimitiveRestartEnable_run (running)\n");
+    rec_trace_names(tab, 40);
+    for (int i = 1; i <= 40; i++) packet((uintptr_t)i, ring, 0, NULL);  // (back to h25..h40 for the checks below)
+
     // another thread crashing: one line about the recorder, no history
     pthread_t th;
     pthread_create(&th, NULL, other_thread, NULL);
     pthread_join(th, NULL);
-    HAS(out, "Vulkan recorder: not this thread; it had finished h40 (packet 47)");
+    HAS(out, "Vulkan recorder: not this thread; it had finished h40 (packet 103)");
     LACKS(out, "oldest first");
 
     // a small buffer: cut, terminated, the length what was written
@@ -140,7 +154,7 @@ int main(void) {
     int status = 0;
     waitpid(pid, &status, 0);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "fault child status %d", status);
-    HAS(fb, "running packet 48: h5");
+    HAS(fb, "running packet 104: h5");
     HAS(fb, "h40, h5 (running)\n");
 #else
     printf("(the controlled fault is not run on Windows: no fork; the formatting above is the same code)\n");
