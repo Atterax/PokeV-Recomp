@@ -1163,6 +1163,7 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  float F = 0.05 + 0.95 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);\n"
                 "  float t = 0.1, found = 0.0, dz;\n"
                 "  vec2 hit = uv, occ_q = uv;\n"
+                "  vec3 skyc = vec3(-1.0);\n"
                 "  float n_after = 0.0, n_hidden = 0.0, run = 0.0;\n"  // (steps since it first went behind something; of them, hidden)
                 // the mirror image (prm.y bit 8; prj.w its plane - water at another level goes on below): a point of the
                 // plane shows at its own uv there. The ripples: the ray's point at the distance the mirror shows, mirrored
@@ -1247,13 +1248,20 @@ static const char *builtin_src(const char *name, int *stage) {
                 // tree with water behind it. The sky the picture has at that height: the nearest drawn sky along the
                 // row, out to either side. A far mountain there stays as it was - the search would have hit it)
                 "      else if (dq > 0.0 && length(wpos(q, dq) - pc.cam.xyz) < length(P - pc.cam.xyz)) {\n"
-                "        float off = 0.004;\n"
-                "        for (int k = 0; k < 12 && found == 0.0; k++, off *= 1.5)\n"
-                "          for (int s = -1; s <= 1; s += 2) {\n"
-                "            vec2 qs = vec2(q.x + float(s) * off, q.y);\n"
-                "            if (qs.x < 0.0 || qs.x > 1.0 || depth_at(t1, qs) > 0.0 || !sky_drawn(qs)) continue;\n"
-                "            found = 1.0; hit = qs; break;\n"
+                // (the row's drawn sky, its mean over 48 places across the picture - the same places for every pixel, so the
+                // water under the crown is one smooth band: the nearest sky to either side came through a different gap in
+                // the leaves for each pixel, and speckled the sea in thin columns. No sky in that row: the next rows up)
+                "        float yr = q.y;\n"
+                "        for (int r = 0; r < 8 && found == 0.0 && yr >= 0.0; r++, yr -= 0.02 * float(r)) {\n"
+                "          vec3 sum = vec3(0.0);\n"
+                "          float cnt = 0.0;\n"
+                "          for (int i = 0; i < 48; i++) {\n"
+                "            vec2 qs = vec2((float(i) + 0.5) / 48.0, yr);\n"
+                "            if (depth_at(t1, qs) > 0.0 || !sky_drawn(qs)) continue;\n"
+                "            sum += textureLod(t2, qs, 0.0).rgb; cnt += 1.0;\n"
                 "          }\n"
+                "          if (cnt >= 3.0) { found = 1.0; skyc = sum / cnt; hit = vec2(0.5, yr); }\n"
+                "        }\n"
                 "      }\n"
                 "    }\n"
                 "  }\n"
@@ -1265,7 +1273,7 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  vec3 env = textureLod(t3, R, 0.0).rgb * pc.cam.w, avg = textureLod(t3, R, 16.0).rgb * pc.cam.w;\n"
                 "  env *= min(1.0, 3.0 * max(avg.r, max(avg.g, avg.b)) / max(max(env.r, max(env.g, env.b)), 1e-4));\n"
                 "  env = mix(env, textureLod(t2, occ_q, 0.0).rgb * 0.35, hidden);\n"
-                "  vec3 col = mir ? mcol : mix(mix(env, textureLod(t2, hit, 0.0).rgb, edge), mcol, mw);\n"
+                "  vec3 col = mir ? mcol : mix(mix(env, skyc.r >= 0.0 ? skyc : textureLod(t2, hit, 0.0).rgb, skyc.r >= 0.0 ? found : edge), mcol, mw);\n"
                 "  if (pc.prj.z != 0.0) { o = vec4(pc.prj.z > 1.5 ? env : col, 1.0); return; }\n"  // (2: the cube alone)
                 "  float a = clamp(F * pc.prm.x, 0.0, 1.0) * ws;\n"
                 "#ifdef WATER_DUAL\n"
