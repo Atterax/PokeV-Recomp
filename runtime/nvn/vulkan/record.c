@@ -51,6 +51,7 @@
 #include <time.h>
 
 #include "../../platform.h"
+#include "../../rec_trace.h"
 #include "../rqueue.h"
 
 // ================================================================== the ring
@@ -181,6 +182,7 @@ static void *run(void *arg) {
     (void)arg;
     plat_thread_perf_core(PLAT_PERF_RENDER);  // (Windows hybrid CPUs: the performance cores, as the render thread)
     rq_watch(NULL, 0);                        // (the hang dump knows this thread)
+    rec_trace_thread();                       // (a crash report on this thread lists its packets)
     uint64_t t = 0;
     for (;;) {
         uint64_t h = atomic_load_explicit(&head, memory_order_acquire);
@@ -219,7 +221,11 @@ static void *run(void *arg) {
         uint64_t t0 = prof ? NOW() : 0;
         while (t != h) {
             const PktHdr *p = (const PktHdr *)(ring + (t & (ring_cap - 1)));
-            if (p->fn && !atomic_load_explicit(&quitting, memory_order_relaxed)) p->fn(p + 1);  // (rec_quit: dropped)
+            if (p->fn && !atomic_load_explicit(&quitting, memory_order_relaxed)) {  // (rec_quit: dropped)
+                rec_trace_enter((uintptr_t)p->fn, p + 1, p->size - (uint32_t)sizeof *p);  // (a crash report names it: #131)
+                p->fn(p + 1);
+                rec_trace_leave();
+            }
             t += p->size;
             atomic_store_explicit(&tail, t, memory_order_release);
         }
@@ -232,6 +238,7 @@ static void *run(void *arg) {
 }
 
 static void stats_init(void);
+static void trace_names_register(void);  // (the end of this file)
 void rec_init(bool prof_on) {
     if (on >= 0) return;
     prof = prof_on;
@@ -251,7 +258,10 @@ void rec_init(bool prof_on) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 1 << 20);
+        trace_names_register();  // (before the thread runs its first packet)
+        rec_trace_ring(ring, ring ? cap : 0);
         if (!ring || pthread_create(&th, &attr, run, NULL) != 0) {
+            rec_trace_ring(NULL, 0);
             LOG("[vk] recorder thread: could not start (%s): Vulkan calls on the render thread\n", ring ? "thread" : "memory");
             free(ring);
             ring = NULL;
@@ -1211,3 +1221,62 @@ void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri) {
     commit();
     ENQ_END();
 }
+
+// ================================================================== crash reports
+// Every packet handler by name (rec_trace.h: a crash on this thread names the packet it was running and the 16 before;
+// the handlers are static, so the backtrace can't). tools/test_rec_trace.py checks that no handler is missing.
+#define TN(f) {(uintptr_t)f, #f}
+static const RecTraceName trace_names[] = {
+    TN(CmdBeginRendering_run),
+    TN(CmdBindDescriptorSets_run),
+    TN(CmdBindIndexBuffer_run),
+    TN(CmdBindPipeline_run),
+    TN(CmdBindVertexBuffers_run),
+    TN(CmdClearAttachments_run),
+    TN(CmdDispatch_run),
+    TN(CmdDrawIndexed_run),
+    TN(CmdDrawIndirect_run),
+    TN(CmdDraw_run),
+    TN(CmdEndRendering_run),
+    TN(CmdExecuteCommands_run),
+    TN(CmdPipelineBarrier2_run),
+    TN(CmdPushConstants_run),
+    TN(CmdResetQueryPool_run),
+    TN(CmdSetBlendConstants_run),
+    TN(CmdSetCullMode_run),
+    TN(CmdSetDepthBiasEnable_run),
+    TN(CmdSetDepthBias_run),
+    TN(CmdSetDepthCompareOp_run),
+    TN(CmdSetDepthTestEnable_run),
+    TN(CmdSetDepthWriteEnable_run),
+    TN(CmdSetFrontFace_run),
+    TN(CmdSetPrimitiveRestartEnable_run),
+    TN(CmdSetPrimitiveTopology_run),
+    TN(CmdSetScissor_run),
+    TN(CmdSetStencilCompareMask_run),
+    TN(CmdSetStencilOp_run),
+    TN(CmdSetStencilReference_run),
+    TN(CmdSetStencilTestEnable_run),
+    TN(CmdSetStencilWriteMask_run),
+    TN(CmdSetVertexInputEXT_run),
+    TN(CmdSetViewport_run),
+    TN(CmdWriteTimestamp2_run),
+    TN(alloc_set_run),
+    TN(begin_cb_run),
+    TN(blit_image_run),
+    TN(buffer_to_image_run),
+    TN(clear_color_run),
+    TN(clear_ds_run),
+    TN(copy_buffer_run),
+    TN(copy_image_run),
+    TN(end_cb_run),
+    TN(exec_wait_run),
+    TN(image_to_buffer_run),
+    TN(present_run),
+    TN(reset_pools_run),
+    TN(resolve_image_run),
+    TN(submit_run),
+    TN(update_sets_run),
+};
+#undef TN
+static void trace_names_register(void) { rec_trace_names(trace_names, (int)(sizeof trace_names / sizeof *trace_names)); }
