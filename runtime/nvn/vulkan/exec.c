@@ -2565,6 +2565,7 @@ static void glsl_override(ShaderInfo *si, uint64_t addr, const char *ext) {
 }
 
 static void gmem_window_get(uint64_t *lo, uint64_t *len);  // (the guest-heap import window, below)
+static void far_blur_find(ShaderInfo *si);  // (the distance blur's pass, below)
 // Translates both stages (false: failed, logged). Holds the translator for the whole program.
 static bool translate_program_now(Prog *p) {
     uint64_t wl, wn;
@@ -2580,6 +2581,7 @@ static bool translate_program_now(Prog *p) {
     }
     glsl_override(p->vi, p->code[0], "vert");
     if (p->code[1]) glsl_override(p->fi, p->code[1], "frag");
+    if (p->code[1]) far_blur_find(p->fi);
     if (ENV("LARECOMP_DUMP_GLSL")) {  // (debug) build/glsl/<code address>.{vert,frag}[.asm]: source and disassembly
         mkdir("build/glsl", 0755);
         for (int sg = 0; sg < 2; sg++) {
@@ -4652,6 +4654,45 @@ static VkSpan drv_dedupe(int stage, uint64_t size) {
 }
 
 // Constant buffer k of a stage (renderer.m bind_cbufs), copied into transient memory.
+// Scarlet / Violet: the field's distance blur (F1, Distance blur). The game's depth of field is mixed into the scene by
+// its post-processing pass (fs 7442358400 in 4.0.0): the scene, and a quarter-size blurred copy of it made in the middle
+// of the scene (7442231200), by a factor from the depth - a lens model, or a plain ramp: (|distance - cb3[92].x| -
+// cb3[92].y) / (cb3[92].z - cb3[92].y), 0 to 1. Out in the field that ramp is 0 to 5000 m: everything far gets softer
+// with distance, the hills 2-4 km away 40-80% blurred (it hid the far land's low detail on the Switch; with World detail
+// up it blurs what is now there - Kitakami's far hills, 2026-12-09). Battle and cutscene dialogue use the same pass
+// with a short ramp (Carmine's: in focus at 1 m, all blurred past 11 m) - left as they are: only a ramp of 1 km or more
+// is the distance blur. Its start and end go n times farther (-1: off) in a copy of that buffer made for this pass's
+// draw, so it changes at once. The pass is found by its translation (the buffer slots it reads).
+// LARECOMP_FAR_BLUR=<n> (-1 off) overrides the setting.
+static ShaderInfo *far_blur_si[4];
+static void far_blur_find(ShaderInfo *si) {
+    if (!si || !si->msl || !strstr(si->msl, "cb3[92][2]") || !strstr(si->msl, "cb3[93][3]") || !strstr(si->msl, "cb3[221][3]")) return;
+    for (int i = 0; i < 4; i++) {
+        if (far_blur_si[i] == si) return;
+        if (!far_blur_si[i]) { far_blur_si[i] = si; LOG("[world] distance blur: the post-processing pass found\n"); return; }
+    }
+}
+static int far_blur_mul(void) {
+    static int env = -2;
+    if (env == -2) { const char *e = getenv("LARECOMP_FAR_BLUR"); env = e ? atoi(e) : -3; }
+    int n = env != -3 ? env : g_settings.far_blur;
+    return n < 0 ? -1 : n < 1 ? 1 : n;
+}
+// (the copy, or a zero span: the game's buffer as it is)
+static VkSpan far_blur_copy(ShaderInfo *si, Range r, uint64_t size) {
+    int i = 0;
+    while (i < 4 && far_blur_si[i] != si) i++;
+    int n = i < 4 ? far_blur_mul() : 1;
+    if (n == 1 || size < 94 * 16 || size > 0x10000 || r.size < 94 * 16) return (VkSpan){0};
+    const float *g = (const float *)(uintptr_t)r.addr;
+    if (!(g[370] >= 1000.0f) || g[371] != 0.0f) return (VkSpan){0};  // (not the field's ramp, or the lens model mixed in)
+    static __thread float tmp[0x10000 / 4];
+    memcpy(tmp, g, size);
+    float f = n < 0 ? 1e6f : (float)n;
+    tmp[369] *= f, tmp[370] *= f;
+    return vk_transient_copy(tmp, size, 256);
+}
+
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
     TLS_LOCALS();
 #define st_cur() st_l_
@@ -4732,6 +4773,10 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     // and drops the shared copies).
     // (lazy heap chunks) pointers in it import their chunks: scanned once per shared copy (LARECOMP_VK_NO_SCAN_ONCE=1:
     // at every draw, as before)
+    if (stage == 1 && k == 3 && far_blur_si[0]) {
+        VkSpan fb = far_blur_copy(si, r, size);
+        if (fb.buf) return ubo_span(fb, size);
+    }
     static int scan_once = -1;
     if (scan_once < 0) scan_once = getenv("LARECOMP_VK_NO_SCAN_ONCE") == NULL;
     if (gc_lazy && si->uses_gmem && scan_once) return ubo_span(guest_copy_ex(r.addr, size, true), size);

@@ -873,6 +873,24 @@ static void tab_display(bool in_game) {
                           "lugares cheios (cerca de 1 ms por quadro numa praça cheia a 192 m). Muda na hora.")))
             g_settings.people_anim_distance = pv[pi];
     }
+    {   // how far the field's distance blur reaches (vulkan/exec.c far_blur_copy: its ramp, 0 to 5 km, times n; -1 off).
+        // Battle and cutscene depth of field (a short ramp) are left as they are.
+        static const int bv[] = {1, 2, 4, 8, -1};
+        const char *bs[] = {TR("Game's (full at 5 km)", "Do jogo (total a 5 km)"), TR("Full at 10 km", "Total a 10 km"),
+                            TR("Full at 20 km", "Total a 20 km"), TR("Full at 40 km", "Total a 40 km"), TR("Off", "Desligado")};
+        int bi = 0;
+        for (int i = 0; i < 5; i++) if (bv[i] == (g_settings.far_blur < 0 ? -1 : g_settings.far_blur < 1 ? 1 : g_settings.far_blur)) bi = i;
+        if (opt_choice(TR("Distance blur", "Desfoque à distância"), &bi, bs, 5, 0,
+                       TR("How much the game blurs the far field. It blurs everything outdoors more the farther it is, "
+                          "fully at 5 km, so hills a few km away look soft and smeared. Farther: sharper far hills, trees "
+                          "and buildings; Off: as sharp as they are drawn (the fog stays). Battle and cutscene depth of "
+                          "field stay as they are. No cost. Changes at once.",
+                          "Quanto o jogo desfoca o campo distante. Ele desfoca tudo ao ar livre mais quanto mais longe, "
+                          "totalmente a 5 km, então colinas a alguns km parecem suaves e borradas. Mais longe: colinas, "
+                          "árvores e prédios distantes mais nítidos; Desligado: tão nítidos quanto são desenhados (a "
+                          "névoa continua). O desfoque das batalhas e cenas continua igual. Sem custo. Muda na hora.")))
+            g_settings.far_blur = bv[bi];
+    }
     {   // World detail, as four settings (hle/npc_detail.c rt_sv_world_part; settings.c settings_world_sync): each part's
         // level. The game's memory is sized at start for the highest of them: one raised past that applies from the
         // next start (said under the rows), one lowered at once.
