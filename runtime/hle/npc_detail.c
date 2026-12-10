@@ -745,10 +745,75 @@ static void anim_pick(Cpu *c) {
     }
     c->x[0] = (uint64_t)lv;
 }
+// Trees, bushes and rocks' detailed meshes (World detail: trees, bushes, rocks - with exec.c's culling / LOD pass). An
+// instanced group's GPU pass picks each instance's level of detail by distance (times n there), but it can only draw
+// the meshes the CPU keeps loaded: the group asks for its levels from its distance to the camera - f_7002a641e0, through
+// a pointer, for the scene entities (vtable main+0x44a5d80) that hold Kitakami's (and other) field trees: level 0
+// within the entity's +0x7f4 (50 m), 1 within +0x7f8 (250-300 m), 2 within +0x7fc (500 m), else 3 - and the meshes of
+// the levels it no longer asks for go: the group's record then says "level 2 at least" (+0x140 / +0x179.., read into
+// the GPU record by f_7000b88fc0) and the GPU pass falls back to the simple model whatever its own distances. So in
+// Kitakami the setting did nothing: walking back 20 m, the cliff-top trees swapped to their simple model at the game's
+// distance at 1x and 4x alike (the user's report, 2026-12-09). The runtime takes the request over (hle_override) and
+// gives it the entity's distances times n (the game's kept per entity, put back at "Game's"; an entity whose values
+// changed since they were written is read as a new one); its code is checked first (a hash of its 0x2c0 bytes).
+// (The other requests, f_7000b87474 / f_700189c144, take the model LOD manager's factors: World detail: models.)
+// LARECOMP_TREES_LOD=0: the game's own.
+#define TREES_REQ      0x7002a641e0ull
+#define TREES_REQ_LEN  0x2c0
+#define TREES_REQ_HASH 0x4a15bf06aab9165bull   // FNV-1a 64 of its bytes (Pokémon Violet 4.0.0)
+#define TREES_VTABLE   0x44a5d80ull
+#define TREES_DIST     0x7f4                   // {level 0, 1, 2} far ends, metres
+typedef struct { uint64_t at; float game[3], wrote[3]; } TreesSeen;
+static TreesSeen trees_seen[8192];             // (open addressing by entity; stale ones are told by their values)
+static pthread_mutex_t trees_lk = PTHREAD_MUTEX_INITIALIZER;
+static void trees_req(Cpu *c) {
+    uint64_t e = gptr(c->x[0]) ? G64(c->x[0]) : 0;
+    if (e && gptr(e) && G64(e) == g_modules[0].base + TREES_VTABLE) {
+        int n = rt_sv_world_part("INSTANCED");
+        volatile float *d = (volatile float *)(uintptr_t)(e + TREES_DIST);
+        float cur[3] = {d[0], d[1], d[2]};
+        pthread_mutex_lock(&trees_lk);
+        uint32_t h = (uint32_t)((e >> 4) * 0x9E3779B1u) & 8191;
+        TreesSeen *s = NULL;
+        for (int i = 0; i < 64 && !s; i++, h = (h + 1) & 8191)
+            if (trees_seen[h].at == e || !trees_seen[h].at) s = &trees_seen[h];
+        if (!s) s = &trees_seen[h];  // (full around here: reuse)
+        if (s->at != e || memcmp(cur, s->wrote, sizeof cur)) {  // (new, or the game wrote them again: the game's)
+            if (cur[0] > 0 && cur[0] <= cur[1] && cur[1] <= cur[2] && cur[2] < 20000) {
+                s->at = e;
+                memcpy(s->game, cur, sizeof cur);
+                memcpy(s->wrote, cur, sizeof cur);
+            } else s = NULL;  // (not distances: left alone)
+        }
+        if (s) {
+            float w[3] = {s->game[0] * (float)n, s->game[1] * (float)n, s->game[2] * (float)n};
+            if (memcmp(w, s->wrote, sizeof w)) {
+                d[0] = w[0], d[1] = w[1], d[2] = w[2];
+                memcpy(s->wrote, w, sizeof w);
+            }
+        }
+        pthread_mutex_unlock(&trees_lk);
+    }
+    dispatch_lookup(TREES_REQ)(c);
+}
+static void trees_boot(Module *m) {
+    static bool registered;
+    if (registered || !m->base || TREES_REQ - 0x7000000000ull + TREES_REQ_LEN > m->text_off + m->text_size) return;
+    if (getenv("LARECOMP_TREES_LOD") && atoi(getenv("LARECOMP_TREES_LOD")) == 0) return;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)(m->base + (TREES_REQ - 0x7000000000ull));
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < TREES_REQ_LEN; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    if (h != TREES_REQ_HASH) { LOG("[world] trees' detailed meshes: not this build's code (%016llx) - the game's own\n", (unsigned long long)h); return; }
+    registered = true;
+    hle_override(TREES_REQ, trees_req, "trees_lod_request");
+    LOG("[world] trees' detailed meshes: kept loaded x%d farther\n", rt_sv_world_part("INSTANCED"));
+}
+
 // At boot (main.c, after dispatch_init): take the pick over when its code is the one this was written for.
 void rt_sv_anim_boot(void) {
     static bool registered;
     Module *m = &g_modules[0];
+    trees_boot(m);
     anim_ok = false;
     if (!registered && getenv("LARECOMP_PEOPLE_ANIM_LOG")) hle_override(PANIM_JOB, panim_job, "people_anim_job");
     if (!m->base || ANIM_PICK - 0x7000000000ull + 0xa4 > m->text_off + m->text_size) return;
