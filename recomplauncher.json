@@ -5,8 +5,9 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Your Pokémon Scarlet or Violet 4.0.0 copy (.nsp, .xci, or extracted folder with exefs and romfs).",
+      "label": "Your Pokémon Scarlet or Violet 4.0.0 copy (.nup, or .xci/.nsp with keys, or extracted folder with exefs and romfs).",
       "formats": [
+        { "type": "file", "extensions": ["nup"] },
         { "type": "folder" },
         { "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys", "title-keys"] }
       ],
@@ -14,10 +15,11 @@
     },
     {
       "id": "update",
-      "label": "Pokémon Violet 4.0.0 update (.nsp or .xci), if separate from the base game.",
+      "label": "Pokémon Violet 4.0.0 update (.nup, or .nsp/.xci with keys), if separate from the base game.",
       "role": "update",
       "optional": true,
       "formats": [
+        { "type": "file", "extensions": ["nup"] },
         { "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys", "title-keys"] }
       ]
     },
