@@ -314,6 +314,7 @@ jobs:
               tools/test_net_services.py
               tools/test_nextendo_bcat.py
               tools/test_sv_indoor_camera.py
+              tools/test_sv_move_arrival.py
               tools/test_sv_timeline.py
             )
           fi
