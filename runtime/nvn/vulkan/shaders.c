@@ -1238,7 +1238,24 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  float hidden = found == 0.0 && n_after > 0.0 ? smoothstep(0.5, 0.9, n_hidden / n_after) : 0.0;\n"
                 "  if (found == 0.0 && hidden < 0.5 && !mir) {\n"  // (nothing hit: the sky, where the far end of the ray is on screen and is sky)
                 "    vec2 q = to_uv(vp, P + R * 5000.0, dz);\n"
-                "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0))) && depth_at(t1, q) <= 0.0 && sky_drawn(q)) { found = 1.0; hit = q; }\n"
+                "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0)))) {\n"
+                "      float dq = depth_at(t1, q);\n"
+                "      if (dq <= 0.0 && sky_drawn(q)) { found = 1.0; hit = q; }\n"
+                // (the sky there hidden on screen by something nearer than the water - a palm's leaves, a bush by the
+                // shore: it doesn't hide the sky from the water, the ray goes up far behind it. The cube instead showed
+                // the leaves' outline down the sea at night, its colour not the drawn sky's - pink columns under every
+                // tree with water behind it. The sky the picture has at that height: the nearest drawn sky along the
+                // row, out to either side. A far mountain there stays as it was - the search would have hit it)
+                "      else if (dq > 0.0 && length(wpos(q, dq) - pc.cam.xyz) < length(P - pc.cam.xyz)) {\n"
+                "        float off = 0.004;\n"
+                "        for (int k = 0; k < 12 && found == 0.0; k++, off *= 1.5)\n"
+                "          for (int s = -1; s <= 1; s += 2) {\n"
+                "            vec2 qs = vec2(q.x + float(s) * off, q.y);\n"
+                "            if (qs.x < 0.0 || qs.x > 1.0 || depth_at(t1, qs) > 0.0 || !sky_drawn(qs)) continue;\n"
+                "            found = 1.0; hit = qs; break;\n"
+                "          }\n"
+                "      }\n"
+                "    }\n"
                 "  }\n"
                 "  vec2 e = min(hit, 1.0 - hit);\n"
                 "  float edge = found * clamp(min(e.x, e.y) * 12.0, 0.0, 1.0);\n"
