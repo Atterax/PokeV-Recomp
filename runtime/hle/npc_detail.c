@@ -745,6 +745,46 @@ static void anim_pick(Cpu *c) {
     }
     c->x[0] = (uint64_t)lv;
 }
+// Cutscenes drew their 3D scene at 65% of the resolution (a 1920x1080 image: 1248x702 of it, then scaled up - the
+// first cutscene, Nemona and the director's close-ups looked soft, DLAA or not; the user's report, 2026-12-10). The game
+// sets its render settings as named parameters ("3DBufferWidthScale" / "3DBufferHeightScale": f_70027b47f8 and others,
+// through the parameter group's setter f_7002635264, called through its vtable), its cutscenes with 0.65 - the
+// Switch's GPU budget, not a look. The runtime takes the setter over (hle_override) and those two never go below 1:
+// the scene at the full resolution. Its code is checked first (a hash of its 0x54 bytes). LARECOMP_SCENE_SCALE=0: the
+// game's own.
+#define PARAM_SET      0x7002635264ull
+#define PARAM_SET_LEN  0x54
+#define PARAM_SET_HASH 0x2ee0795e3b4050c6ull   // FNV-1a 64 of its bytes (Pokémon Violet 4.0.0)
+#define PARAM_3D_W     0x4aa9ba3dccea94eaull   // ("3DBufferWidthScale")
+#define PARAM_3D_H     0x66e7a756352d0d9full   // ("3DBufferHeightScale")
+static void scene_scale_set(Cpu *c) {  // (x0 the group, x1 the parameter's name - its hash first -, s0 the value)
+    uint64_t name = gptr(c->x[1]) ? G64(c->x[1]) : 0;
+    if (name == PARAM_3D_W || name == PARAM_3D_H) {
+        float v;
+        uint32_t bits = (uint32_t)c->v[0];
+        memcpy(&v, &bits, 4);
+        if (v > 0 && v < 1) {
+            static int nl;
+            if (nl++ < 4) LOG("[world] 3D scene scale %.2f asked for (%s): full resolution\n", v, name == PARAM_3D_W ? "width" : "height");
+            v = 1.0f;
+            memcpy(&bits, &v, 4);
+            c->v[0] = bits;
+        }
+    }
+    dispatch_lookup(PARAM_SET)(c);
+}
+static void scene_scale_boot(Module *m) {
+    static bool registered;
+    if (registered || !m->base || PARAM_SET - 0x7000000000ull + PARAM_SET_LEN > m->text_off + m->text_size) return;
+    if (getenv("LARECOMP_SCENE_SCALE") && atoi(getenv("LARECOMP_SCENE_SCALE")) == 0) return;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)(m->base + (PARAM_SET - 0x7000000000ull));
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < PARAM_SET_LEN; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    if (h != PARAM_SET_HASH) { LOG("[world] 3D scene scale: not this build's code (%016llx) - the game's own\n", (unsigned long long)h); return; }
+    registered = true;
+    hle_override(PARAM_SET, scene_scale_set, "param_set_float");
+    LOG("[world] 3D scene scale: never below 1 (cutscenes at the full resolution)\n");
+}
 // Trees, bushes and rocks' detailed meshes (World detail: trees, bushes, rocks - with exec.c's culling / LOD pass). An
 // instanced group's GPU pass picks each instance's level of detail by distance (times n there), but it can only draw
 // the meshes the CPU keeps loaded: the group asks for its levels from its distance to the camera - f_7002a641e0, through
@@ -813,6 +853,7 @@ static void trees_boot(Module *m) {
 void rt_sv_anim_boot(void) {
     static bool registered;
     Module *m = &g_modules[0];
+    scene_scale_boot(m);
     trees_boot(m);
     anim_ok = false;
     if (!registered && getenv("LARECOMP_PEOPLE_ANIM_LOG")) hle_override(PANIM_JOB, panim_job, "people_anim_job");
