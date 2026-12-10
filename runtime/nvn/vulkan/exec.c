@@ -10216,10 +10216,10 @@ static VkPipeline post_pipeline_kind(const char *fs, int kind, VkFormat dsfmt, V
     for (int i = 0; i < 32; i++)
         if (cache[i].p && cache[i].fs == fs && cache[i].kind == kind && cache[i].f == dsfmt && cache[i].cf == cfmt) return cache[i].p;
     if (!post_layout) {
-        VkDescriptorSetLayoutBinding b[6];
-        for (uint32_t i = 0; i < 6; i++)
+        VkDescriptorSetLayoutBinding b[7];  // (7: the water's - the others bind fewer)
+        for (uint32_t i = 0; i < 7; i++)
             b[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
-        VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 6, .pBindings = b};
+        VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 7, .pBindings = b};
         VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &post_set_layout));
         VkPushConstantRange r = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};  // (32 bytes but for GTAO's camera: 128)
         VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
@@ -11034,7 +11034,7 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
 }
 // sten / kind (g_vk.smaa_stencil): kind 1 clears sten and writes 1 where the pass draws, kind 2 draws only there
 static const float *post_pc_big;  // (GTAO) 32 floats pushed instead of pc's 8
-static bool post_mips_last;  // (water) input 3 sampled with its mip levels (the others: level 0 only)
+static bool post_mips_last;  // (water) inputs 3 and 6 sampled with their mip levels (the others: level 0 only)
 static bool post_nearest_first;  // (SSPR's hash) input 0 can't be filtered: its format is an integer one
 static VkSampler post_mip_sampler(void) {
     static VkSampler s;
@@ -11074,10 +11074,10 @@ static void post_pass_ex(VkCommandBuffer cb, const char *fs, const VkImageView *
     }
     rec_CmdBeginRendering(cb, &ri);
     VkDescriptorSet ds = vk_alloc_set(post_set_layout);
-    VkDescriptorImageInfo ii[6];  // (up to 6 inputs: the water's reflections take 6)
-    VkWriteDescriptorSet w[6];
+    VkDescriptorImageInfo ii[7];  // (up to 7 inputs: the water's reflections take 7)
+    VkWriteDescriptorSet w[7];
     for (int i = 0; i < n; i++) {
-        ii[i] = (VkDescriptorImageInfo){post_mips_last && i == 3 ? post_mip_sampler() : vk_default_sampler(i != 5 && !(post_nearest_first && i == 0)), srcs[i],
+        ii[i] = (VkDescriptorImageInfo){post_mips_last && (i == 3 || i == 6) ? post_mip_sampler() : vk_default_sampler(i != 5 && !(post_nearest_first && i == 0)), srcs[i],
                                         VK_IMAGE_LAYOUT_GENERAL};
         w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = (uint32_t)i,
                                       .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -11630,6 +11630,49 @@ static void water_sky_probe(VkImageView dnow, VkImageView dpre, VkImageView cpre
     wsky.seq[s] = vk_pending_seq();
 }
 
+// The water's hidden sky: where a mirror ray's far end is the sky but something nearer than the water hides it on
+// screen (a palm, a lemon tree's trunk and crown, a bush by the shore), water_ssr.frag takes the sky around it from this
+// image - the drawn sky at 1/8 size (water_skyfill.frag: the mean of each 8 x 8 pixels' sky, times their share of sky),
+// and its smaller levels by linear blits: the means over ever wider areas, the holes left by what hides the sky filled
+// from around them. (The reflection cube there before: pink at night, the leaves' outline in columns down the sea)
+static VkImageView water_skyfill(VkImageView dpre, VkImageView cpre, uint32_t w, uint32_t h, float *pc) {
+    static TexBackend img;
+    uint32_t fw = (w + 7) / 8, fh = (h + 7) / 8, levels = 1;
+    while ((fw >> levels) || (fh >> levels)) levels++;
+    if (img.image && (img.width != fw || img.height != fh)) {
+        vk_views_forget(&img);  // (a new size: the old one freed once the frames using it are done)
+        vk_defer_image(img.image, img.mem);
+        img.image = VK_NULL_HANDLE, img.mem = VK_NULL_HANDLE;
+    }
+    if (!img.image) {
+        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                .extent = {fw, fh, 1}, .mipLevels = levels, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                                         | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        if (vmaCreateImage(g_vk.vma, &ci, &ai, &img.image, &img.mem, NULL) != VK_SUCCESS) { img.image = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+        img.format = VK_FORMAT_R16G16B16A16_SFLOAT; img.width = fw; img.height = fh; img.depth = img.layers = 1; img.levels = levels;
+        img.samples = 1; img.aspect = VK_IMAGE_ASPECT_COLOR_BIT; img.base_type = VK_IMAGE_VIEW_TYPE_2D;
+        vk_image_init_layout(vk_cmd(), img.image, img.aspect);
+    }
+    post_pc_big = pc;
+    VkImageView in[3] = {dpre, dpre, cpre};
+    post_pass_ex(vk_cmd(), "water_skyfill.frag", in, 3, &img, NULL, false, NULL, 0);
+    VkCommandBuffer cb = vk_cmd();
+    for (uint32_t lv = 1; lv < levels; lv++) {
+        vk_full_barrier(cb);
+        VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv - 1, 0, 1},
+                          .srcOffsets = {{0, 0, 0}, {(int32_t)(fw >> (lv - 1) ? fw >> (lv - 1) : 1), (int32_t)(fh >> (lv - 1) ? fh >> (lv - 1) : 1), 1}},
+                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, 0, 1},
+                          .dstOffsets = {{0, 0, 0}, {(int32_t)(fw >> lv ? fw >> lv : 1), (int32_t)(fh >> lv ? fh >> lv : 1), 1}}};
+        rec_CmdBlitImage(cb, img.image, VK_IMAGE_LAYOUT_GENERAL, img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
+    }
+    vk_full_barrier(cb);
+    static const VkComponentMapping id = {0};
+    return vk_image_view(&img, VK_IMAGE_VIEW_TYPE_2D, img.format, 0, levels, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+}
+
 static bool planar_inputs(VkImageView *lit, VkImageView *depth, float *y);  // (planar water reflections: below)
 static bool sspr_run(VkImageView dpre, VkImageView cpre, const float *wpc, VkImageView *out, float *y);  // (and SSPR)
 static void water_apply_pending(void) {
@@ -11662,12 +11705,14 @@ static void water_apply_pending(void) {
     pc[30] = gtao_env("LARECOMP_WATER_DEBUG", 0);
     post_pc_big = pc;
     // (inputs 4, 5: the mirror image and its depth - planar_inputs -, or stand-ins the shader doesn't read: bit 8 off)
-    VkImageView in[6] = {dnow, dpre, cpre, probe, cpre, dnow};
+    VkImageView in[7] = {dnow, dpre, cpre, probe, cpre, dnow, VK_NULL_HANDLE};
     if (planar_inputs(&in[4], &in[5], &pc[31])) pc[21] += 8;
     else if (sspr_run(dpre, cpre, pc, &in[4], &pc[31])) pc[21] += 16;
+    if (!(in[6] = water_skyfill(dpre, cpre, tb->width, tb->height, pc))) return;
+    post_pc_big = pc;
     post_mips_last = true;  // (the cube: its smaller levels for the blur and the cap)
     // (kind 6: dual-source - the game's water x a per-channel transmittance, plus reflection and light; 5: alpha)
-    post_pass_ex(vk_cmd(), extras ? "water_ssr2.frag" : "water_ssr.frag", in, 6, tb, NULL, false, NULL,
+    post_pass_ex(vk_cmd(), extras ? "water_ssr2.frag" : "water_ssr.frag", in, 7, tb, NULL, false, NULL,
                  pc[30] != 0 ? 0 : extras ? 6 : 5);
     post_pc_big = NULL, post_mips_last = false;
     static int nlog;
