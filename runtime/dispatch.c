@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "rec_trace.h"
 #include "diag.h"
 #include "gamelib.h"
 #include "hle.h"
@@ -366,6 +367,10 @@ const struct DiagEnv *rt_diag_env(void) {
 void rt_fatal_trace(void) {
     fprintf(stderr, "host backtrace (guest functions are f_<addr>):\n");
     plat_print_backtrace();
+    {   // the Vulkan recorder's packets (#131: a driver crash on that thread names the Vulkan command it was recording)
+        char rt[2048];  // (16 of the longest handler names, the header and 64 argument bytes: ~900)
+        if (rec_trace_format(rt, sizeof rt)) fprintf(stderr, "%s", rt);
+    }
     bool trusted = false;
     Cpu *c = kernel_diag_cpu(&trusted);  // (the fiber's Cpu when the thread is on a fiber: runtime/hle/fiber.c)
     if (c && !trusted) {

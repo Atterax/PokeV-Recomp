@@ -274,6 +274,7 @@ jobs:
             tools/test_data_move.py
             tools/test_delete_guard.py
             tools/test_diag.py
+            tools/test_rec_trace.py
             tools/test_dynres.py
             tools/test_fence_sequence.py
             tools/test_field_regions.py
