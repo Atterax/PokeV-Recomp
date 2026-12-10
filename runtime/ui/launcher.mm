@@ -361,8 +361,8 @@ static const char *fail_head(int k, bool pt) {
 static const char *fail_hint(int k, bool pt) {
     static const char *const en[] = {
         "",
-        "Choose the folder with your Pok\xc3\xa9mon Violet extracted (exefs and romfs folders), or with your "
-        "dump (.xci / .nsp) and your prod.keys.",
+        "Choose the folder with your Pok\xc3\xa9mon Violet as a .nup (no keys needed), extracted (exefs and romfs "
+        "folders), or as your dump (.xci / .nsp) with your prod.keys.",
         "Pok\xc3\xa9mon Violet's base game isn't among those files. Choose the folder with your own dump.",
         "Make sure there's about 12 GB free and try again.",
         "PokeV-Recomp runs version 4.0.0 of the game (base game + update v786432).",
@@ -373,8 +373,8 @@ static const char *fail_hint(int k, bool pt) {
         "The full reason is in lasrecomp.log next to the program."};
     static const char *const ptb[] = {
         "",
-        "Escolha a pasta com o seu Pokémon Violet extraído (pastas exefs e romfs), ou com o seu dump (.xci / .nsp) "
-        "e o seu prod.keys.",
+        "Escolha a pasta com o seu Pokémon Violet em .nup (sem precisar de keys), extraído (pastas exefs e romfs), ou "
+        "com o seu dump (.xci / .nsp) e o seu prod.keys.",
         "O jogo base de Pokémon Violet não está entre esses arquivos. Escolha a pasta com o seu próprio dump.",
         "Veja se há uns 12 GB livres e tente de novo.",
         "O PokeV-Recomp roda a versão 4.0.0 do jogo (jogo base + atualização v786432).",
@@ -411,7 +411,8 @@ static void find_game(const std::string &dir, int depth, std::string &exefs, std
         if (n[0] == '.') continue;
         std::string ext = n.size() > 4 ? n.substr(n.size() - 4) : "";
         for (auto &ch : ext) ch = (char)tolower((unsigned char)ch);
-        if (ext == ".xci" || ext == ".nsp" || ext == ".nca" || ext == ".nsz" || ext == ".xcz") unusable = true;
+        if (ext == ".xci" || ext == ".nsp" || ext == ".nca" || ext == ".nsz" || ext == ".xcz" || ext == ".nup")
+            unusable = true;
         if (n != "region_common" && n != "arc" && is_dir(dir + "/" + n)) sub.push_back(dir + "/" + n);
     }
     closedir(d);
@@ -435,7 +436,20 @@ static std::string build_id_detail(const std::string &main_path) {
 }
 
 // ------------------------------------------------------------------ Z-A: the player's packages -> game files
-// Game packages (.xci / .nsp) in the picked folder or a few levels below it
+// A .nup package (github.com/a55uka/nup): the player's own dump unencrypted - base game, update and DLC in one file -
+// so zaimport --nup reads it without prod.keys or title.keys (tools/zaimport/NupPackage.cs)
+static bool is_nup(const std::string &p) {
+    std::string ext = p.size() > 4 ? p.substr(p.size() - 4) : "";
+    for (auto &ch : ext) ch = (char)tolower((unsigned char)ch);
+    return ext == ".nup";
+}
+static std::vector<std::string> only_nups(const std::vector<std::string> &pkgs, bool nup = true) {
+    std::vector<std::string> out;
+    for (auto &p : pkgs) if (is_nup(p) == nup) out.push_back(p);
+    return out;
+}
+
+// Game packages (.xci / .nsp / .nup) in the picked folder or a few levels below it
 // (compressed: .nsz / .xcz seen - NSZ's compressed packages, not readable here)
 static void find_packages(const std::string &dir, int depth, std::vector<std::string> &out, int &compressed) {
     if (depth > 3) return;
@@ -448,7 +462,7 @@ static void find_packages(const std::string &dir, int depth, std::vector<std::st
         std::string ext = n.size() > 4 ? n.substr(n.size() - 4) : "";
         for (auto &ch : ext) ch = (char)tolower((unsigned char)ch);
         if (is_dir(dir + "/" + n)) sub.push_back(dir + "/" + n);
-        else if (ext == ".xci" || ext == ".nsp") out.push_back(dir + "/" + n);
+        else if (ext == ".xci" || ext == ".nsp" || ext == ".nup") out.push_back(dir + "/" + n);
         else if (ext == ".nsz" || ext == ".xcz") compressed++;
     }
     closedir(d);
@@ -561,9 +575,11 @@ static std::atomic<unsigned long long> g_done, g_total;  // (progress: below)
 static bool g_import_mode;                               // Z-A packages: the bar is the import, then the build
 
 // zaimport (tools/zaimport, shipped as zaimport/zaimport.exe) writes <root>/exefs, romfs.bin, aoc/; its progress
-// lines ("progress <done> <total>") go to the bar, its last line is the reason when it fails
+// lines ("progress <done> <total>") go to the bar, its last line is the reason when it fails. Only .nup packages:
+// --nup, and no keys (they're never read for those)
 static bool import_packages(const std::vector<std::string> &pkgs, const std::string &keys, const std::string &title_keys,
                             std::string &err, bool aoc_only = false) {
+    bool nup = !pkgs.empty() && only_nups(pkgs).size() == pkgs.size();
     char tool[1100];
     if (!rt_resource("zaimport/zaimport" PLAT_EXE_SUFFIX, "build/zaimport/zaimport" PLAT_EXE_SUFFIX,
                      tool, sizeof tool)) {
@@ -572,9 +588,10 @@ static bool import_packages(const std::vector<std::string> &pkgs, const std::str
     }
     std::string log = g_root + "/import.log";
     std::vector<const char *> argv = {tool};
+    if (nup) argv.push_back("--nup");
     if (aoc_only) argv.push_back("--aoc-only");
-    if (!title_keys.empty()) argv.push_back("--title-keys"), argv.push_back(title_keys.c_str());
-    argv.push_back(keys.c_str());
+    if (!nup && !title_keys.empty()) argv.push_back("--title-keys"), argv.push_back(title_keys.c_str());
+    if (!nup) argv.push_back(keys.c_str());
     argv.push_back(g_root.c_str());
     for (auto &p : pkgs) argv.push_back(p.c_str());
     argv.push_back(NULL);
@@ -924,24 +941,30 @@ static void *extract_thread(void *) {
     }
     set_job("Looking for the game files...");
     find_game(src, 0, exefs, romfs, unusable);
+    if (!is_dir(src) && is_nup(src)) unusable = true;  // (a .nup dropped on the window: that file)
     if ((exefs.empty() || romfs.empty()) && unusable) {  // packages: Pokémon Legends Z-A's (zaimport reads them)
         int compressed = 0;
-        find_packages(src, 0, pkgs, compressed);
+        if (is_dir(src)) find_packages(src, 0, pkgs, compressed);
+        else pkgs.push_back(src);
         if (pkgs.empty() && compressed) {
             set_failure(FAIL_UNUSABLE, TR("Your dump is compressed (.nsz / .xcz): decompress it to .nsp / .xci with "
                                           "NSZ first.", "O seu dump está comprimido (.nsz / .xcz): descomprima para .nsp / "
                                           ".xci com o NSZ antes."));
             goto done;
         }
-        std::string bad, keys = find_keys(src, &bad), err;
-        if (keys.empty()) {
+        // a .nup there: the game from it (and any other .nup beside it: an update's), no keys; an .xci / .nsp in the
+        // same folder isn't used
+        std::vector<std::string> nups = only_nups(pkgs);
+        if (!nups.empty()) pkgs = nups;
+        std::string bad, keys = nups.empty() ? find_keys(src, &bad) : "", err;
+        if (nups.empty() && keys.empty()) {
             set_failure(FAIL_KEYS, bad.empty() ? "" : "\"" + bad + TR("\" isn't a prod.keys: it has no header_key line.",
                                                                        "\" não é um prod.keys: não tem a linha header_key."));
             goto done;
         }
-        std::string title_keys = find_title_keys(src, keys);
-        fprintf(stderr, "[launcher] %zu package(s), keys %s, title keys %s\n", pkgs.size(), keys.c_str(),
-                title_keys.empty() ? "-" : title_keys.c_str());
+        std::string title_keys = keys.empty() ? "" : find_title_keys(src, keys);
+        fprintf(stderr, "[launcher] %zu package(s)%s, keys %s, title keys %s\n", pkgs.size(), nups.empty() ? "" : " (.nup)",
+                keys.empty() ? "-" : keys.c_str(), title_keys.empty() ? "-" : title_keys.c_str());
         rt_remove_game_files(g_root.c_str());
         ensure_dir_for_root(g_root);
         g_import_mode = true;
@@ -2866,7 +2889,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                 else if (g_tab == TAB_SAVES) { pthread_mutex_lock(&g_lock); g_save_pick = path; pthread_mutex_unlock(&g_lock); }
                 else if (g_tab == TAB_PLAY && !busy && (!status.empty() || g_changing_folder)) {
                     pthread_mutex_lock(&g_lock);
-                    g_src = is_dir(path) ? path : path.substr(0, path.find_last_of("/\\"));
+                    g_src = is_dir(path) || is_nup(path) ? path : path.substr(0, path.find_last_of("/\\"));
                     pthread_mutex_unlock(&g_lock);
                 }
                 continue;
@@ -3167,17 +3190,23 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                              "Esta versão do PokeV-Recomp compila o código do jogo de um jeito um pouco diferente. Os seus "
                              "arquivos do jogo já estão aqui: só o código é compilado de novo (alguns minutos).")
                         : TR("Choose the folder with your own copy of Pokémon Violet or Scarlet, either way:\n"
+                             "· a .nup (one file with the game, its update and DLC, made with the NUP tool): no keys "
+                             "needed;\n"
                              "· the game extracted (exefs and romfs folders, as an emulator or your Switch extracts them): "
                              "no keys needed;\n"
                              "· or your dump: the base game (.xci or .nsp), optionally the update and the DLC (.nsp), and "
                              "the prod.keys from your Switch.\n"
-                             "You can also drop the folder on this window. The game isn't included with PokeV-Recomp.",
+                             "You can also drop the folder (or the .nup) on this window. The game isn't included with "
+                             "PokeV-Recomp.",
                              "Escolha a pasta com a sua própria cópia de Pokémon Violet ou Scarlet, de um destes jeitos:\n"
+                             "· um .nup (um arquivo com o jogo, a atualização e a DLC, feito com a ferramenta NUP): sem "
+                             "precisar de keys;\n"
                              "· o jogo extraído (pastas exefs e romfs, como um emulador ou o seu Switch extraem): sem "
                              "precisar de keys;\n"
                              "· ou o seu dump: o jogo base (.xci ou .nsp), se quiser a atualização e a DLC (.nsp), e o "
                              "prod.keys do seu Switch.\n"
-                             "Também dá para arrastar a pasta para esta janela. O jogo não vem com o PokeV-Recomp.");
+                             "Também dá para arrastar a pasta (ou o .nup) para esta janela. O jogo não vem com o "
+                             "PokeV-Recomp.");
                     float ty = 196 + text(dl, F_BODY, 16, x, 196, C_SOFT, what, w).y + 22;
                     if (!rebuild) {
                         panel(dl, x, ty, w, 64, C_PANEL);
@@ -5033,12 +5062,51 @@ static bool import_aoc_packages(const std::vector<std::string> &dlcs, const char
                                 const char *game_path) {
     std::string search_dir = !dlcs.empty() ? parent_dir_or_dot(dlcs[0])
                                            : (game_path && *game_path ? parent_dir_or_dot(game_path) : ".");
+    std::vector<std::string> nups = only_nups(dlcs), rest = only_nups(dlcs, false);  // (.nup DLC: no keys)
     std::string keys, tkeys, err;
-    if (!resolve_prep_keys(search_dir, keys_path, title_keys_path, keys, tkeys)) return false;
+    if (!rest.empty() && !resolve_prep_keys(search_dir, keys_path, title_keys_path, keys, tkeys)) return false;
     ensure_dir_for_root(g_root);
-    if (!import_packages(dlcs, keys, tkeys, err, true)) {
-        fprintf(stderr, "%s\n", err.empty() ? "Failed to import DLC packages." : err.c_str());
+    for (auto *set : {&nups, &rest}) {
+        if (!set->empty() && !import_packages(*set, keys, tkeys, err, true)) {
+            fprintf(stderr, "%s\n", err.empty() ? "Failed to import DLC packages." : err.c_str());
+            return false;
+        }
+    }
+    write_dlc_stamp(g_root, dlcs);
+    return true;
+}
+
+// A .nup game: the base game, its update and its DLC read from it by zaimport --nup, without keys, plus an update or
+// DLC picked apart as a .nup. An .nsp / .xci update can't go over it (zaimport applies those to the base game's
+// encrypted NCA, which a .nup doesn't have); DLC picked as .nsp / .xci are imported after it, with the keys.
+static bool prepare_from_nup(const std::vector<std::string> &nups, const char *update_path,
+                             const std::vector<std::string> &dlcs, const char *keys_path, const char *title_keys_path) {
+    std::vector<std::string> pkgs = nups, other_dlcs = only_nups(dlcs, false);
+    if (update_path && *update_path) {
+        if (!is_nup(update_path)) {
+            printf("wrong-input update An .nsp / .xci update can't be applied to a .nup game. Put the update in your "
+                   ".nup (the NUP tool packs the base game, its update and DLC into one file), or choose the update as "
+                   "a .nup.\n");
+            fflush(stdout);
+            return false;
+        }
+        pkgs.push_back(update_path);
+    }
+    for (const auto &d : only_nups(dlcs))
+        if (std::find(pkgs.begin(), pkgs.end(), d) == pkgs.end()) pkgs.push_back(d);
+    rt_remove_game_files(g_root.c_str());
+    ensure_dir_for_root(g_root);
+    printf("progress 0.05 Reading your .nup...\n");
+    fflush(stdout);
+    std::string err;
+    if (!import_packages(pkgs, "", "", err)) {
+        fprintf(stderr, "%s\n", err.empty() ? "Failed to read the .nup." : err.c_str());
         return false;
+    }
+    if (!other_dlcs.empty()) {
+        printf("progress 0.15 Importing DLC packages...\n");
+        fflush(stdout);
+        if (!import_aoc_packages(other_dlcs, keys_path, title_keys_path, NULL)) return false;
     }
     write_dlc_stamp(g_root, dlcs);
     return true;
@@ -5100,6 +5168,7 @@ extern "C" int launcher_prepare(const char *root, const char *game_path, const c
         }
         printf("progress 0.01 Checking game files...\n");
         fflush(stdout);
+        bool from_nup = false;
         if (is_dir(game_path)) {
             std::string exefs, romfs;
             bool unusable = false;
@@ -5136,29 +5205,38 @@ extern "C" int launcher_prepare(const char *root, const char *game_path, const c
                 if (pkgs.empty()) {
                     fprintf(stderr, "%s\n",
                             compressed ? "Your dump is compressed (.nsz / .xcz): decompress it to .nsp / .xci first."
-                                       : "No Pokémon Violet or Scarlet game files (.nsp, .xci, or exefs+romfs) found in that folder.");
+                                       : "No Pokémon Violet or Scarlet game files (.nup, .nsp, .xci, or exefs+romfs) found in that folder.");
                     return 1;
                 }
-                for (const auto &d : dlcs) {
-                    if (std::find(pkgs.begin(), pkgs.end(), d) == pkgs.end()) pkgs.push_back(d);
-                }
-                std::string keys, tkeys, err;
-                if (!resolve_prep_keys(game_path, keys_path, title_keys_path, keys, tkeys)) return 1;
+                std::vector<std::string> nups = only_nups(pkgs);
                 if (path_overlaps_dest(game_path, g_root.c_str())) {
                     fprintf(stderr, "Refusing to prepare: the source folder overlaps the data folder (%s).\n",
                             g_root.c_str());
                     return 1;
                 }
-                rt_remove_game_files(g_root.c_str());
-                ensure_dir_for_root(g_root);
-                printf("progress 0.05 Importing game packages...\n");
-                fflush(stdout);
-                if (!import_packages(pkgs, keys, tkeys, err)) {
-                    fprintf(stderr, "%s\n", err.empty() ? "Failed to import game packages." : err.c_str());
-                    return 1;
+                if (!nups.empty()) {  // (a .nup there: the game from it, no keys; an .xci / .nsp beside it isn't used)
+                    if (!prepare_from_nup(nups, update_path, dlcs, keys_path, title_keys_path)) return 1;
+                    from_nup = true;
+                } else {
+                    for (const auto &d : dlcs) {
+                        if (std::find(pkgs.begin(), pkgs.end(), d) == pkgs.end()) pkgs.push_back(d);
+                    }
+                    std::string keys, tkeys, err;
+                    if (!resolve_prep_keys(game_path, keys_path, title_keys_path, keys, tkeys)) return 1;
+                    rt_remove_game_files(g_root.c_str());
+                    ensure_dir_for_root(g_root);
+                    printf("progress 0.05 Importing game packages...\n");
+                    fflush(stdout);
+                    if (!import_packages(pkgs, keys, tkeys, err)) {
+                        fprintf(stderr, "%s\n", err.empty() ? "Failed to import game packages." : err.c_str());
+                        return 1;
+                    }
+                    write_dlc_stamp(g_root, dlcs);
                 }
-                write_dlc_stamp(g_root, dlcs);
             }
+        } else if (is_nup(game_path)) {  // (a .nup: unencrypted, so --keys / --title-keys aren't needed or read)
+            if (!prepare_from_nup({game_path}, update_path, dlcs, keys_path, title_keys_path)) return 1;
+            from_nup = true;
         } else {
             std::vector<std::string> pkgs = {game_path};
             if (update_path && *update_path) pkgs.push_back(update_path);
@@ -5180,6 +5258,10 @@ extern "C" int launcher_prepare(const char *root, const char *game_path, const c
         }
         if (!build_id_ok(g_root + "/exefs/main")) {
             fprintf(stderr, "%s\n", build_id_detail(g_root + "/exefs/main").c_str());
+            if (from_nup)  // (the launcher leaves --update out when the .nup holds one: the 4.0.0 one wasn't there)
+                fprintf(stderr, "PokeV-Recomp needs the game updated to 4.0.0: put the 4.0.0 update in your .nup (the NUP "
+                                "tool packs the base game, its update and DLC into one file), or choose the update as a "
+                                ".nup.\n");
             return 1;
         }
     }
