@@ -891,6 +891,20 @@ static void tab_display(bool in_game) {
                           "névoa continua). O desfoque das batalhas e cenas continua igual. Sem custo. Muda na hora.")))
             g_settings.far_blur = bv[bi];
     }
+    {   // the game's bloom strength (vulkan/exec.c bloom_patch / far_blur_copy: its glow, times the percent; -1 off)
+        static const int mv[] = {100, 75, 50, 25, -1};
+        const char *ms[] = {TR("Game's", "Do jogo"), "75%", "50%", "25%", TR("Off", "Desligado")};
+        int cur = g_settings.bloom == 0 ? 100 : g_settings.bloom, mi = 0;
+        for (int i = 0; i < 5; i++) if (mv[i] == cur) mi = i;
+        if (opt_choice(TR("Bloom", "Brilho (bloom)"), &mi, ms, 5, 0,
+                       TR("How strongly bright things glow over what is around them. The game's glow is strong on "
+                          "white floors and walls in the sun, washing out the picture around them. Lower: a clearer "
+                          "picture; Off: no glow at all. No cost. Changes at once.",
+                          "Com que força as coisas claras brilham sobre o que está ao redor. O brilho do jogo é forte em "
+                          "pisos e paredes brancos ao sol, deixando a imagem ao redor lavada. Mais baixo: uma imagem mais "
+                          "nítida; Desligado: sem brilho nenhum. Sem custo. Muda na hora.")))
+            g_settings.bloom = mv[mi];
+    }
     {   // World detail, as four settings (hle/npc_detail.c rt_sv_world_part; settings.c settings_world_sync): each part's
         // level. The game's memory is sized at start for the highest of them: one raised past that applies from the
         // next start (said under the rows), one lowered at once.

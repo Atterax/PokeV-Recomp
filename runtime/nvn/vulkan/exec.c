@@ -4664,13 +4664,56 @@ static VkSpan drv_dedupe(int stage, uint64_t size) {
 // is the distance blur. Its start and end go n times farther (-1: off) in a copy of that buffer made for this pass's
 // draw, so it changes at once. The pass is found by its translation (the buffer slots it reads).
 // LARECOMP_FAR_BLUR=<n> (-1 off) overrides the setting.
-static ShaderInfo *far_blur_si[4];
-static void far_blur_find(ShaderInfo *si) {
-    if (!si || !si->msl || !strstr(si->msl, "cb3[92][2]") || !strstr(si->msl, "cb3[93][3]") || !strstr(si->msl, "cb3[221][3]")) return;
-    for (int i = 0; i < 4; i++) {
-        if (far_blur_si[i] == si) return;
-        if (!far_blur_si[i]) { far_blur_si[i] = si; LOG("[world] distance blur: the post-processing pass found\n"); return; }
+// The same pass adds the game's bloom (F1, Bloom), in all its versions (7442358400 with the depth of field, 7442358000
+// without it - a Pokémon Center's dome, battles...): two glows of the bright parts at a quarter size - texture slot 3
+// (the bloom: the chains from 74423e2600 / 74422a6d00) added to the scene as it is, and slot 6 (a wider glow) added
+// times cb3[221].xyz * cb3[221].w. White floors and walls in the sun glowed over everything around them (the Asado
+// Desert's Pokémon Center, 2026-12-09). The slot-3 read is multiplied by cb3[220].x, an entry the pass doesn't read,
+// and cb3[221].w is multiplied too, both in a copy of that buffer made for the pass's draw - so it changes at once.
+// The pass is found by its translation (it reads cb3[221].w and cb3[40].w, its exposure) and the bloom's read by its
+// texture slot. LARECOMP_BLOOM=<percent> overrides the setting (LARECOMP_BLOOM_AT="<frame>:<percent>,...": tests).
+#define BLOOM_SLOT 880  // (cb3[220].x, in floats)
+#define GLOW_W     887  // (cb3[221].w)
+typedef struct { ShaderInfo *si; bool blur, bloom; } PostPass;
+static PostPass pp_tab[8];
+static _Atomic int pp_n;
+// the slot-3 texture's three reads -> times cb3[220].x (false: no such read - the bloom is left as it is)
+static bool bloom_patch(ShaderInfo *si) {
+    int t = -1;
+    for (int i = 0; i < si->ntex && i < 64; i++) if (si->tex[i].handle_offset == 0x20 + 3 * 8) t = i;
+    char head[40];
+    snprintf(head, sizeof head, "{ vec4 t = texture(t%d, ", t);
+    char *at = t >= 0 ? strstr(si->msl, head) : NULL, *blk_end = at ? strchr(at, '}') : NULL;
+    if (!blk_end || strstr(si->msl, "cb3[220]")) return false;
+    const char *suf = " * as_f(cb3[220][0])";
+    size_t n = strlen(si->msl), sl = strlen(suf);
+    char *o = malloc(n + 3 * sl + 1), *w = o;
+    if (!o) return false;
+    const char *r = si->msl;
+    int done = 0;
+    for (char *q = at; q < blk_end && done < 3; q++) {
+        static const char *pat[3] = {"as_u(t[0])", "as_u(t[1])", "as_u(t[2])"};
+        if (strncmp(q, pat[done], 10)) continue;
+        memcpy(w, r, (size_t)(q + 9 - r)), w += q + 9 - r;  // (up to "as_u(t[k]", before its ")")
+        memcpy(w, suf, sl), w += sl;
+        r = q + 9, done++;
     }
+    if (done != 3) { free(o); return false; }
+    memcpy(w, r, n - (size_t)(r - si->msl) + 1);
+    si->msl = o;  // (the translation's text stays allocated: a cached ShaderInfo may share it)
+    return true;
+}
+// (translator, under translate_lock)
+static void far_blur_find(ShaderInfo *si) {
+    if (!si || !si->msl || !strstr(si->msl, "cb3[221][3]") || !strstr(si->msl, "cb3[40][3]")) return;
+    int n = pp_n;
+    for (int i = 0; i < n; i++) if (pp_tab[i].si == si) return;
+    if (n == 8) return;
+    PostPass pp = {si, strstr(si->msl, "cb3[92][2]") && strstr(si->msl, "cb3[93][3]"), false};
+    pp.bloom = bloom_patch(si);
+    pp_tab[n] = pp;
+    pp_n = n + 1;  // (after it's written: the render thread reads pp_n)
+    LOG("[world] post-processing pass found: distance blur %s, bloom %s\n", pp.blur ? "yes" : "no", pp.bloom ? "set" : "not found");
 }
 static int far_blur_mul(void) {
     static int env = -2;
@@ -4678,18 +4721,44 @@ static int far_blur_mul(void) {
     int n = env != -3 ? env : g_settings.far_blur;
     return n < 0 ? -1 : n < 1 ? 1 : n;
 }
-// (the copy, or a zero span: the game's buffer as it is)
-static VkSpan far_blur_copy(ShaderInfo *si, Range r, uint64_t size) {
-    int i = 0;
-    while (i < 4 && far_blur_si[i] != si) i++;
-    int n = i < 4 ? far_blur_mul() : 1;
-    if (n == 1 || size < 94 * 16 || size > 0x10000 || r.size < 94 * 16) return (VkSpan){0};
-    const float *g = (const float *)(uintptr_t)r.addr;
-    if (!(g[370] >= 1000.0f) || g[371] != 0.0f) return (VkSpan){0};  // (not the field's ramp, or the lens model mixed in)
+static float bloom_strength(void) {
+    static int env = -2;
+    if (env == -2) { const char *e = getenv("LARECOMP_BLOOM"); env = e ? atoi(e) : -3; }
+    int pct = env != -3 ? env : g_settings.bloom < 0 ? 0 : g_settings.bloom == 0 ? 100 : g_settings.bloom;
+    static const char *seq;
+    static int seq_init;
+    if (!seq_init) seq_init = 1, seq = getenv("LARECOMP_BLOOM_AT");
+    if (seq) {
+        extern uint64_t renderer_present_count(void);
+        unsigned long long now = renderer_present_count(), f;
+        int v, k;
+        for (const char *q = seq; sscanf(q, "%llu:%d%n", &f, &v, &k) == 2; q += k + (q[k] == ',')) if (now >= f) pct = v;
+    }
+    return pct < 0 ? 0.0f : (float)pct / 100.0f;
+}
+// (the copy, its size in *sizep; or a zero span: the game's buffer as it is)
+static VkSpan far_blur_copy(ShaderInfo *si, Range r, uint64_t *sizep) {
+    uint64_t size = *sizep;
+    int i = 0, n_pp = pp_n;
+    while (i < n_pp && pp_tab[i].si != si) i++;
+    if (i == n_pp || size > 0x10000) return (VkSpan){0};
+    int n = pp_tab[i].blur ? far_blur_mul() : 1;
+    bool bloom = pp_tab[i].bloom;
+    if (!bloom && (n == 1 || size < 94 * 16 || r.size < 94 * 16)) return (VkSpan){0};
     static __thread float tmp[0x10000 / 4];
-    memcpy(tmp, g, size);
-    float f = n < 0 ? 1e6f : (float)n;
-    tmp[369] *= f, tmp[370] *= f;
+    uint64_t have = r.size < size ? r.size : size;
+    if (bloom && size < (GLOW_W + 1) * 4) size = (GLOW_W + 1) * 4;  // (the patched pass reads that far)
+    memset(tmp, 0, size);
+    memcpy(tmp, (const void *)(uintptr_t)r.addr, have);
+    if (n != 1 && have >= 94 * 16 && tmp[370] >= 1000.0f && tmp[371] == 0.0f) {  // (the field's ramp, no lens model mixed in)
+        float f = n < 0 ? 1e6f : (float)n;
+        tmp[369] *= f, tmp[370] *= f;
+    }
+    if (bloom) {
+        float b = bloom_strength();
+        tmp[BLOOM_SLOT] = b, tmp[GLOW_W] *= b;
+    }
+    *sizep = size;
     return vk_transient_copy(tmp, size, 256);
 }
 
@@ -4773,9 +4842,10 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     // and drops the shared copies).
     // (lazy heap chunks) pointers in it import their chunks: scanned once per shared copy (LARECOMP_VK_NO_SCAN_ONCE=1:
     // at every draw, as before)
-    if (stage == 1 && k == 3 && far_blur_si[0]) {
-        VkSpan fb = far_blur_copy(si, r, size);
-        if (fb.buf) return ubo_span(fb, size);
+    if (stage == 1 && k == 3 && pp_n) {
+        uint64_t fsz = size;
+        VkSpan fb = far_blur_copy(si, r, &fsz);
+        if (fb.buf) return ubo_span(fb, fsz);
     }
     static int scan_once = -1;
     if (scan_once < 0) scan_once = getenv("LARECOMP_VK_NO_SCAN_ONCE") == NULL;
