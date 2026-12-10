@@ -228,6 +228,17 @@ def _sv_evo_trade_enter(gen, a):
             f'  /* {a:#x}: SV 4.0.0 TradeCore invalidate pending cheat approval */')
 
 
+def _sv_move_arrival(gen, a):
+    # 0x7000027b08: luaD_precall's C function path, just after n = f(L): mov x0, x19. The scripts' walk-to-a-point
+    # action can walk past its target and on forever at 60 fps (issue #108): rt_sv_move_arrival
+    # (runtime/hle/sv_move_arrival.c) makes it arrive once it has passed the target. LARECOMP_SV_MOVE_ARRIVAL=0: off.
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0xaa1303e0, hex(w)  # mov x0, x19
+    return ('{ extern void rt_sv_move_arrival(uint64_t L, uint64_t f, uint64_t ci, uint64_t n); '
+            'rt_sv_move_arrival(c->x[19], c->x[24], c->x[22], c->x[0]); c->x[0] = c->x[19]; }'
+            f'  /* {a:#x}: luaD_precall: a scripted walk that passed its target arrives */')
+
+
 def sv_patches(build):
     if build.lower() in SV_BUILDS:
         return {
@@ -249,5 +260,6 @@ def sv_patches(build):
             0x700186f754: _sv_evo_consume_guard,
             0x700186f660: _sv_evo_exec_capture,
             0x7001cf4964: _sv_evo_trade_enter,
+            0x7000027b08: _sv_move_arrival,
         }
     return {}
