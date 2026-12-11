@@ -254,11 +254,20 @@ jobs:
         shell: bash
         run: ccache -s
 
+      # tools/test_zaimport_nup.py (and test_zaimport_aoc_only_logic) build C#: the .NET 8 SDK is installed here, not
+      # taken from whatever the runner image happens to carry
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
       # ---- Automated Tests ----
       - name: Run Automated Tests
         shell: bash
         env:
           PYTHONUTF8: "1"
+          # Linux and Windows: the .NET tests fail, never skip, without dotnet (macOS and local runs may skip)
+          REQUIRE_DOTNET: ${{ matrix.platform != 'macos' && '1' || '0' }}
         run: |
           set -euo pipefail
           if [ "${{ matrix.platform }}" = "windows" ]; then
@@ -306,6 +315,7 @@ jobs:
             tools/test_vulkan_overlap.py
             tools/test_widescreen_proj.py
             tools/test_xbox_attack_prepare.py
+            tools/test_zaimport_nup.py
           )
           if [ "${{ matrix.platform }}" = "linux" ]; then
             tests+=(

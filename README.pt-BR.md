@@ -239,6 +239,8 @@ Cada correção e o estado da sua validação ficam registrados em
    `PokeV-Recomp-linux-x86_64.AppImage`, sem teste - dê permissão de execução e abra; os passos abaixo são os mesmos).
 2. Extraia em uma pasta com permissão de escrita (por exemplo `C:\Jogos\PokeV-Recomp`).
 3. Tenha em mãos a sua própria cópia do jogo, de um destes jeitos:
+   - um `.nup` com o jogo na versão **4.0.0** (um arquivo com o jogo base, a atualização e a DLC, feito com o
+     [NUP](https://github.com/a55uka/nup)) - sem precisar de keys;
    - o jogo extraído (pastas `exefs` e `romfs`) na versão **4.0.0** - sem precisar de keys; ou
    - o seu dump: o jogo base (`.xci` ou `.nsp`), a **atualização 4.0.0** (`.nsp`) e o `prod.keys` do seu próprio
      console.

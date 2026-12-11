@@ -44,8 +44,12 @@ def test_manifest_and_schema():
         assert inputs[dlc_id]["formats"] == [
             {"type": "file", "extensions": ["nsp", "xci"], "requires": ["keys", "title-keys"]}
         ]
-    assert inputs["game"]["formats"][0] == {"type": "folder"}
-    assert inputs["game"]["formats"][1]["requires"] == ["keys", "title-keys"]
+    # .nup first (RecompLauncher's Switch rule: unencrypted, so it asks for no keys), on the update too
+    assert inputs["game"]["formats"][0] == {"type": "file", "extensions": ["nup"]}
+    assert inputs["game"]["formats"][1] == {"type": "folder"}
+    assert inputs["game"]["formats"][2]["requires"] == ["keys", "title-keys"]
+    assert inputs["update"]["formats"][0] == {"type": "file", "extensions": ["nup"]}
+    assert inputs["update"]["formats"][1]["requires"] == ["keys", "title-keys"]
 
     # Prepare and start
     assert "--prepare" in data["prepare"]["args"]
