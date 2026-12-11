@@ -11710,7 +11710,10 @@ static void water_apply_pending(void) {
     else if (sspr_run(dpre, cpre, pc, &in[4], &pc[31])) pc[21] += 16;
     // (the depth with the water in it: before the water there is none where it lies, and the sea counted as sky - looking
     // down at it, its own colour took the sky's place, cut into columns by the palm leaves along the picture's top)
-    if (!(in[6] = water_skyfill(dnow, cpre, tb->width, tb->height, pc))) return;
+    if (!(in[6] = water_skyfill(dnow, cpre, tb->width, tb->height, pc))) {  // (no image: no water pass this frame -
+        post_pc_big = NULL;                                                   // and pc, on this stack, must not outlive it)
+        return;
+    }
     post_pc_big = pc;
     post_mips_last = true;  // (the cube: its smaller levels for the blur and the cap)
     // (kind 6: dual-source - the game's water x a per-channel transmittance, plus reflection and light; 5: alpha)
