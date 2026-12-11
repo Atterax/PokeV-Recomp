@@ -11813,6 +11813,30 @@ static void planar_matrix(const float *m, float h, float *out, bool clip) {
         for (int c = 0; c < 4; c++) out[c * 4 + 2] = r[c * 4 + 3] - PL_K * plane[c];
 }
 
+// The pipeline as pp without the depth clamp, for the mirror (NULL while it builds: the mirror skips the draw). The
+// game clamps depth in much of its G-buffer (the terrain's pre-pass and EQUAL test - draw_'s note on the clamp -, its
+// Pokémon), and Vulkan's clamp also turns off clipping at the depth range: the mirror's oblique near plane (planar_matrix)
+// then cut nothing of those draws, and what swims below the water - Magikarp, Finizen - was drawn in the mirror above
+// it, upside down, flying over the sea. LARECOMP_PLANAR_CLAMP=1: the game's clamp kept, as before.
+static Pipe *planar_noclamp(Pipe *pp) {
+    static int keep = -1;
+    if (keep < 0) { const char *e = getenv("LARECOMP_PLANAR_CLAMP"); keep = e && atoi(e) != 0; }
+    if (keep || !pp->k.depth_clamp) return pp;
+    PipeKey k = pp->k;
+    k.depth_clamp = 0;
+    uint64_t ph = hash_words(0xcbf29ce484222325ull, &k, sizeof k);
+    if (!ph) ph = 1;
+    SWL_AT(11810);
+    KvEnt *slot = kv_find(&pipe_kv, ph);
+    Pipe *np = slot->val;
+    if (!np) {
+        np = calloc(1, sizeof *np);
+        if (np) { np->k = k; run_job(build_pipeline, np, &np->state); kv_set(&pipe_kv, slot, ph, np); }
+    }
+    SWU();
+    return np && atomic_load(&np->state) == 1 ? np : NULL;
+}
+
 static pthread_mutex_t pl_mu = PTHREAD_MUTEX_INITIALIZER;
 static void planar_capture_(Prog *pr, Pipe *pp, uint32_t streams, const VkDescriptorSet sets[2], uint32_t ndyn, const uint32_t *dyn,
                             uint32_t nv_dyn, bool gmem, const PlDrawCall *dc, NvnTexture *rt, Range c5, uint64_t f);
@@ -11880,8 +11904,10 @@ static void planar_capture_(Prog *pr, Pipe *pp, uint32_t streams, const VkDescri
         if (!d) return;
         pl.d = d, pl.cap = cap;
     }
+    Pipe *mpp = planar_noclamp(pp);
+    if (!mpp) return;
     PlDraw *d = &pl.d[pl.n++];
-    d->pp = pp, d->layout = pr->layout, d->streams = streams, d->s = ss;
+    d->pp = mpp, d->layout = pr->layout, d->streams = streams, d->s = ss;
     d->sets[0] = mset, d->sets[1] = sets[1];
     d->ndyn = ndyn;
     memcpy(d->dyn, mdyn, mn * sizeof mdyn[0]);
