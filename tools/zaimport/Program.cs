@@ -210,28 +210,29 @@ static int RunNup(string outDir, string[] files, bool aocOnly)
     var upd = cls.UpdateIndex >= 0 ? pkgs[cls.UpdateIndex] : null;
 
     var images = new List<(IStorage st, string path)>();
+    // (names come from the package: every exefs and romfs name is checked before the first file is written. Only the
+    // files directly in exefs/ count, as before)
+    var dlcs = cls.DlcIndices.Select(i => pkgs[i]).Where(p => p.RomfsDir != NupPackage.NoDir).ToList();
+    var dlcRomfs = dlcs.Select(d => { var r = NewRomFs(); AddRomFsFiles(r, d); return r; }).ToList();
     if (!aocOnly)
     {
         var code = upd != null && upd.ExefsDir != NupPackage.NoDir ? upd : base_!;
         if (code.ExefsDir == NupPackage.NoDir) return Fail("the .nup has no game code (exefs)");
         if (base_!.RomfsDir == NupPackage.NoDir) return Fail("the .nup has no game data (romfs)");
-        Directory.CreateDirectory(Path.Combine(outDir, "exefs"));
-        foreach (var (name, fi) in code.File.Walk(code.ExefsDir).Where(e => !e.path.Contains('/')))
-            File.WriteAllBytes(Path.Combine(outDir, "exefs", name), code.File.ReadAll(fi));
-        Console.WriteLine($"exefs from {(code == upd ? "the update" : "the base game")}");
-        var romfs = new SortedDictionary<string, (NupPackage nup, uint file)>(StringComparer.Ordinal);
+        var exefsFiles = code.File.Walk(code.ExefsDir).Where(e => !e.path.Contains('/')).ToList();
+        ZaImportLogic.ValidateExefsNames(exefsFiles.Select(e => e.path));
+        var romfs = NewRomFs();
         foreach (var p in upd != null && upd.RomfsDir != NupPackage.NoDir ? new[] { base_, upd } : new[] { base_ })
-            foreach (var (path, fi) in p.File.Walk(p.RomfsDir)) romfs[path] = (p.File, fi);
+            AddRomFsFiles(romfs, p);
+        Directory.CreateDirectory(Path.Combine(outDir, "exefs"));
+        foreach (var (name, fi) in exefsFiles)
+            ExtractExefsFile(code.File, fi, "exefs/" + name, ZaImportLogic.ResolveExefsOutputPath(outDir, name));
+        Console.WriteLine($"exefs from {(code == upd ? "the update" : "the base game")}");
         images.Add((BuildRomFs(romfs), Path.Combine(outDir, "romfs.bin")));
     }
-    var dlcs = cls.DlcIndices.Select(i => pkgs[i]).Where(p => p.RomfsDir != NupPackage.NoDir).ToList();
     if (dlcs.Count > 0) Directory.CreateDirectory(Path.Combine(outDir, "aoc"));
-    foreach (var d in dlcs)
-    {
-        var romfs = new SortedDictionary<string, (NupPackage nup, uint file)>(StringComparer.Ordinal);
-        foreach (var (path, fi) in d.File.Walk(d.RomfsDir)) romfs[path] = (d.File, fi);
-        images.Add((BuildRomFs(romfs), ZaImportLogic.ResolveAocOutputPath(outDir, d.TitleId)));
-    }
+    for (int k = 0; k < dlcs.Count; k++)
+        images.Add((BuildRomFs(dlcRomfs[k]), ZaImportLogic.ResolveAocOutputPath(outDir, dlcs[k].TitleId)));
     WriteImages(images);
     Console.WriteLine(aocOnly
         ? $"done: aoc-only, {dlcs.Count} DLC (.nup)"
@@ -239,10 +240,44 @@ static int RunNup(string outDir, string[] files, bool aocOnly)
     return 0;
 }
 
+// One exefs file, streamed (1 MiB at a time, verified as it goes) into <target>.part, then moved into place: a bad
+// file never leaves a whole-looking one, and the move replaces whatever is at target (a link included) instead of
+// writing through it.
+static void ExtractExefsFile(NupPackage nup, uint file, string pathInPackage, string target)
+{
+    string part = target + ".part";
+    File.Delete(part);
+    try
+    {
+        using (var o = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16))
+            nup.CopyTo(file, o, pathInPackage);
+        File.Move(part, target, true);
+    }
+    catch
+    {
+        try { File.Delete(part); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        throw;
+    }
+}
+
+// The files of a package's romfs into the merged tree (a later package's file replaces an earlier one's)
+static void AddRomFsFiles(SortedDictionary<string, (NupPackage nup, uint file)> romfs, NupPackageRecord p)
+{
+    foreach (var (path, fi) in p.File.Walk(p.RomfsDir))
+    {
+        var why = ZaImportLogic.WhyUnsafeRomfsPath(path);
+        if (why != null)
+            throw new InvalidDataException($"{Path.GetFileName(p.File.Path)} has a bad romfs file path {ZaImportLogic.Printable(path)}: {why}");
+        romfs[path] = (p.File, fi);
+    }
+}
+
+static SortedDictionary<string, (NupPackage nup, uint file)> NewRomFs() => new(StringComparer.Ordinal);
+
 static IStorage BuildRomFs(SortedDictionary<string, (NupPackage nup, uint file)> files)
 {
     var b = new RomFsBuilder();
-    foreach (var (path, (nup, fi)) in files) b.AddFile("/" + path, nup.OpenFile(fi));
+    foreach (var (path, (nup, fi)) in files) b.AddFile("/" + path, nup.OpenFile(fi, "romfs/" + path));
     return b.Build();
 }
 
@@ -260,17 +295,24 @@ static void WriteImages(List<(IStorage st, string path)> images)
     foreach (var (st, path) in images)
     {
         st.GetSize(out long size).ThrowIfFailure();
-        using var f = File.Create(path + ".part");
-        for (long off = 0; off < size; off += buf.Length)
+        try
         {
-            int n = (int)Math.Min(buf.Length, size - off);
-            st.Read(off, buf.AsSpan(0, n)).ThrowIfFailure();
-            f.Write(buf, 0, n);
-            done += n;
-            Console.WriteLine($"progress {done} {total}");
+            using (var f = File.Create(path + ".part"))
+                for (long off = 0; off < size; off += buf.Length)
+                {
+                    int n = (int)Math.Min(buf.Length, size - off);
+                    st.Read(off, buf.AsSpan(0, n)).ThrowIfFailure();
+                    f.Write(buf, 0, n);
+                    done += n;
+                    Console.WriteLine($"progress {done} {total}");
+                }
+            File.Move(path + ".part", path, true);
         }
-        f.Close();
-        File.Move(path + ".part", path, true);
+        catch  // (a failed image - a damaged .nup file is found only when its last byte is read - leaves no huge .part behind)
+        {
+            try { File.Delete(path + ".part"); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            throw;
+        }
     }
 }
 

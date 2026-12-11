@@ -21,7 +21,7 @@ public sealed class NupPackage : IDisposable
     public readonly string Path;
     public readonly List<NupPackageRecord> Packages = new();
     readonly SafeFileHandle _h;
-    readonly long _size;
+    readonly long _size, _blobOff;
     readonly byte[] _toc;
     readonly ulong _dirCount, _fileCount;
     readonly long _dirsOff, _filesOff, _childrenOff, _poolOff, _poolSize;
@@ -55,6 +55,7 @@ public sealed class NupPackage : IDisposable
         if (headerSize < HeaderSize || tocOff != headerSize || tocSize < TocHeadSize || tocSize > int.MaxValue ||
             (blobOff & 15) != 0 || blobOff < tocOff + tocSize || fileSize != (ulong)_size || pkgCount == 0 || flags != 0)
             throw new InvalidDataException($"{name}: damaged or unsupported .nup (header)");
+        _blobOff = (long)blobOff;
         _toc = new byte[tocSize];
         if (RandomAccess.Read(_h, _toc, (long)tocOff) != _toc.Length)
             throw new InvalidDataException($"{name}: the .nup is cut short");
@@ -119,84 +120,125 @@ public sealed class NupPackage : IDisposable
         }
     }
 
-    // A file's bytes as a read-only LibHac file (RomFsBuilder takes these: nothing is unpacked to disk first)
-    public IFile OpenFile(uint file)
+    // A file's bytes as a read-only LibHac file (RomFsBuilder takes these: nothing is unpacked to disk first).
+    // Whoever reads it - ReadAll, CopyTo, RomFsBuilder - gets the same checks: the record's extent (spec 6.1.2:
+    // inside the blob region and the package), then, as the bytes stream through, the exact length and the SHA-256 of
+    // the uncompressed content (spec 3.4). path (the file's path in the package) is only for messages.
+    public IFile OpenFile(uint file, string? path = null)
     {
         int f = (int)(_filesOff + file * FileSize);
         long size = (long)BitConverter.ToUInt64(_toc, f + 0x08), off = (long)BitConverter.ToUInt64(_toc, f + 0x10);
         long stored = (long)BitConverter.ToUInt64(_toc, f + 0x18);
         byte codec = _toc[f + 0x40];
-        string name = System.IO.Path.GetFileName(Path);
-        if (size < 0 || off < 0 || stored < 0 || off + stored > _size || (codec == 0 && stored != size && size != 0))
-            throw new InvalidDataException($"{name}: damaged .nup (file record)");
-        if (codec > 1) throw new InvalidDataException($"{name}: unsupported compression (codec {codec})");
-        return new NupFile(_h, off, stored, size, codec == 1);
+        var sha = _toc.AsSpan(f + 0x20, 32).ToArray();
+        string label = $"{System.IO.Path.GetFileName(Path)}: {(path == null ? "file #" + file : ZaImportLogic.Printable(path))}";
+        if (codec > 1) throw new InvalidDataException($"{label}: unsupported compression (codec {codec})");
+        if (size < 0 || off < 0 || stored < 0 || (stored > 0 && (off < _blobOff || off > _size || stored > _size - off)) ||
+            (codec == 0 && stored != size) || (size == 0 && (codec != 0 || stored != 0)))
+            throw new InvalidDataException($"{label}: damaged .nup (file record)");
+        if (size == 0 && !SHA256.HashData(ReadOnlySpan<byte>.Empty).AsSpan().SequenceEqual(sha))
+            throw new InvalidDataException($"{label}: damaged .nup (the empty file's SHA-256)");
+        return new NupFile(_h, off, stored, size, codec == 1, sha, label);
     }
 
-    public byte[] ReadAll(uint file)
+    // The file's whole verified content into dest, through a 1 MiB buffer (nothing is sized by the record: the
+    // memory in use stays the same for a file of any size, declared or real)
+    public void CopyTo(uint file, Stream dest, string? path = null)
     {
-        using var f = OpenFile(file);
+        using var f = OpenFile(file, path);
         f.GetSize(out long size).ThrowIfFailure();
-        var data = new byte[size];
-        f.Read(out long n, 0, data).ThrowIfFailure();
-        if (n != size) throw new InvalidDataException($"{System.IO.Path.GetFileName(Path)}: the .nup is cut short");
-        return data;
+        var buf = new byte[(int)Math.Min(1 << 20, Math.Max(size, 1))];
+        for (long pos = 0; pos < size;)
+        {
+            f.Read(out long n, pos, buf.AsSpan(0, (int)Math.Min(buf.Length, size - pos))).ThrowIfFailure();
+            if (n <= 0) throw new InvalidDataException($"{System.IO.Path.GetFileName(Path)}: the .nup is cut short");
+            dest.Write(buf, 0, (int)n);
+            pos += n;
+        }
+    }
+
+    // The file's content in memory: for small files only (it grows with what is really read, never with the declared size)
+    public byte[] ReadAll(uint file, string? path = null)
+    {
+        using var ms = new MemoryStream();
+        CopyTo(file, ms, path);
+        return ms.ToArray();
     }
 
     public void Dispose() => _h.Dispose();
 }
 
-// One file of a .nup. zstd: decoded front to back (RomFsBuilder's image is read in order, so each file is too); a
-// read behind the decoder starts it again from the frame's start.
+// One file of a .nup, read front to back through ONE pipeline: stored bytes -> (zstd) -> SHA-256 -> caller.
+// A read behind the pipeline restarts it; the SHA-256 and the exact length are checked when the last byte is delivered.
 sealed class NupFile : IFile
 {
     readonly SafeFileHandle _h;
     readonly long _off, _stored, _size;
     readonly bool _zstd;
-    Stream? _dec;
+    readonly byte[] _sha;
+    readonly string _label;
+    Stream? _src;
+    IncrementalHash? _hash;
     long _pos;
 
-    public NupFile(SafeFileHandle h, long off, long stored, long size, bool zstd) =>
-        (_h, _off, _stored, _size, _zstd) = (h, off, stored, size, zstd);
+    public NupFile(SafeFileHandle h, long off, long stored, long size, bool zstd, byte[] sha, string label) =>
+        (_h, _off, _stored, _size, _zstd, _sha, _label) = (h, off, stored, size, zstd, sha, label);
 
     protected override Result DoRead(out long bytesRead, long offset, Span<byte> destination, in ReadOption option)
     {
         bytesRead = 0;
         if (offset >= _size) return Result.Success;
         int want = (int)Math.Min(destination.Length, _size - offset);
-        if (!_zstd)
+        try
         {
-            while (bytesRead < want)
+            if (_src == null || offset < _pos) Restart();
+            if (offset > _pos)  // (skipped bytes are hashed too: the SHA-256 is of the whole file)
             {
-                int n = RandomAccess.Read(_h, destination.Slice((int)bytesRead, want - (int)bytesRead), _off + offset + bytesRead);
-                if (n <= 0) throw new InvalidDataException("the .nup is cut short");
-                bytesRead += n;
+                var skip = new byte[Math.Min(1 << 20, offset - _pos)];
+                while (_pos < offset) Pull(skip.AsSpan(0, (int)Math.Min(skip.Length, offset - _pos)));
             }
-            return Result.Success;
+            while (bytesRead < want) bytesRead += Pull(destination.Slice((int)bytesRead, want - (int)bytesRead));
+            if (_pos == _size) Finish();
         }
-        if (_dec == null || offset < _pos)
-        {
-            _dec?.Dispose();
-            _dec = new ZstdSharp.DecompressionStream(new ExtentStream(_h, _off, _stored));
-            _pos = 0;
-        }
-        if (offset > _pos)
-        {
-            var skip = new byte[Math.Min(1 << 20, offset - _pos)];
-            while (_pos < offset) _pos += ReadSome(skip.AsSpan(0, (int)Math.Min(skip.Length, offset - _pos)));
-        }
-        while (bytesRead < want) bytesRead += ReadSome(destination.Slice((int)bytesRead, want - (int)bytesRead));
-        _pos += bytesRead;
-        if (_pos >= _size) { _dec.Dispose(); _dec = null; }  // (done with it: a romfs has many files)
+        catch (InvalidDataException) { Close(); throw; }  // (a damaged file: nothing left open behind the error)
         return Result.Success;
     }
 
-    int ReadSome(Span<byte> buf)
+    void Restart()
     {
-        int n = _dec!.Read(buf);
-        if (n <= 0) throw new InvalidDataException("a compressed file in the .nup is cut short");
+        Close();
+        Stream ext = new ExtentStream(_h, _off, _stored);
+        _src = _zstd ? new ZstdSharp.DecompressionStream(ext) : ext;
+        _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        _pos = 0;
+    }
+
+    int Pull(Span<byte> buf)
+    {
+        int n;
+        try { n = _src!.Read(buf); }
+        catch (Exception e) when (e is ZstdSharp.ZstdException or EndOfStreamException or InvalidDataException)
+        { throw new InvalidDataException($"{_label}: the compressed data is damaged ({e.Message})", e); }
+        if (n <= 0) throw new InvalidDataException($"{_label}: the data ends after {_pos} of {_size} bytes");
+        _hash!.AppendData(buf[..n]);
+        _pos += n;
         return n;
     }
+
+    void Finish()
+    {
+        int extra;
+        try { extra = _src!.ReadByte(); }
+        catch (Exception e) when (e is ZstdSharp.ZstdException or EndOfStreamException or InvalidDataException)
+        { throw new InvalidDataException($"{_label}: the compressed data goes on past the {_size} bytes declared ({e.Message})", e); }
+        if (extra != -1) throw new InvalidDataException($"{_label}: the data is longer than the {_size} bytes declared");
+        var got = _hash!.GetHashAndReset();
+        Close();
+        if (!got.AsSpan().SequenceEqual(_sha))
+            throw new InvalidDataException($"{_label}: SHA-256 mismatch, the file's data is damaged (expected {Convert.ToHexString(_sha)[..16]}..., got {Convert.ToHexString(got)[..16]}...)");
+    }
+
+    void Close() { _src?.Dispose(); _src = null; _hash?.Dispose(); _hash = null; }
 
     protected override Result DoGetSize(out long size) { size = _size; return Result.Success; }
     protected override Result DoWrite(long offset, ReadOnlySpan<byte> source, in WriteOption option) => ResultFs.WriteUnpermitted.Log();
@@ -205,7 +247,7 @@ sealed class NupFile : IFile
     protected override Result DoOperateRange(Span<byte> outBuffer, OperationId operationId, long offset, long size,
                                              ReadOnlySpan<byte> inBuffer) => ResultFs.NotImplemented.Log();
 
-    public override void Dispose() { _dec?.Dispose(); _dec = null; base.Dispose(); }
+    public override void Dispose() { Close(); base.Dispose(); }
 }
 
 // The stored bytes of one file, as a stream (reads at their own offsets: files never share a position)

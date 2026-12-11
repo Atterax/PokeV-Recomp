@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 
 public readonly record struct GameDef(ulong Id, string Name);
 
@@ -95,6 +96,88 @@ public static class ZaImportLogic
             : aocRoot + Path.DirectorySeparatorChar;
         if (!target.StartsWith(prefix, StringComparison.Ordinal))
             throw new InvalidOperationException($"Refusing to write AOC outside {aocRoot}");
+        return target;
+    }
+
+    // ---- File names that come from a package (a .nup's names are labels, never paths: NUP spec 6.1.5) ----
+
+    static readonly HashSet<string> ReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
+    // null when name is safe as ONE file name on Windows, Linux and macOS, else why not. Pure string logic (no
+    // System.IO.Path: its answers depend on the platform, and a Windows-style name must be refused on Linux too).
+    // Allowed: letters, digits, '.', '_', '-' (what exefs names are: main, main.npdm, rtld, sdk, subsdk0...), 1-100
+    // characters, no leading or trailing dot, not a Windows device name (CON, NUL.txt, COM1...).
+    public static string? WhyUnsafeFileName(string name)
+    {
+        if (name.Length == 0) return "it is empty";
+        if (name.Length > 100) return "it is too long";
+        foreach (char c in name)
+            if (!(c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '.' or '_' or '-'))
+                return $"it has the character U+{(int)c:X4}";
+        if (name[0] == '.') return "it starts with a dot";
+        if (name[^1] == '.') return "it ends with a dot";
+        if (ReservedDeviceNames.Contains(name.Split('.')[0])) return "it is a reserved Windows device name";
+        return null;
+    }
+
+    // A package-supplied string for a message: printable ASCII in quotes, the rest as \uXXXX, cut at 64 characters
+    // (the launcher reads this program's output line by line: a name must not be able to add lines to it)
+    public static string Printable(string s)
+    {
+        var sb = new StringBuilder("\"");
+        foreach (char c in s.Length > 64 ? s[..64] : s)
+            sb.Append(c is >= ' ' and < '\u007f' && c != '"' && c != '\\' ? c.ToString() : $"\\u{(int)c:x4}");
+        return sb.Append(s.Length > 64 ? "...\"" : "\"").ToString();
+    }
+
+    // A romfs path (a/b/c) only names a file inside the image, but LibHac folds "a/../b" into "/b" (one file
+    // silently shadowing another) and throws on "." and "..": refuse empty, "." and ".." components.
+    public static string? WhyUnsafeRomfsPath(string path)
+    {
+        if (path.Length == 0) return "it is empty";
+        foreach (var part in path.Split('/'))
+        {
+            if (part.Length == 0) return "it has an empty component";
+            if (part is "." or "..") return "it has a . or .. component";
+        }
+        return null;
+    }
+
+    // Every exefs file name about to be written, checked together before any file is: each one safe (above), none
+    // taking another's place on a case-insensitive file system (NTFS, APFS), none ending in ".part" (what the
+    // files are written through). Throws InvalidDataException; the message is safe to print.
+    public static void ValidateExefsNames(IEnumerable<string> names)
+    {
+        var seen = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in names)
+        {
+            var why = WhyUnsafeFileName(name);
+            if (why == null && name.EndsWith(".part", StringComparison.OrdinalIgnoreCase))
+                why = "it ends in .part, which the import uses for its temporary files";
+            if (why != null) throw new InvalidDataException($"the .nup has an unsafe exefs file name {Printable(name)}: {why}");
+            if (seen.TryGetValue(name, out var other))
+                throw new InvalidDataException($"the .nup has two exefs files that are one file on Windows and macOS: " +
+                                               $"{Printable(other)} and {Printable(name)}");
+            seen[name] = name;
+        }
+    }
+
+    // <outDir>/exefs/<name> for a package-supplied name: checked as a name, then the full path must come out as
+    // exactly that folder plus that name (the same containment check as ResolveAocOutputPath, on top of the name check)
+    public static string ResolveExefsOutputPath(string outDir, string name)
+    {
+        var why = WhyUnsafeFileName(name);
+        if (why != null) throw new InvalidDataException($"the .nup has an unsafe exefs file name {Printable(name)}: {why}");
+        string root = Path.GetFullPath(Path.Combine(outDir, "exefs"))
+                          .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string target = Path.GetFullPath(Path.Combine(root, name));
+        var cmp = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!string.Equals(Path.GetDirectoryName(target), root, cmp) || !string.Equals(Path.GetFileName(target), name, cmp))
+            throw new InvalidOperationException($"Refusing to write exefs file {Printable(name)} outside {root}");
         return target;
     }
 }
