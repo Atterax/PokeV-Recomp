@@ -165,8 +165,67 @@ static bool check(const Case *c, Result m, Result l, char *why, size_t n) {
     return true;
 }
 
+// ---- the phase check's "two in a row": the lock fed by hand, image by image, no pacer, on a perfect 60 Hz grid at
+// 30 fps. Only the lock's own answer is looked at (plock_period30(): 0 once it is off). A check is 2 x SETTLE images
+// (present_lock.c's; if it moves, the "off" scenarios stop turning it off: they fail). An image's phase is how long
+// it was ready before its vsync: 0.1 of a period is early (a VRR display's), 0.5 the middle, 0.9 late.
+#define SETTLE 60
+#define W (2 * SETTLE)
+#define P_NS (1e9 / 60.0)
+typedef enum { EARLY = 10, MIDDLE = 50, LATE = 90 } Phase;
+static uint64_t u_id;
+static double u_shown;
+static void u_image(int beats, Phase ph) {  // (beats: 2 periods after the last image is on the 30 fps beat, 3 is off it)
+    u_shown += beats * P_NS;
+    plock_shown(++u_id, (uint64_t)(u_shown - ph / 100.0 * P_NS), (uint64_t)u_shown);
+}
+static void u_feed(int n, Phase ph) { while (n-- > 0) u_image(2, ph); }
+static bool u_start(void) {  // (locked on the 121st image, the 120th chained to the one before: a clean start)
+    u_id = 0, u_shown = 1e9;
+    plock_reset(60, false);
+    u_feed(121, MIDDLE);
+    return plock_period30() != 0;
+}
+// A scenario: what it feeds, then one more image (an unwinding lock goes off with the next) and the lock's state.
+// Each runs in its own process: plock_period30() moves the timer's count the unwinding steps back, so it is asked once.
+typedef struct { const char *name; bool locked; const char *steps; } Unit;
+// steps: 'E' the first check, early (W - 1 images: the lock's own counted one), 'e' 'm' 'l' a check of W early / middle /
+// late images, 'r' the pacer starting over (plock_rephase: the next image starts the check, one of its W), 'o' an image
+// off the beat (the check starts over after it), 'X' the one more image
+static const Unit units[] = {
+    {"checks: early, early (VRR): off", false, "EeX"},
+    {"checks: early, rephase, early: on", true, "EreX"},
+    {"checks: early, rephase, early, early: off", false, "EreeX"},
+    {"checks: early, image off the beat, early: on", true, "EoeX"},
+    {"checks: early, image off the beat, early, early: off", false, "EoeeX"},
+    {"checks: early, middle, early: on", true, "EmeX"},
+    {"checks: early, middle, early, early: off", false, "EmeeX"},
+    {"checks: early, late, early: on", true, "EleX"},
+    {"checks: early, late, early, early: off", false, "EleeX"},
+};
+#define NUNITS (int)(sizeof units / sizeof units[0])
+
+static bool unit(const Unit *u) {
+    if (!u_start()) return printf("%-54s FAILED: not locked to start with\n", u->name), false;
+    for (const char *p = u->steps; *p; p++) {
+        switch (*p) {
+        case 'E': u_feed(W - 1, EARLY); break;  // (the first check: from the lock image)
+        case 'e': u_feed(W, EARLY); break;
+        case 'm': u_feed(W, MIDDLE); break;
+        case 'l': u_feed(W, LATE); break;
+        case 'r': plock_rephase(); break;
+        case 'o': u_image(3, EARLY); break;
+        case 'X': u_image(2, EARLY); break;
+        }
+    }
+    bool locked = plock_period30() != 0;
+    printf("%-54s %s\n", u->name, locked == u->locked ? "ok" : locked ? "FAILED: still locked" : "FAILED: off");
+    return locked == u->locked;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2) { printf("%d\n", NCASES); return 0; }
+    if (argc < 2) { printf("%d\n", NCASES + NUNITS); return 0; }
+    if (atoi(argv[1]) >= NCASES) return unit(&units[atoi(argv[1]) - NCASES]) ? 0 : 1;
     const Case *c = &cases[atoi(argv[1])];
     bool ok = true;
     char why[256] = "";

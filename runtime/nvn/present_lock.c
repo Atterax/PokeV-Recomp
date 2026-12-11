@@ -20,7 +20,8 @@
 //   does, and the steering would pull the timer the same way every frame (the game running fast). From any phase the
 //   steering settles within 60 images, so a phase still an eighth of a period early on average over the next 60 on the
 //   30 fps beat (counted from the lock, from the pacer starting its timer over or from an image off the beat: a load's
-//   don't count), in two such checks in a row, turns the lock off until the next swapchain (late never does: a VRR
+//   don't count; either one starts the count of checks in a row over too), in two such checks in a row, turns the
+//   lock off until the next swapchain (late never does: a VRR
 //   display or a finer grid can't show an image after the middle of a 60 Hz period). So does a
 //   period that moves over 1.5% while locked (there it follows the timer: the image spacing is the timer's).
 //   The lock off for any other reason (the timing unsteady) needs 120 good samples again.
@@ -85,6 +86,10 @@ static void set_locked(bool on, const char *why) {
     if (on) LOG("[nvn] 30 fps display lock on: display period %.3f ms (deviation %.2f ms)\n", S.est / 1e6, S.dev / 1e6);
     else LOG("[nvn] 30 fps display lock off: %s\n", why);
 }
+
+// the phase check starts over - the pacer's timer starting over, an image off the beat: the images before it and after it
+// aren't one run of images any more, so two checks either side of it aren't "in a row" (S.early)
+static void restart_check(void) { S.since = 0, S.err_bias = 0, S.early = 0; }
 
 void plock_reset(double refresh_hz, bool immediate) {
     set_locked(false, "new swapchain");
@@ -156,7 +161,7 @@ void plock_shown(uint64_t id, uint64_t present_ns, uint64_t shown_ns) {
     if (!S.locked) return;
     int64_t applied = atomic_load_explicit(&g_applied, memory_order_acquire);
     uint64_t rp = atomic_load_explicit(&g_rephase, memory_order_relaxed);
-    if (rp != S.rephase) S.rephase = rp, S.since = 0, S.err_bias = 0, S.home = applied;  // (a new phase: it settles again)
+    if (rp != S.rephase) S.rephase = rp, S.home = applied, restart_check();  // (a new phase: it settles again)
     double adj = err / 10;
     if (S.unwinding) {
         // (the steering's phase taken back: the plain timer goes on from the phase it had - a 120 Hz display whose mode
@@ -179,7 +184,7 @@ void plock_shown(uint64_t id, uint64_t present_ns, uint64_t shown_ns) {
     // hitch's images come late and uneven, their phases all over the period, and on a player's fast travel that read
     // as a phase that never settles - the lock off for the rest of the session, a fixed 60 Hz display. A hitch starts
     // the check over. A VRR display shows its images on the beat too, so it's still found)
-    if (fabs(k - round(2 * NOMINAL_NS / S.est)) >= 1) { S.since = 0, S.err_bias = 0; return; }
+    if (fabs(k - round(2 * NOMINAL_NS / S.est)) >= 1) { restart_check(); return; }
     if (++S.since > SETTLE) S.err_bias += err;
     if (S.since == 2 * SETTLE) {
         // (settled: the errors' average near 0, whatever their spread - with the GPU finishing each image a few ms
@@ -199,7 +204,7 @@ void plock_shown(uint64_t id, uint64_t present_ns, uint64_t shown_ns) {
             S.early = 0;
             if (fabs(mean) <= S.est / 8) S.home = applied;  // (settled: this phase is good)
         }
-        S.since = 0, S.err_bias = 0;  // (and checked again: a display that stops being one)
+        S.since = 0, S.err_bias = 0;  // (and checked again: a display that stops being one; S.early goes on counting)
     }
 }
 

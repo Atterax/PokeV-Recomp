@@ -1,8 +1,9 @@
 """The 30 fps display lock (runtime/nvn/present_lock.c) against simulated displays (tools/test_present_lock.c): at
 60 Hz it locks and the slips go; at 59.94 Hz it runs at the display's 29.97; at any other rate, VRR or immediate it
 stays (or ends) off with the plain timer's 30.00 fps and no new short frames; new swapchains and 30 -> 60 -> 30 fps
-switches lock again. Each case over 12 seeds, each with the display's vsyncs at another phase. -v: the lock's own log
-lines too (for one seed: the test program's second argument)."""
+switches lock again; and, fed by hand, the phase check's two checks in a row (a rephase or an image off the beat
+between two early ones: not in a row). Each simulated case over 12 seeds, each with the display's vsyncs at another
+phase. -v: the lock's own log lines too (for one seed: the test program's second argument)."""
 import os
 from pathlib import Path
 import shlex
