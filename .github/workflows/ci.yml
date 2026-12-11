@@ -268,6 +268,8 @@ jobs:
           PYTHONUTF8: "1"
           # Linux and Windows: the .NET tests fail, never skip, without dotnet (macOS and local runs may skip)
           REQUIRE_DOTNET: ${{ matrix.platform != 'macos' && '1' || '0' }}
+          # Linux and Windows: tools/test_water_sky.py compiles the water's GLSL with shaderc and fails, never skips, without it
+          REQUIRE_SHADERC: ${{ matrix.platform != 'macos' && '1' || '0' }}
         run: |
           set -euo pipefail
           if [ "${{ matrix.platform }}" = "windows" ]; then
@@ -347,6 +349,7 @@ jobs:
               tools/test_vulkan_overlay.py
               tools/test_vulkan_sync_errors.py
               tools/test_vulkan_validation.py
+              tools/test_water_sky.py
             )
           fi
           if [ "${{ matrix.platform }}" = "windows" ]; then

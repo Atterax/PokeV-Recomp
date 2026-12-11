@@ -1055,6 +1055,7 @@ static const char *builtin_src(const char *name, int *stage) {
                 "layout(set = 0, binding = 3) uniform samplerCube t3;\n"
                 "layout(set = 0, binding = 4) uniform sampler2D t4;\n"
                 "layout(set = 0, binding = 5) uniform sampler2D t5;\n"
+                "layout(set = 0, binding = 6) uniform sampler2D t6;\n"  // (the drawn sky, holes filled: water_skyfill.frag)
                 // (the mirror's depth and SSPR's distance, nearest: filtered, a silhouette mixes a real value with the cleared 0)
                 "vec4 fetch_at(sampler2D t, vec2 uv) {\n"
                 "  ivec2 s = textureSize(t, 0);\n"
@@ -1163,6 +1164,7 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  float F = 0.05 + 0.95 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);\n"
                 "  float t = 0.1, found = 0.0, dz;\n"
                 "  vec2 hit = uv, occ_q = uv;\n"
+                "  vec3 skyc = vec3(-1.0);\n"
                 "  float n_after = 0.0, n_hidden = 0.0, run = 0.0;\n"  // (steps since it first went behind something; of them, hidden)
                 // the mirror image (prm.y bit 8; prj.w its plane - water at another level goes on below): a point of the
                 // plane shows at its own uv there. The ripples: the ray's point at the distance the mirror shows, mirrored
@@ -1236,9 +1238,68 @@ static const char *builtin_src(const char *name, int *stage) {
                 // an awning: what it mirrors is that, in shade, not the cube, which was captured out in the open and
                 // at night shows the city's lights there. Mostly hidden: the occluder's colour, darkened)
                 "  float hidden = found == 0.0 && n_after > 0.0 ? smoothstep(0.5, 0.9, n_hidden / n_after) : 0.0;\n"
+                "  bool top = false;\n"
                 "  if (found == 0.0 && hidden < 0.5 && !mir) {\n"  // (nothing hit: the sky, where the far end of the ray is on screen and is sky)
-                "    vec2 q = to_uv(vp, P + R * 5000.0, dz);\n"
-                "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0))) && depth_at(t1, q) <= 0.0 && sky_drawn(q)) { found = 1.0; hit = q; }\n"
+                "    vec2 q = to_uv(vp, P + R * 5000.0, dz), qf = q;\n"
+                "    bool fill = false;\n"
+                "    float ew = 1.0;\n"
+                "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0)))) {\n"
+                "      float dq = depth_at(t1, q);\n"
+                // (the drawn sky itself, taken whole: not faded into the cube by the picture's edge as a hit on a rock is -
+                // past the edge there is more sky, never the cube's pink at night)
+                "      if (dq <= 0.0 && sky_drawn(q)) { found = 1.0; hit = q; skyc = textureLod(t2, q, 0.0).rgb; }\n"
+                // (the sky there hidden on screen by something nearer than the water - a palm's leaves, a bush by the
+                // shore: it doesn't hide the sky from the water, the ray goes up far behind it. The cube instead showed
+                // the leaves' outline down the sea at night, its colour not the drawn sky's - pink columns under every
+                // tree with water behind it. A far mountain there stays as it was - the search would have hit it)
+                "      else if (dq > 0.0 && length(wpos(q, dq) - pc.cam.xyz) < length(P - pc.cam.xyz)) fill = true;\n"
+                "    }\n"
+                // (off the picture - water by its left or right edge, its ray's far end past it: the sky at the edge at
+                // that height, or the top row's - where the picture's edge there is sky (ew: its share of sky). The cube
+                // there put a pink haze down both sides of the sea at night as the camera turned; a stream in a canyon,
+                // whose edge there is the cliff, keeps the cube - the sky would put a blue strip down its edge)
+                "    else if (q.y <= 1.0 && dz > 0.0 && dz < 1.0 && all(lessThan(abs(q - 0.5), vec2(4.0)))) {\n"
+                "      vec2 hx = 0.5 / vec2(textureSize(t6, 0));\n"
+                "      qf = clamp(q, hx, 1.0 - hx);\n"
+                "      top = q.y < 0.0;\n"  // (past a top corner too: the side's own sky there made a paler wedge in the sea's corners)
+                "      ew = top ? 1.0 : smoothstep(0.25, 0.75, textureLod(t6, qf, 0.0).a);\n"
+                "      fill = ew > 0.0;\n"
+                "    }\n"
+                // (the drawn sky beside that point, at its height - the sky changes mostly with height, white by the horizon
+                // and blue above: water_skyfill.frag's image, the sky seen through the picture at 1/8 size, from both sides
+                // out along its row until a texel's worth of sky is gathered. Close by, so it meets the sky beside the trunk
+                // or the crown; and smooth, its texels being means and the same for neighbouring pixels: the nearest gap in
+                // the leaves pixel by pixel speckled the sea in thin columns, and the mean of the whole row put a paler band
+                // in the crown's outline wherever a cloud was in that row. None in the row: its smaller levels, the means
+                // over ever wider areas)
+                // (past the top - the camera tilted down to the water: the far end of its ray is above the picture, and
+                // the picture's top row is mostly what hides the sky - a palm's leaves, with the sky in thin gaps or a thin
+                // band by the horizon. Gathered along that row, each column found its own gap, or none and the wide means,
+                // and the sea had pale columns in the leaves' outline. The mean of all the sky in the picture instead -
+                // the same for every pixel; none in the picture: the cube)
+                "    if (top && fill) {\n"
+                "      vec4 m = textureLod(t6, vec2(0.5), float(textureQueryLevels(t6) - 1));\n"
+                "      ew = smoothstep(0.002, 0.02, m.a);\n"
+                "      if (ew > 0.0) { found = ew; skyc = m.rgb / m.a; hit = qf; }\n"
+                "      fill = false;\n"
+                "    }\n"
+                "    if (fill) {\n"
+                // (out along the row 8 texels at full detail, then on at each smaller level - 16, 32 ... 256 texels away -
+                // at most ~50 reads: a row with no sky in it, a stream down a canyon behind its grassy bank, read all 240
+                // texels of it a pixel and took the frame to 5 fps)
+                "      vec4 acc = textureLod(t6, qf, 0.0);\n"
+                "      float tx0 = 1.0 / float(textureSize(t6, 0).x);\n"
+                "      for (int l = 0; l < 6 && acc.a < 1.0; l++) {\n"
+                "        float tx = tx0 * exp2(float(l));\n"
+                "        if (qf.x - 4.0 * tx < 0.0 && qf.x + 4.0 * tx > 1.0) break;\n"
+                "        for (int k = l == 0 ? 1 : 5; k <= 8 && acc.a < 1.0; k++) {\n"
+                "          float d = float(k) * tx;\n"
+                "          acc += textureLod(t6, vec2(qf.x - d, qf.y), float(l)) + textureLod(t6, vec2(qf.x + d, qf.y), float(l));\n"
+                "        }\n"
+                "      }\n"
+                "      for (int l = 1; l < 10 && acc.a < 0.25; l++) acc = textureLod(t6, qf, float(l));\n"
+                "      if (acc.a > 1e-3) { found = ew; skyc = acc.rgb / acc.a; hit = qf; }\n"
+                "    }\n"
                 "  }\n"
                 "  vec2 e = min(hit, 1.0 - hit);\n"
                 "  float edge = found * clamp(min(e.x, e.y) * 12.0, 0.0, 1.0);\n"
@@ -1248,7 +1309,7 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  vec3 env = textureLod(t3, R, 0.0).rgb * pc.cam.w, avg = textureLod(t3, R, 16.0).rgb * pc.cam.w;\n"
                 "  env *= min(1.0, 3.0 * max(avg.r, max(avg.g, avg.b)) / max(max(env.r, max(env.g, env.b)), 1e-4));\n"
                 "  env = mix(env, textureLod(t2, occ_q, 0.0).rgb * 0.35, hidden);\n"
-                "  vec3 col = mir ? mcol : mix(mix(env, textureLod(t2, hit, 0.0).rgb, edge), mcol, mw);\n"
+                "  vec3 col = mir ? mcol : mix(mix(env, skyc.r >= 0.0 ? skyc : textureLod(t2, hit, 0.0).rgb, skyc.r >= 0.0 ? found : edge), mcol, mw);\n"
                 "  if (pc.prj.z != 0.0) { o = vec4(pc.prj.z > 1.5 ? env : col, 1.0); return; }\n"  // (2: the cube alone)
                 "  float a = clamp(F * pc.prm.x, 0.0, 1.0) * ws;\n"
                 "#ifdef WATER_DUAL\n"
@@ -1360,6 +1421,36 @@ static const char *builtin_src(const char *name, int *stage) {
     // t0 the depth before the water, t2 the lit image before it, t3 the cube. Over a 48 x 27 grid of the picture, where
     // nothing was drawn (depth 0: the sky), the summed luminance of the picture (.x) and of the cube in that pixel's
     // direction (.y, a blurred level: the stars' and lamps' single texels don't count), and how many (.z)
+    // ---- the water's hidden sky (exec.c water_apply_pending): t1 the depth before the water, t2 the picture before it;
+    // into an image 1/8 the size, each texel the drawn sky's mean over its 8 x 8 pixels (4 x 4 samples) times the share
+    // of them that are sky (.a): its smaller levels (blits) are then the means over ever wider areas, holes included -
+    // the water shader divides by .a
+    if (!strcmp(name, "water_skyfill.frag")) {
+        *stage = STAGE_FRAGMENT;
+        static char *src;
+        if (!src) {
+            static const char body[] =
+                "layout(set = 0, binding = 2) uniform sampler2D t2;\n"
+                "void main() {\n"
+                "  vec2 osz = ceil(pc.sz.zw / 8.0);\n"
+                "  vec3 sum = vec3(0.0);\n"
+                "  float n = 0.0;\n"
+                "  for (int j = 0; j < 4; j++)\n"
+                "    for (int i = 0; i < 4; i++) {\n"
+                "      vec2 uv = (gl_FragCoord.xy - 0.5 + (vec2(i, j) + 0.5) / 4.0) / osz;\n"
+                "      if (any(greaterThan(uv, vec2(1.0))) || depth_at(t1, uv) > 0.0) continue;\n"
+                "      vec3 c = textureLod(t2, uv, 0.0).rgb;\n"
+                "      if (dot(c, vec3(1.0)) <= 1e-5) continue;\n"  // (not drawn yet: water_sky.frag's note)
+                "      sum += c; n += 1.0;\n"
+                "    }\n"
+                "  o = vec4(sum / 16.0, n / 16.0);\n"
+                "}\n";
+            size_t n = strlen(gtao_common) + strlen(body) + 1;
+            src = malloc(n);
+            snprintf(src, n, "%s%s", gtao_common, body);
+        }
+        return src;
+    }
     if (!strcmp(name, "water_sky.frag")) {
         *stage = STAGE_FRAGMENT;
         static char *src;
