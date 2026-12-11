@@ -1239,16 +1239,30 @@ static const char *builtin_src(const char *name, int *stage) {
                 // at night shows the city's lights there. Mostly hidden: the occluder's colour, darkened)
                 "  float hidden = found == 0.0 && n_after > 0.0 ? smoothstep(0.5, 0.9, n_hidden / n_after) : 0.0;\n"
                 "  if (found == 0.0 && hidden < 0.5 && !mir) {\n"  // (nothing hit: the sky, where the far end of the ray is on screen and is sky)
-                "    vec2 q = to_uv(vp, P + R * 5000.0, dz);\n"
+                "    vec2 q = to_uv(vp, P + R * 5000.0, dz), qf = q;\n"
+                "    bool fill = false;\n"
+                "    float ew = 1.0;\n"
                 "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0)))) {\n"
                 "      float dq = depth_at(t1, q);\n"
-                "      if (dq <= 0.0 && sky_drawn(q)) { found = 1.0; hit = q; }\n"
+                // (the drawn sky itself, taken whole: not faded into the cube by the picture's edge as a hit on a rock is -
+                // past the edge there is more sky, never the cube's pink at night)
+                "      if (dq <= 0.0 && sky_drawn(q)) { found = 1.0; hit = q; skyc = textureLod(t2, q, 0.0).rgb; }\n"
                 // (the sky there hidden on screen by something nearer than the water - a palm's leaves, a bush by the
                 // shore: it doesn't hide the sky from the water, the ray goes up far behind it. The cube instead showed
                 // the leaves' outline down the sea at night, its colour not the drawn sky's - pink columns under every
-                // tree with water behind it. The sky the picture has at that height: the nearest drawn sky along the
-                // row, out to either side. A far mountain there stays as it was - the search would have hit it)
-                "      else if (dq > 0.0 && length(wpos(q, dq) - pc.cam.xyz) < length(P - pc.cam.xyz)) {\n"
+                // tree with water behind it. A far mountain there stays as it was - the search would have hit it)
+                "      else if (dq > 0.0 && length(wpos(q, dq) - pc.cam.xyz) < length(P - pc.cam.xyz)) fill = true;\n"
+                "    }\n"
+                // (off the picture - water by its left or right edge, its ray's far end past it: the sky at the edge at
+                // that height, or the top row's - where the picture's edge there is sky (ew: its share of sky). The cube
+                // there put a pink haze down both sides of the sea at night as the camera turned; a stream in a canyon,
+                // whose edge there is the cliff, keeps the cube - the sky would put a blue strip down its edge)
+                "    else if (q.y <= 1.0 && dz > 0.0 && dz < 1.0 && all(lessThan(abs(q - 0.5), vec2(4.0)))) {\n"
+                "      vec2 hx = 0.5 / vec2(textureSize(t6, 0));\n"
+                "      qf = clamp(q, hx, 1.0 - hx);\n"
+                "      ew = smoothstep(0.25, 0.75, textureLod(t6, qf, 0.0).a);\n"
+                "      fill = ew > 0.0;\n"
+                "    }\n"
                 // (the drawn sky beside that point, at its height - the sky changes mostly with height, white by the horizon
                 // and blue above: water_skyfill.frag's image, the sky seen through the picture at 1/8 size, from both sides
                 // out along its row until a texel's worth of sky is gathered. Close by, so it meets the sky beside the trunk
@@ -1256,16 +1270,22 @@ static const char *builtin_src(const char *name, int *stage) {
                 // the leaves pixel by pixel speckled the sea in thin columns, and the mean of the whole row put a paler band
                 // in the crown's outline wherever a cloud was in that row. None in the row: its smaller levels, the means
                 // over ever wider areas)
-                "        vec4 acc = textureLod(t6, q, 0.0);\n"
-                "        float tx = 1.0 / float(textureSize(t6, 0).x);\n"
-                "        for (int k = 1; k < 256 && acc.a < 1.0; k++) {\n"
+                "    if (fill) {\n"
+                // (out along the row 8 texels at full detail, then on at each smaller level - 16, 32 ... 256 texels away -
+                // at most ~50 reads: a row with no sky in it, a stream down a canyon behind its grassy bank, read all 240
+                // texels of it a pixel and took the frame to 5 fps)
+                "      vec4 acc = textureLod(t6, qf, 0.0);\n"
+                "      float tx0 = 1.0 / float(textureSize(t6, 0).x);\n"
+                "      for (int l = 0; l < 6 && acc.a < 1.0; l++) {\n"
+                "        float tx = tx0 * exp2(float(l));\n"
+                "        if (qf.x - 4.0 * tx < 0.0 && qf.x + 4.0 * tx > 1.0) break;\n"
+                "        for (int k = l == 0 ? 1 : 5; k <= 8 && acc.a < 1.0; k++) {\n"
                 "          float d = float(k) * tx;\n"
-                "          if (q.x - d < 0.0 && q.x + d > 1.0) break;\n"
-                "          acc += textureLod(t6, vec2(q.x - d, q.y), 0.0) + textureLod(t6, vec2(q.x + d, q.y), 0.0);\n"
+                "          acc += textureLod(t6, vec2(qf.x - d, qf.y), float(l)) + textureLod(t6, vec2(qf.x + d, qf.y), float(l));\n"
                 "        }\n"
-                "        for (int l = 1; l < 10 && acc.a < 0.25; l++) acc = textureLod(t6, q, float(l));\n"
-                "        if (acc.a > 1e-3) { found = 1.0; skyc = acc.rgb / acc.a; hit = q; }\n"
                 "      }\n"
+                "      for (int l = 1; l < 10 && acc.a < 0.25; l++) acc = textureLod(t6, qf, float(l));\n"
+                "      if (acc.a > 1e-3) { found = ew; skyc = acc.rgb / acc.a; hit = qf; }\n"
                 "    }\n"
                 "  }\n"
                 "  vec2 e = min(hit, 1.0 - hit);\n"
