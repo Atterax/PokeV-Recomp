@@ -11708,7 +11708,9 @@ static void water_apply_pending(void) {
     VkImageView in[7] = {dnow, dpre, cpre, probe, cpre, dnow, VK_NULL_HANDLE};
     if (planar_inputs(&in[4], &in[5], &pc[31])) pc[21] += 8;
     else if (sspr_run(dpre, cpre, pc, &in[4], &pc[31])) pc[21] += 16;
-    if (!(in[6] = water_skyfill(dpre, cpre, tb->width, tb->height, pc))) return;
+    // (the depth with the water in it: before the water there is none where it lies, and the sea counted as sky - looking
+    // down at it, its own colour took the sky's place, cut into columns by the palm leaves along the picture's top)
+    if (!(in[6] = water_skyfill(dnow, cpre, tb->width, tb->height, pc))) return;
     post_pc_big = pc;
     post_mips_last = true;  // (the cube: its smaller levels for the blur and the cap)
     // (kind 6: dual-source - the game's water x a per-channel transmittance, plus reflection and light; 5: alpha)

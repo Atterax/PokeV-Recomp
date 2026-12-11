@@ -1238,6 +1238,7 @@ static const char *builtin_src(const char *name, int *stage) {
                 // an awning: what it mirrors is that, in shade, not the cube, which was captured out in the open and
                 // at night shows the city's lights there. Mostly hidden: the occluder's colour, darkened)
                 "  float hidden = found == 0.0 && n_after > 0.0 ? smoothstep(0.5, 0.9, n_hidden / n_after) : 0.0;\n"
+                "  bool top = false;\n"
                 "  if (found == 0.0 && hidden < 0.5 && !mir) {\n"  // (nothing hit: the sky, where the far end of the ray is on screen and is sky)
                 "    vec2 q = to_uv(vp, P + R * 5000.0, dz), qf = q;\n"
                 "    bool fill = false;\n"
@@ -1260,7 +1261,8 @@ static const char *builtin_src(const char *name, int *stage) {
                 "    else if (q.y <= 1.0 && dz > 0.0 && dz < 1.0 && all(lessThan(abs(q - 0.5), vec2(4.0)))) {\n"
                 "      vec2 hx = 0.5 / vec2(textureSize(t6, 0));\n"
                 "      qf = clamp(q, hx, 1.0 - hx);\n"
-                "      ew = smoothstep(0.25, 0.75, textureLod(t6, qf, 0.0).a);\n"
+                "      top = q.y < 0.0;\n"  // (past a top corner too: the side's own sky there made a paler wedge in the sea's corners)
+                "      ew = top ? 1.0 : smoothstep(0.25, 0.75, textureLod(t6, qf, 0.0).a);\n"
                 "      fill = ew > 0.0;\n"
                 "    }\n"
                 // (the drawn sky beside that point, at its height - the sky changes mostly with height, white by the horizon
@@ -1270,6 +1272,17 @@ static const char *builtin_src(const char *name, int *stage) {
                 // the leaves pixel by pixel speckled the sea in thin columns, and the mean of the whole row put a paler band
                 // in the crown's outline wherever a cloud was in that row. None in the row: its smaller levels, the means
                 // over ever wider areas)
+                // (past the top - the camera tilted down to the water: the far end of its ray is above the picture, and
+                // the picture's top row is mostly what hides the sky - a palm's leaves, with the sky in thin gaps or a thin
+                // band by the horizon. Gathered along that row, each column found its own gap, or none and the wide means,
+                // and the sea had pale columns in the leaves' outline. The mean of all the sky in the picture instead -
+                // the same for every pixel; none in the picture: the cube)
+                "    if (top && fill) {\n"
+                "      vec4 m = textureLod(t6, vec2(0.5), float(textureQueryLevels(t6) - 1));\n"
+                "      ew = smoothstep(0.002, 0.02, m.a);\n"
+                "      if (ew > 0.0) { found = ew; skyc = m.rgb / m.a; hit = qf; }\n"
+                "      fill = false;\n"
+                "    }\n"
                 "    if (fill) {\n"
                 // (out along the row 8 texels at full detail, then on at each smaller level - 16, 32 ... 256 texels away -
                 // at most ~50 reads: a row with no sky in it, a stream down a canyon behind its grassy bank, read all 240
