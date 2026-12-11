@@ -144,6 +144,10 @@ typedef struct {
     char rando_seed[128];  // active randomizer seed (rando/<name>/), empty = vanilla
     char rando_options[48];  // the Randomizer tab's New seed options: a seed ID without its random part (empty = defaults)
     bool fps60_lock;  // with fps60: stays at 60 even when this PC can't hold it (slow motion below; runtime/hle/framepace.c)
+    bool sv_higher_shiny_rate;  // Scarlet/Violet Higher Shiny Rate (launcher: Cheats > Shiny): wild encounters only, off
+    bool sv_tera_raid_shiny;  // Scarlet/Violet Tera Raid Shiny Cheat (launcher: Cheats > Shiny): normal offline Paldea raids,
+                              // a legal shiny seed in place of the den's at generation (runtime/hle/sv_tera_raid_shiny.c); off
+    int sv_shiny_rate;  // its multiplier of the wild shiny draws while on (default 64, 1..4096; runtime/hle/sv_shiny_rate.c)
     int ui_lang;      // UI_LANG_*: the start screen's language (runtime/ui/launcher.mm); auto = the system's
     int active_game;  // ACTIVE_GAME_*: selected game in the launcher (auto / violet / scarlet)
     // mods/ folders (runtime/services/fs.c layers them): '|' between names. order: first wins where two replace the

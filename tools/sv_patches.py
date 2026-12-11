@@ -239,6 +239,74 @@ def _sv_move_arrival(gen, a):
             f'  /* {a:#x}: luaD_precall: a scripted walk that passed its target arrives */')
 
 
+def _sv_shiny_tag(gen, a):
+    # 0x7001c38164: strb w0, [x9, x8] - the RollCount setter f_7001c380f0 (Lua f28857118), whose only script caller
+    # is the wild spawn's roll count (bundle 04280, proto <0.7585>; docs/investigations/SHINY-RATE.md 3.8/3.9). The
+    # store is kept as is; rt_sv_shiny_rolls_tag (runtime/hle/sv_shiny_rate.c) remembers {block, value} for the
+    # generator call that follows on this thread. x8 is 0x37, or -1 if the class's offset table isn't set up.
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x38286920, hex(w)  # strb w0, [x9, x8]
+    return ('{ extern void rt_sv_shiny_rolls_tag(uint64_t, uint64_t, uint32_t); '
+            'ST8(c->x[9] + c->x[8], (uint32_t)c->x[0]); rt_sv_shiny_rolls_tag(c->x[9], c->x[8], (uint32_t)c->x[0]); }'
+            f'  /* {a:#x}: SV 4.0.0 Shiny Rate: wild RollCount tag */')
+
+
+def _sv_shiny_gen_enter(gen, a):
+    # 0x7000def2b8: sub sp, sp, #0xf0 - the PID generator's first instruction (x1: the 0x60-byte block). The option
+    # applies only when x1 is the block the setter above just wrote, its +0x37 still holds that value and its mode
+    # (+0x18) is 0x3_ffffffff (random with rolls): shiny lock (1), forced shiny (2, rarePercentage / re-created spawns)
+    # and fixed PIDs are never touched. The block is read only once x1 matched (other callers' x1 isn't checked).
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0xd103c3ff, hex(w)  # sub sp, sp, #0xf0
+    return ('{ extern int rt_sv_shiny_gen_begin(uint64_t); extern void rt_sv_shiny_gen_check(uint64_t, uint64_t, uint8_t); '
+            'if (rt_sv_shiny_gen_begin(c->x[1])) rt_sv_shiny_gen_check(c->x[1], LD64(c->x[1] + 0x18), (uint8_t)LD8(c->x[1] + 0x37)); '
+            'c->sp = c->sp - 0xf0ull; }'
+            f'  /* {a:#x}: SV 4.0.0 Shiny Rate: generator entry */')
+
+
+def _sv_shiny_rolls(gen, a):
+    # 0x7000def480 (unseeded loop) / 0x7000defcf4 (seeded loop): ldrb w8, [sp, #0x3f] - RollCount (the block's +0x37,
+    # copied to sp+8), reloaded as the loop bound after each non-shiny draw. rt_sv_shiny_rolls returns it times the
+    # rate when the entry check passed, else unchanged. The first load (0x7000def434, "0 rolls: no loop") stays.
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x3940ffe8, hex(w)  # ldrb w8, [sp, #0x3f]
+    return ('{ extern uint32_t rt_sv_shiny_rolls(uint32_t); c->x[8] = rt_sv_shiny_rolls((uint32_t)LD8(c->sp + 0x3full)); }'
+            f'  /* {a:#x}: SV 4.0.0 Shiny Rate: roll count */')
+
+
+def _sv_word(gen, a, want):
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == want, (hex(a), hex(w))
+
+
+def _sv_tera_raid_seed(gen, a):
+    # 0x70018788a8: str x26, [sp, #0x10] - the raid builder f_7001878778 (Lua fB227A435, called by the crystal script
+    # <0.2895> with the den's seed): the seed's only store into the generator spec (sp+0x10; +8 = "seeded", set just
+    # before). By now SetupInitialSpec (0x7001878814) has filled species (+0x28), form (+0x2a) and level (+0x2e) from
+    # the boss table. rt_sv_tera_raid_seed (runtime/hle/sv_tera_raid_shiny.c) returns the seed to store: the den's own
+    # unless the Tera Raid Shiny Cheat is on and every eligibility check passed. x26 itself is left alone.
+    _sv_word(gen, a, 0xf9000bfa)
+    return ('{ extern uint64_t rt_sv_tera_raid_seed(uint64_t, uint32_t, uint32_t, uint32_t); '
+            'ST64(c->sp + 0x10ull, rt_sv_tera_raid_seed(c->x[26], (uint32_t)LD16(c->sp + 0x38ull), '
+            '(uint32_t)LD16(c->sp + 0x3aull), (uint32_t)LD8(c->sp + 0x3eull))); }'
+            f'  /* {a:#x}: SV 4.0.0 Tera Raid Shiny Cheat: raid generation seed */')
+
+
+def _sv_tera_block_load(gen, a):
+    # 0x7002a0852c: and x19, x0, #0xff - the raid save data load (f_7002a082bc), right after the stream read of the
+    # 0xCAAC8800 block (0xC98 bytes) into x22 = this+0x40. Only remembers where the block is (read-only use).
+    _sv_word(gen, a, 0x92401c13)
+    return ('{ extern void rt_sv_tera_block_seen(uint64_t); c->x[19] = c->x[0] & 0xffull; rt_sv_tera_block_seen(c->x[22]); }'
+            f'  /* {a:#x}: SV 4.0.0 Tera Raid Shiny Cheat: raid block (load) */')
+
+
+def _sv_tera_block_save(gen, a):
+    # 0x70014cd9ec: mov x1, x22 - the raid save data write (f_70014cd6f8): x22 = the same block (this+0x40)
+    _sv_word(gen, a, 0xaa1603e1)
+    return ('{ extern void rt_sv_tera_block_seen(uint64_t); c->x[1] = c->x[22]; rt_sv_tera_block_seen(c->x[22]); }'
+            f'  /* {a:#x}: SV 4.0.0 Tera Raid Shiny Cheat: raid block (save) */')
+
+
 def sv_patches(build):
     if build.lower() in SV_BUILDS:
         return {
@@ -261,5 +329,12 @@ def sv_patches(build):
             0x700186f660: _sv_evo_exec_capture,
             0x7001cf4964: _sv_evo_trade_enter,
             0x7000027b08: _sv_move_arrival,
+            0x7001c38164: _sv_shiny_tag,
+            0x7000def2b8: _sv_shiny_gen_enter,
+            0x7000def480: _sv_shiny_rolls,
+            0x7000defcf4: _sv_shiny_rolls,
+            0x70018788a8: _sv_tera_raid_seed,
+            0x7002a0852c: _sv_tera_block_load,
+            0x70014cd9ec: _sv_tera_block_save,
         }
     return {}

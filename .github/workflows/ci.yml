@@ -327,6 +327,14 @@ jobs:
               tools/test_sv_indoor_camera.py
               tools/test_sv_move_arrival.py
               tools/test_sv_timeline.py
+              tools/test_sv_shiny_c.py
+              tools/test_sv_shiny_model.py
+              tools/test_sv_shiny_rate_patches.py
+              tools/test_sv_tera_raid_shiny_patches.py
+              tools/test_sv_raid_tables.py
+              tools/test_cheats.py
+              tools/test_scarlet_support.py
+              tools/test_sv_trade_evo.py
             )
           fi
           if [ "${{ matrix.platform }}" = "macos" ]; then

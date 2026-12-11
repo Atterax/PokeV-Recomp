@@ -79,6 +79,16 @@ int main(int argc, char **argv) {
         settings_save();
         return 0;
     }
+    if (argc == 4 && !strcmp(argv[1], "shiny-toggles")) {  // Shiny Cheats' runtime options: independent, default off
+        settings_load();
+        int want = atoi(argv[2]), set = atoi(argv[3]);  // bit 0 Higher Shiny Rate, bit 1 Tera Raid Shiny Cheat
+        assert(g_settings.sv_higher_shiny_rate == ((want & 1) != 0));
+        assert(g_settings.sv_tera_raid_shiny == ((want & 2) != 0));
+        g_settings.sv_higher_shiny_rate = (set & 1) != 0;
+        g_settings.sv_tera_raid_shiny = (set & 2) != 0;
+        settings_save();
+        return 0;
+    }
     assert(argc == 3);
     settings_load();
     assert(!g_settings.upscaler_auto);

@@ -41,7 +41,7 @@ def test_launcher_cheats_wiring():
         'cheat_parse_state',
         'cheat_refresh_shiny',
         '"--query"',
-        '"##toggle_one"',
+        '"##toggle_switch"',
         '"ability_capsule"',
         '"ability_patch"',
         '"all_tms"',
@@ -55,15 +55,50 @@ def test_launcher_cheats_wiring():
         assert needle in launcher, f'missing {needle!r} in runtime/ui/launcher.mm'
 
     # the Shiny Charm toggle never joins "Apply all in category", and removes through --remove
-    assert 'if (!g_cheats[i].toggle) batch.push_back(i);' in launcher
+    assert 'if (!g_cheats[i].toggle && !g_cheats[i].runtime) batch.push_back(i);' in launcher
+    # Higher Shiny Rate: a Shiny Cheats entry backed by a setting, never a save edit, off by default, 64x
+    assert '{"shiny_charm", CHEAT_CAT_SHINY, "Shiny Charm", "Shiny Charm",' in launcher  # (grouped with Higher Shiny Rate)
+    assert '{"higher_shiny_rate", CHEAT_CAT_SHINY, "Higher Shiny Rate", "Higher Shiny Rate",' in launcher
+    assert 'TR("Shiny Cheats", "Cheats de Shiny")' in launcher
+    assert 'g_cheats[idx].runtime)\n            continue;' in launcher, 'a runtime option must never reach zaimport'
+    row = launcher[launcher.index('if (c.runtime) {'):launcher.index('} else if (c.toggle) {')]
+    assert 'bool *flag = cheat_runtime_flag(c);' in row and '*flag = !on;' in row and 'settings_save();' in row
+    # each runtime entry has its own setting: Higher Shiny Rate and the Tera Raid Shiny Cheat are independent
+    flag_fn = launcher[launcher.index('static bool *cheat_runtime_flag('):]
+    flag_fn = flag_fn[:flag_fn.index('\n}\n')]
+    assert 'if (!strcmp(c.id, "tera_raid_shiny")) return &g_settings.sv_tera_raid_shiny;' in flag_fn
+    assert 'return &g_settings.sv_higher_shiny_rate;' in flag_fn
+    assert '{"tera_raid_shiny", CHEAT_CAT_SHINY, "Tera Raid Shiny Cheat", "Tera Raid Shiny Cheat",' in launcher
+    tera = launcher[launcher.index('{"tera_raid_shiny"'):]
+    assert tera[:tera.index('},') + 2].rstrip().endswith('false, 0, 0, true, 0, false, false, true},')  # (runtime)
+    assert 'ui_invisible_button("##runtime_switch"' in row and 'if (sw_pressed) {' in row
+    settings_c = (ROOT / 'runtime/settings.c').read_text()
+    assert '.sv_shiny_rate = 64,' in settings_c and '.sv_higher_shiny_rate' not in settings_c.split('settings_load')[0]
+    assert '"sv_higher_shiny_rate"' in settings_c and 'fprintf(f, "sv_higher_shiny_rate = %d\\n"' in settings_c
+    # Tera Raid Shiny Cheat: off by default (no initializer), loaded and saved like Higher Shiny Rate
+    assert '.sv_tera_raid_shiny' not in settings_c.split('settings_load')[0]
+    assert '"sv_tera_raid_shiny"' in settings_c and 'fprintf(f, "sv_tera_raid_shiny = %d\\n"' in settings_c
     assert 'remove_id ? "--remove" : "--apply"' in launcher
     # regression (2026-12-01): the ON/OFF switch was only drawn - clicking it did nothing. It must be a widget, gated
     # like the button, and run the same action as the button.
     row = launcher[launcher.index('if (c.toggle) {'):launcher.index('} else if (button("##apply_one"')]
     assert 'ui_invisible_button("##toggle_switch"' in row, 'the Shiny Charm switch is not clickable'
     assert row.index('ImGui::BeginDisabled(!enabled)') < row.index('"##toggle_switch"'), 'switch not gated by enabled'
-    assert 'if ((sw_pressed || bt_pressed) && enabled)' in row, 'switch and button must share the action'
+    assert 'if (sw_pressed && enabled) {' in row, 'the switch must run the toggle action'
+    # 2026-12-10: the switch is the only control of a toggle (Shiny Charm) or runtime (Higher Shiny Rate, Tera Raid
+    # Shiny Cheat) entry: no Turn on / Turn off button doing the same thing beside it
+    rows = launcher[launcher.index('if (c.runtime) {'):launcher.index('} else if (button("##apply_one"')]
+    for gone in ('##toggle_one', '##runtime_one', 'bt_pressed', 'TR("Turn on", "Ligar")', 'TR("Turn off", "Desligar")'):
+        assert gone not in rows, gone
+    assert rows.count('cheats_apply(') == 2 and rows.count('settings_save();') == 1  # (the actions themselves kept)
     assert 'bool enabled = has_save && c.supported && ts.valid && (!ts.owned || ts.can_remove);' in row
+
+    # the start screen's party cards mark a shiny with sparkles (U+2728, drawn as three four-pointed sparkles), no
+    # longer a five-pointed star
+    card = launcher[launcher.index('if (m.shiny) {  // the sparkles mark (U+2728)'):]
+    card = card[:card.index('const char *nm = m.egg')]
+    assert 'pts[8]' in card and 'AddConcavePolyFilled(pts, 8, C_GOLD_HI)' in card and card.count('{') >= 4
+    assert 'five-pointed' not in card and 'pts[10]' not in launcher[launcher.index('struct PartyMon'):]
 
     zaimport_prog = (ROOT / 'tools/zaimport/Program.cs').read_text()
     assert '--cheat' in zaimport_prog

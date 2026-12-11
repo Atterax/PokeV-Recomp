@@ -52,6 +52,8 @@ void fs_set_game_slot(const char *slot) {
         snprintf(g_game_slot, sizeof g_game_slot, "violet");
 }
 
+const char *fs_game_slot(void) { return g_game_slot; }  // ("violet" / "scarlet": runtime/hle/sv_tera_raid_shiny.c)
+
 // ------------------------------------------------------------------ the base RomFS image
 // The game reads its data as one raw RomFS image. It's served from the player's romfs/ folder: the header and tables
 // laid out in memory (runtime/romfs_build.c), each file's bytes read from its own file, the gaps between files zeros -

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Tera Raid Shiny Cheat (runtime/hle/sv_tera_raid_shiny.c): PKHeX legality of the substitute seeds. Research/test
+       tool, offline: needs .NET 10 and a PKHeX checkout (dotnet run -p:PKHeXDir=CHECKOUT, then the list file and the output directory). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>14</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PKHeXDir Condition="'$(PKHeXDir)' == ''">../../../PKHeX</PKHeXDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(PKHeXDir)/PKHeX.Core/PKHeX.Core.csproj" />
+  </ItemGroup>
+</Project>
