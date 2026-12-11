@@ -37,6 +37,9 @@ typedef struct {
     int resets;        // new swapchains spread over the run (a resize, a display mode change: device.c plock_unlock, then
                        // the waiter's plock_reset) - the lock starts over, and must lock again
     bool switch60;     // 3 times 30 s at 60 fps (present interval 1: the F1 menu's 60 fps, or the game's own) and back
+    double swing_ms;   // the GPU's last work moving within 0 to this ms in ramps of 0.2-0.45 ms a frame, each 20-80
+                       // frames one way (the camera turning, walking into a busier place): often faster than the
+                       // steering's 0.25 ms a frame
 } Case;
 
 static const Case cases[] = {
@@ -57,6 +60,9 @@ static const Case cases[] = {
     {"120 Hz, its mode saying 60", FIXED, 120, 60, 0, 0, 0, false, false, false, true},
     // (a player's route, 2026-12-04: the lock turned off as "VRR" on a fixed 60 Hz display after a fast travel)
     {"60 Hz, GPU done 0.5-12 ms, busy after loads", FIXED, 60.012, 60, 6, 0, -1, true, true, false, false, 12, true},
+    // (a player's sessions, 2026-12-10: the lock off as "VRR" on a fixed 60 Hz display, the camera turning - a check's
+    // images all on the beat, 2.7 ms late on average)
+    {"60 Hz, the GPU's work moving 0-14 ms in ramps", FIXED, 60.012, 60, 0, 0, 30.006, true, true, true, .swing_ms = 14},
     {"60 Hz, 3 new swapchains", FIXED, 60.012, 60, 0, 0, 30.006, true, true, true, false, 0, false, 3},
     {"60 Hz, 30 -> 60 -> 30 fps 3 times", FIXED, 60.012, 60, 0, 0, -1, true, true, true, false, 0, false, 0, true},
     {"59.94 Hz, 30 -> 60 -> 30 fps 3 times, 3 new swapchains", FIXED, 60000.0 / 1001, 59.94, 0, 0, -1, true, true, true,
@@ -114,6 +120,15 @@ static Result run(const Case *c, bool lock, int seed) {
         next += period;
         // ---- the present and the display
         double present = (double)t + 0.5e6 + rnd() * (c->ready_ms > 0 ? c->ready_ms : 2) * 1e6, shown;
+        if (c->swing_ms > 0) {
+            static double sw, slope;
+            static int left;
+            if (f == 0) sw = 0, slope = 0, left = 0;
+            if (--left <= 0) left = 20 + (int)(rnd() * 60), slope = (rnd() < 0.5 ? -1 : 1) * (0.2 + rnd() * 0.25);
+            sw += slope;
+            if (sw < 0 || sw > c->swing_ms) slope = -slope, sw = sw < 0 ? 0 : c->swing_ms;
+            present += sw * 1e6;
+        }
         if (c->kind == FIXED) shown = phase0 + ceil((present + 0.2e6 - phase0) / vsync) * vsync;
         else if (c->kind == VRR) shown = fmax(present + 0.2e6, last_shown + vsync);
         else shown = present + 0.1e6;
