@@ -330,7 +330,7 @@ def test_sv_patch_sites_on_binaries():
             nso = FakeNso()
 
         table = sv_patches.sv_patches(bid)
-        assert len(table) == 19, len(table)
+        assert len(table) == 26, len(table)  # 19 + 4 Higher Shiny Rate (_sv_shiny_*) + 3 Tera Raid Shiny Cheat (_sv_tera_*)
         for addr in (0x7000bf40f8, 0x7000bf4c18, 0x7000bf55e8, 0x700186f754, 0x700186f660, 0x7001cf4964):
             c_code = table[addr](FakeGen(), addr)
             assert 'rt_sv_evo_' in c_code

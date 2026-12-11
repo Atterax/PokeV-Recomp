@@ -1583,7 +1583,7 @@ static void save_export(void) {
 
 // ------------------------------------------------------------------ cheats (save-backed via zaimport --cheat / PKHeX.Core)
 extern "C" int game_in_play(void);
-enum { CHEAT_CAT_ALL = 0, CHEAT_CAT_ITEMS = 1, CHEAT_CAT_TRAINING = 2, CHEAT_CAT_TMS = 3 };
+enum { CHEAT_CAT_ALL = 0, CHEAT_CAT_ITEMS = 1, CHEAT_CAT_TRAINING = 2, CHEAT_CAT_TMS = 3, CHEAT_CAT_SHINY = 4, N_CHEAT_CATS };
 struct CheatEntry {
     const char *id;
     int category;
@@ -1595,12 +1595,13 @@ struct CheatEntry {
     int qty;
     bool applied;
     bool toggle;  // ON/OFF read from the save (zaimport --query), not a quantity; left out of "Apply all in category"
+    bool runtime; // ON/OFF kept in the settings (larecomp.ini), not in the save: never sent to zaimport
 };
 static CheatEntry g_cheats[] = {
     {"master_ball", CHEAT_CAT_ITEMS, "Master Balls", "Master Balls",
      "Set Master Ball quantity in your Balls pocket (1-999).", "Define a quantidade de Master Balls na mochila (1-999).",
      true, 99, 999, true, 99, false},
-    {"shiny_charm", CHEAT_CAT_ITEMS, "Shiny Charm", "Shiny Charm",
+    {"shiny_charm", CHEAT_CAT_SHINY, "Shiny Charm", "Shiny Charm",
      "Adds the Shiny Charm to your Key Items. Can be turned off only while the Paldea Pokédex is incomplete.",
      "Adiciona o Shiny Charm aos Itens-chave. Só pode ser desligado enquanto a Pokédex de Paldea estiver incompleta.",
      false, 1, 1, true, 1, false, true},
@@ -1640,7 +1641,28 @@ static CheatEntry g_cheats[] = {
      "Unlock all legal Technical Machines for your save revision with at least this quantity (1-999).",
      "Desbloqueia todas as TMs legais para a revisão do seu save com pelo menos esta quantidade (1-999).",
      true, 1, 999, true, 1, false},
+    // Higher Shiny Rate: g_settings.sv_higher_shiny_rate (runtime/hle/sv_shiny_rate.c). Wild encounters only: Tera Raids,
+    // eggs, fixed encounters, raid partners and shiny-locked Pokémon are never touched; the save isn't edited.
+    {"higher_shiny_rate", CHEAT_CAT_SHINY, "Higher Shiny Rate", "Higher Shiny Rate",
+     "Wild Pokémon only: 64x the shiny draws (192 with the Shiny Charm). Not raids, eggs or fixed encounters.",
+     "Só Pokémon selvagens: 64x os sorteios de shiny (192 com o Shiny Charm). Não vale para raids, ovos ou encontros fixos.",
+     false, 0, 0, true, 0, false, false, true},
+    // Tera Raid Shiny Cheat: g_settings.sv_tera_raid_shiny (runtime/hle/sv_tera_raid_shiny.c). Normal offline Paldea
+    // raids only: the generation uses another seed of the same encounter whose Pokémon is shiny (all of it from that
+    // seed: legal); event and black raids, raid partners and the den's seed in the save are never touched.
+    {"tera_raid_shiny", CHEAT_CAT_SHINY, "Tera Raid Shiny Cheat", "Tera Raid Shiny Cheat",
+     "Normal Paldea Tera Raids, offline: the raid Pokémon is shiny. Same species, stars and Tera Type; its IVs, nature, "
+     "ability and size are those of the shiny version. Not event or black raids.",
+     "Tera Raids normais de Paldea, offline: o Pokémon da raid é shiny. Mesma espécie, estrelas e Tera Type; IVs, "
+     "natureza, habilidade e tamanho são os da versão shiny. Não vale para raids de evento ou pretas.",
+     false, 0, 0, true, 0, false, false, true},
 };
+// a runtime entry's setting (larecomp.ini)
+static bool *cheat_runtime_flag(const CheatEntry &c) {
+    if (!strcmp(c.id, "tera_raid_shiny")) return &g_settings.sv_tera_raid_shiny;
+    return &g_settings.sv_higher_shiny_rate;
+}
+static void raid_tables_kick(void);
 static int g_cheat_cat = CHEAT_CAT_ALL;
 static char g_cheat_search[64] = "";
 static std::string g_cheat_msg;
@@ -1810,7 +1832,9 @@ static bool cheats_apply(const char *slot, const std::vector<int> &indices, cons
     std::vector<std::string> specs;
     if (remove_id) specs.push_back(remove_id);
     for (int idx : indices) {
-        if (idx < 0 || idx >= (int)(sizeof g_cheats / sizeof *g_cheats) || !g_cheats[idx].supported) continue;
+        if (idx < 0 || idx >= (int)(sizeof g_cheats / sizeof *g_cheats) || !g_cheats[idx].supported ||
+            g_cheats[idx].runtime)
+            continue;  // (a runtime option is a setting, not a save edit)
         int q = g_cheats[idx].qty;
         if (q < 1) q = 1;
         if (q > g_cheats[idx].max_qty) q = g_cheats[idx].max_qty;
@@ -2566,6 +2590,30 @@ static void party_icons_kick(void) {  // made when missing (3 tries: cache/party
     fprintf(stderr, "[launcher] team icons: %s\n", g_party_icons_proc ? "being made (" PARTY_ICONS ".log)" : "zaprompts didn't start");
 }
 
+// The Tera Raid Shiny Cheat's encounter tables (runtime/hle/sv_tera_raid_shiny.c): drawn from the player's romfs.bin
+// into cache/sv_raid_tables.txt by zaprompts --raid-tables (tools/za/sv_raid_tables.py: a few seconds, in the
+// background; never shipped). Made when the option is on and the file is missing (3 tries).
+#define RAID_TABLES "cache/sv_raid_tables.txt"
+static PlatProc g_raid_tables_proc;
+static void raid_tables_kick(void) {
+    static std::string last_root;  // (once per game root)
+    char tool[1100];
+    if (!g_settings.sv_tera_raid_shiny || last_root == g_root) return;
+    std::string romfs = file_exists(g_root + "/romfs.bin") ? g_root + "/romfs.bin" : g_root + "/romfs";
+    if (file_exists(RAID_TABLES) || !file_exists(romfs + (is_dir(romfs) ? "/arc/data.trpfs" : "")) ||
+        !rt_resource("zaprompts/zaprompts" PLAT_EXE_SUFFIX, "build/helper/zaprompts/zaprompts" PLAT_EXE_SUFFIX, tool, sizeof tool))
+        return;
+    last_root = g_root;
+    int tries = 0;
+    if (FILE *f = fopen(RAID_TABLES ".tried", "rb")) tries = fscanf(f, "%d", &tries) == 1 ? tries : 0, fclose(f);
+    if (tries >= 3) return;
+    mkdir("cache", 0755);
+    if (FILE *f = fopen(RAID_TABLES ".tried", "wb")) fprintf(f, "%d", tries + 1), fclose(f);
+    const char *argv[] = {tool, "--romfs", romfs.c_str(), "--raid-tables", RAID_TABLES, NULL};
+    g_raid_tables_proc = plat_spawn(argv, RAID_TABLES ".log", false);
+    fprintf(stderr, "[launcher] raid tables: %s\n", g_raid_tables_proc ? "being made (" RAID_TABLES ".log)" : "zaprompts didn't start");
+}
+
 #ifdef __APPLE__
 static uint64_t party_texture(const void *rgba, int w, int h) {
     id<MTLDevice> dev = (__bridge id<MTLDevice>)ui_metal_device();
@@ -2651,13 +2699,17 @@ static float party_panel(ImDrawList *dl, float x, float y, float w) {
             dl->AddLine(ImVec2(c.x - r, c.y), ImVec2(c.x + r, c.y), IM_COL32(255, 255, 255, 60), 2 * g_s);
             dl->AddCircle(c, r * 0.3f, IM_COL32(255, 255, 255, 60), 16, 2 * g_s);
         }
-        if (m.shiny) {  // a five-pointed star, drawn (the start screen's font has no U+2605: it showed "?")
-            ImVec2 c = P(cx + cw - 13, y + 13), pts[10];
-            for (int k = 0; k < 10; k++) {
-                float a = -1.5707963f + k * 0.6283185f, r = (k & 1 ? 2.6f : 6.5f) * g_s;
-                pts[k] = ImVec2(c.x + cosf(a) * r, c.y + sinf(a) * r);
+        if (m.shiny) {  // the sparkles mark (U+2728), drawn: one big four-pointed sparkle and two small ones (the start
+                        // screen's font has neither U+2728 nor U+2605: a glyph showed "?")
+            static const float sp[3][3] = {{-1.5f, 1.5f, 7.0f}, {5.0f, -5.0f, 3.4f}, {5.5f, 5.0f, 2.4f}};  // x, y, size
+            for (const auto &q : sp) {
+                ImVec2 c = P(cx + cw - 15 + q[0], y + 15 + q[1]), pts[8];
+                for (int k = 0; k < 8; k++) {
+                    float a = -1.5707963f + k * 0.7853982f, r = (k & 1 ? q[2] * 0.28f : q[2]) * g_s;
+                    pts[k] = ImVec2(c.x + cosf(a) * r, c.y + sinf(a) * r);
+                }
+                dl->AddConcavePolyFilled(pts, 8, C_GOLD_HI);
             }
-            dl->AddConcavePolyFilled(pts, 10, C_GOLD_HI);
         }
         const char *nm = m.egg ? TR("Egg", "Ovo") : m.name.c_str();
         float nw = fminf(text_size(F_BODY, 13, nm).x, cw - 8);
@@ -3348,6 +3400,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                         pthread_mutex_unlock(&g_lock);
                     }
                     party_icons_kick();
+                    raid_tables_kick();
                     party_panel(dl, x, ty + 68 + 34, w);
                     if (launch_blocked) {
                         pressed = false;
@@ -3745,9 +3798,10 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                 ly += 64;
 
                 // Category filter pills + search box + Apply All in Category
-                const char *cat_names[4] = {TR("All", "Todos"), TR("Items", "Itens"), TR("Training", "Treino"), "TMs"};
+                const char *cat_names[N_CHEAT_CATS] = {TR("All", "Todos"), TR("Items", "Itens"), TR("Training", "Treino"), "TMs",
+                                                       TR("Shiny Cheats", "Cheats de Shiny")};
                 float cx = x + 26;
-                for (int ci = 0; ci < 4; ci++) {
+                for (int ci = 0; ci < N_CHEAT_CATS; ci++) {
                     float cw_btn = text_size(F_LABEL, 13, cat_names[ci]).x + 26;
                     bool on = g_cheat_cat == ci;
                     ImGui::SetCursorScreenPos(P(cx, ly));
@@ -3791,7 +3845,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                            IC_CHECK, F_LABEL, 13, false)) {
                     std::vector<int> batch;  // (toggles only switch one at a time, from their own row)
                     for (int i : visible)
-                        if (!g_cheats[i].toggle) batch.push_back(i);
+                        if (!g_cheats[i].toggle && !g_cheats[i].runtime) batch.push_back(i);
                     cheats_apply(cur_cheat_slot, batch);
                 }
                 ly += 46;
@@ -3816,7 +3870,7 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                     cl->AddRectFilled(P(0, 0), P(rw, rh), IM_COL32(255, 255, 255, 13), 12 * g_s);
                     const char *cname = g_pt ? c.name_pt : c.name_en;
                     const char *cdesc = g_pt ? c.desc_pt : c.desc_en;
-                    const char *ccat = cat_names[c.category >= 1 && c.category <= 3 ? c.category : 0];
+                    const char *ccat = cat_names[c.category >= 1 && c.category < N_CHEAT_CATS ? c.category : 0];
 
                     ImVec2 nt = text(cl, F_LABEL, 16, 18, 12, C_TEXT, cname);
                     text(cl, F_SMALL, 12, 28 + nt.x, 14, C_TEAL, ccat);
@@ -3831,7 +3885,32 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
 
                     ImGui::PushID(idx);
                     float rx = rw - 126;
-                    if (c.toggle) {
+                    if (c.runtime) {
+                        // A setting (larecomp.ini), not a save edit: no save needed; read by the game at each (wild /
+                        // raid) generation, so it applies from the next encounter.
+                        bool *flag = cheat_runtime_flag(c);
+                        bool on = *flag;
+                        float sww = 52, swh = 26, swx = rx + 112 - sww, swy = 21;  // (right-aligned where the Turn on/off button was)
+                        ImGui::SetCursorScreenPos(P(swx, swy));
+                        bool sw_pressed = ui_invisible_button("##runtime_switch", S(sww, swh), ImGuiButtonFlags_EnableNav);
+                        bool sw_hot = item_hot();
+                        if (sw_hot && ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        cl->AddRectFilled(P(swx, swy), P(swx + sww, swy + swh),
+                                          on ? IM_COL32(78, 203, 138, sw_hot ? 255 : 220) : IM_COL32(255, 255, 255, sw_hot ? 60 : 36),
+                                          swh / 2 * g_s);
+                        cl->AddCircleFilled(P(on ? swx + sww - swh / 2 : swx + swh / 2, swy + swh / 2), (swh / 2 - 3) * g_s,
+                                            IM_COL32(255, 255, 255, 255));
+                        const char *st_lbl = on ? "ON" : "OFF";
+                        ImVec2 sts = text_size(F_SMALL, 12, st_lbl);
+                        text(cl, F_SMALL, 12, swx - 10 - sts.x, 27, on ? C_GREEN : C_SOFT, st_lbl);
+                        // (the switch is the only control: the Turn on / Turn off button beside it did the same thing)
+                        if (sw_pressed) {
+                            *flag = !on;
+                            settings_save();
+                            fprintf(stderr, "[launcher] %s: %s\n", c.id, on ? "off" : "on");
+                            if (!on && flag == &g_settings.sv_tera_raid_shiny) raid_tables_kick();
+                        }
+                    } else if (c.toggle) {
                         // State from the save (g_shiny_state); a failed edit leaves it as the save says.
                         cheat_refresh_shiny(cur_cheat_slot, false);
                         const CheatToggleState &ts = g_shiny_state;
@@ -3847,8 +3926,9 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                         bool turn_off = ts.valid && ts.owned;
                         bool enabled = has_save && c.supported && ts.valid && (!ts.owned || ts.can_remove);
                         // The switch itself is clickable (it was only drawn until 2026-12-01: clicking what looks like
-                        // the toggle did nothing, only the button beside it acted), with the button's rules and action.
-                        float swx = rx - 16 - 52, swy = 21, sww = 52, swh = 26;
+                        // the toggle did nothing, only the button beside it acted), with the button's rules and action;
+                        // since 2026-12-10 it is the only control (the redundant Turn on / Turn off button is gone).
+                        float sww = 52, swh = 26, swx = rx + 112 - sww, swy = 21;  // (right-aligned where the Turn on/off button was)
                         ImGui::SetCursorScreenPos(P(swx, swy));
                         ImGui::BeginDisabled(!enabled);
                         bool sw_pressed = ui_invisible_button("##toggle_switch", S(sww, swh), ImGuiButtonFlags_EnableNav);
@@ -3865,9 +3945,8 @@ extern "C" void launcher_run(char *root, size_t root_cap) {
                                             enabled ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 255, 255, 120));
                         ImVec2 sts = text_size(F_SMALL, 12, st_lbl);
                         text(cl, F_SMALL, 12, swx - 10 - sts.x, 27, st_col, st_lbl);
-                        bool bt_pressed = button("##toggle_one", turn_off ? TR("Turn off", "Desligar") : TR("Turn on", "Ligar"),
-                                                 rx, 16, 112, 36, BTN_SECONDARY, enabled, IC_CHECK, F_LABEL, 13, false);
-                        if ((sw_pressed || bt_pressed) && enabled) {
+                        // (the switch is the only control: the Turn on / Turn off button beside it did the same thing)
+                        if (sw_pressed && enabled) {
                             fprintf(stderr, "[launcher] shiny charm toggle (%s): %s\n", cur_cheat_slot, turn_off ? "off" : "on");
                             if (turn_off) cheats_apply(cur_cheat_slot, {}, c.id);
                             else cheats_apply(cur_cheat_slot, {idx});

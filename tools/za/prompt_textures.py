@@ -40,6 +40,8 @@ ap.add_argument('--out', default='textures/prompts')
 ap.add_argument('--scale', type=int, default=4)
 ap.add_argument('--font', default=None, help='bold TrueType font for the labels')
 ap.add_argument('--mods', default='mods', help="mods folder (runtime/services/fs.c): their UI archives' icons too")
+ap.add_argument('--raid-tables', metavar='FILE', help="Scarlet / Violet's Paldea Tera Raid tables into FILE (the Tera "
+                'Raid Shiny Cheat: runtime/hle/sv_tera_raid_shiny.c; then make nothing else)')
 ap.add_argument('--party-icons', metavar='DIR', help="the Pokémon box icons into DIR as PNG (then make nothing else)")
 ap.add_argument('--xbox-attack-layout', action='store_true', help='prepare the optional battle layout during setup')
 ap.add_argument('--xbox-attack-layout-only', action='store_true', help='prepare only the battle layout (release smoke test)')
@@ -401,6 +403,22 @@ if args.party_icons:
     if made:
         with open(os.path.join(args.party_icons, '.made'), 'w') as f: f.write('%d\n' % made)
     sys.exit(0 if made else 1)
+
+
+# ------------------------------------------------------------------ Tera Raid tables (--raid-tables)
+if args.raid_tables:
+    import sv_raid_tables
+    m = open_game(args.romfs[0])[0]
+    tables, rows = sv_raid_tables.from_onepack(m, FB(m), unpack)
+    try:
+        sv_raid_tables.check(tables, rows)
+    except ValueError as e:
+        sys.exit(f'raid tables: {e}')
+    tmp = args.raid_tables + '.new'
+    with open(tmp, 'w') as f: f.write(sv_raid_tables.text(tables, rows))
+    os.replace(tmp, args.raid_tables)
+    print('raid tables:', sum(len(t) for t in tables.values()), 'entries', flush=True)
+    sys.exit(0)
 
 
 # ------------------------------------------------------------------ labels

@@ -160,4 +160,14 @@ with tempfile.TemporaryDirectory() as directory:
     for forbidden in ('nex_token', 'access_token', 'refresh_token', 'nx2.'):
         assert forbidden not in saved, (forbidden, saved)
     count += 3
+    # Shiny Cheats' runtime options (larecomp.ini): absent = both off; each one persists without touching the other
+    ini = directory / 'shiny_toggles.ini'
+    if ini.exists():
+        ini.unlink()
+    env = dict(os.environ, LARECOMP_SETTINGS=str(ini))
+    for want, new in ((0, 0), (0, 2), (2, 3), (3, 1), (1, 0)):
+        subprocess.run([str(exe), 'shiny-toggles', str(want), str(new)], env=env, check=True, capture_output=True)
+        saved = ini.read_text()
+        assert f'sv_higher_shiny_rate = {new & 1}\n' in saved and f'sv_tera_raid_shiny = {(new >> 1) & 1}\n' in saved, saved
+        count += 1
     print(f'{count} parser, locale, upscaler / resolution default and roundtrip cases passed (LF/CRLF, empty/nonempty seeds)')
